@@ -1,0 +1,547 @@
+namespace domino.semantic
+
+pub struct ImportIndexEntry {
+    pub importing_file: str
+    pub local_name: str
+    pub from_module: str
+    pub is_dynamic: bool
+}
+
+pub struct ReexportIndexEntry {
+    pub reexporting_file: str
+    pub export: domino.Export
+}
+
+priv struct RawSourceFile {
+    pub rel_path: str
+    pub source: str
+}
+
+priv struct ParsedWorkResult {
+    pub rel_path: str
+    pub parsed: domino.oxc.ParsedFile
+}
+
+priv struct ResolveWorkItem {
+    pub importing_file: str
+    pub imported_name: str
+    pub local_name: str
+    pub from_module: str
+    pub is_dynamic: bool
+}
+
+priv struct ResolveWorkOutput {
+    pub resolved: Option<str>
+    pub item_idx: u64
+}
+
+pub fn make_index_key(file: str, symbol: str) -> str {
+    "${file}\x00${symbol}"
+}
+
+priv fn cmp_import_entry(a: ImportIndexEntry, b: ImportIndexEntry) -> Ordering {
+    let c1: Ordering = std.Ord.cmp(a.importing_file, b.importing_file)
+    if c1 != Ordering.Equal { return c1 }
+    let c2: Ordering = std.Ord.cmp(a.local_name, b.local_name)
+    if c2 != Ordering.Equal { return c2 }
+    std.Ord.cmp(a.from_module, b.from_module)
+}
+
+priv fn sort_import_entries(mut arr: Vec<ImportIndexEntry>) {
+    let n: u64 = arr.len()
+    if n <= 1u64 { return }
+    // Insertion sort — per-symbol importer lists are typically small (1..50 items),
+    // and we fall back to shell sort for larger lists.
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let i: u64 = gap
+        while i < n {
+            let j: u64 = i
+            while j >= gap {
+                if cmp_import_entry(arr[j - gap], arr[j]) == Ordering.Greater {
+                    arr.swap(j - gap, j)
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+}
+
+/// Workspace-wide semantic analyzer backed by pure-Blood Oxc parser and resolver.
+pub struct WorkspaceAnalyzer {
+    pub cwd: str
+    pub files: Map<str, domino.oxc.ParsedFile>
+    pub imports: Map<str, Vec<domino.Import>>
+    pub exports: Map<str, Vec<domino.Export>>
+    pub projects: Vec<domino.Project>
+    pub resolver: domino.oxc.WorkspaceResolver
+    /// Reverse import index: `"${resolved_file}\x00${imported_name}"` -> importers
+    pub import_index: Map<str, Vec<ImportIndexEntry>>
+    /// Reverse re-export index: `resolved_source_file` -> barrel files re-exporting from it
+    pub reexport_index: Map<str, Vec<ReexportIndexEntry>>
+}
+
+priv fn collect_all_project_files(
+    projects: [domino.Project],
+    cwd: str,
+    mut out_files: Vec<(str, str)>,
+    mut known_files: Set<str>,
+    mut pkg_json_dirs: Set<str>,
+) needs { std.sys.Fs } {
+    let seen_roots: Set<str> = Set.new()
+    let roots: Vec<str> = []
+    let p: u64 = 0u64
+    while p < projects.len() {
+        let src_root: str = projects[p].source_root
+        let dir: str = if src_root.len() > 0u64 && src_root.byte(0u64) == 47u8 {
+            src_root.clone()
+        } else {
+            domino.path_join(cwd, src_root)
+        }
+        let norm_dir: str = domino.trim_trailing_slash(dir)
+        if seen_roots.insert(norm_dir.clone()) && domino.is_existing_dir(norm_dir) {
+            roots.push(move norm_dir)
+        }
+        p += 1u64
+    }
+    if roots.is_empty() { return }
+
+    let opts: walk.Options = walk.Options.new(roots)
+    opts.hidden = false
+    opts.enter_git = false
+    opts.gitignore = walk.GitIgnorePolicy.Never
+    opts.excludes.push(walk.Glob.parse("node_modules/"))
+    opts.excludes.push(walk.Glob.parse("dist/"))
+    opts.excludes.push(walk.Glob.parse("build/"))
+
+    let seen_abs: Set<str> = Set.new()
+    let walker = walk.Walk.new(opts)
+    loop {
+        let .Some(entry) = walker.next() else { break }
+        if !(entry.kind is .File) { continue }
+        if entry.name == "package.json" {
+            if domino.path_parent(entry.path) is .Some(pdir) {
+                let _ = pkg_json_dirs.insert(domino.trim_trailing_slash(pdir))
+            }
+            continue
+        }
+        if !domino.is_source_file(entry.path) { continue }
+        if !seen_abs.insert(entry.path.clone()) { continue }
+        let rel: str = domino.strip_prefix_path(entry.path, cwd) ?? entry.path.clone()
+        let _ = known_files.insert(rel.clone())
+        out_files.push((entry.path.clone(), move rel))
+    }
+}
+
+pub fn WorkspaceAnalyzer.new(
+    move projects: Vec<domino.Project>,
+    cwd: str,
+    mut prof: domino.Profiler,
+) -> WorkspaceAnalyzer needs { std.sys.Fs, std.tasks.Tasks } {
+    let file_paths: Vec<(str, str)> = []
+    let known_files: Set<str> = Set.new()
+    let pkg_json_dirs: Set<str> = Set.new()
+
+    collect_all_project_files(projects.view_of(), cwd, mut file_paths, mut known_files, mut pkg_json_dirs)
+
+    // Read file contents on disk (stripping UTF-8 BOM once)
+    let raw_files: Vec<RawSourceFile> = Vec.with_capacity(file_paths.len())
+    let fi: u64 = 0u64
+    while fi < file_paths.len() {
+        let abs_path: str = file_paths[fi].0
+        let rel_path: str = file_paths[fi].1
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(abs_path)?) } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if text_opt is .Some(raw_text) {
+            raw_files.push(RawSourceFile {
+                rel_path: rel_path.clone(),
+                source: domino.strip_bom(raw_text),
+            })
+        }
+        fi += 1u64
+    }
+
+    // Parse all files in parallel across worker threads (borrows source — ZERO source copies!)
+    let parse_results: Vec<domino.oxc.ParsedFile> = if raw_files.len() >= 8u64 {
+        std.tasks.par_map_dynamic(raw_files.view_of(), 8u64, |item: RawSourceFile| -> domino.oxc.ParsedFile {
+            domino.oxc.parse_file_detached(item.rel_path, item.source)
+        })
+    } else {
+        let seq: Vec<domino.oxc.ParsedFile> = Vec.with_capacity(raw_files.len())
+        let si: u64 = 0u64
+        while si < raw_files.len() {
+            seq.push(domino.oxc.parse_file_detached(raw_files[si].rel_path, raw_files[si].source))
+            si += 1u64
+        }
+        seq
+    }
+
+    // Zero-copy lockstep pop() move of raw source & AST vectors directly into maps
+    let n_parsed: u64 = parse_results.len()
+    let files_map: Map<str, domino.oxc.ParsedFile> = Map.with_capacity(n_parsed)
+    let imports_map: Map<str, Vec<domino.Import>> = Map.with_capacity(n_parsed)
+    let exports_map: Map<str, Vec<domino.Export>> = Map.with_capacity(n_parsed)
+
+    while !parse_results.is_empty() && !raw_files.is_empty() {
+        let parsed: domino.oxc.ParsedFile = try { parse_results.pop()? } catch { NotFound { .. } => break }
+        let raw: RawSourceFile = try { raw_files.pop()? } catch { NotFound { .. } => break }
+        let rel: str = raw.rel_path
+        let imps: Vec<domino.Import> = parsed.imports
+        let exps: Vec<domino.Export> = parsed.exports
+        let compact: domino.oxc.ParsedFile = domino.oxc.ParsedFile {
+            source: raw.source,
+            imports: [],
+            exports: [],
+            top_decls: parsed.top_decls,
+            scopes: parsed.scopes,
+            decls: parsed.decls,
+            refs: parsed.refs,
+            member_accesses: parsed.member_accesses,
+            structured_specifier_offsets: parsed.structured_specifier_offsets,
+        }
+        files_map.insert(rel.clone(), move compact)
+        imports_map.insert(rel.clone(), move imps)
+        exports_map.insert(move rel, move exps)
+    }
+
+    let resolver: domino.oxc.WorkspaceResolver = domino.oxc.WorkspaceResolver.new_with_pkg_dirs(
+        cwd,
+        projects.view_of(),
+        move known_files,
+        move pkg_json_dirs,
+    )
+
+    let import_index: Map<str, Vec<ImportIndexEntry>> = build_import_index_table(
+        imports_map,
+        projects.view_of(),
+        resolver,
+    )
+    let reexport_index: Map<str, Vec<ReexportIndexEntry>> = build_reexport_index_table(
+        exports_map,
+        projects.view_of(),
+        resolver,
+    )
+
+    let _ = prof.enabled
+
+    WorkspaceAnalyzer {
+        cwd: cwd.clone(),
+        files: move files_map,
+        imports: move imports_map,
+        exports: move exports_map,
+        projects: move projects,
+        resolver: move resolver,
+        import_index: move import_index,
+        reexport_index: move reexport_index,
+    }
+}
+
+priv fn build_import_index_table(
+    imports_map: Map<str, Vec<domino.Import>>,
+    projects: [domino.Project],
+    resolver: domino.oxc.WorkspaceResolver,
+) -> Map<str, Vec<ImportIndexEntry>> needs { std.sys.Fs, std.tasks.Tasks } {
+    // Collect only workspace-internal imports into a flat work list using O(1) specifier filter
+    let work: Vec<ResolveWorkItem> = []
+    let ks: [str] = imports_map.keys_view()
+    let vs: [Vec<domino.Import>] = imports_map.values_view()
+
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let imp_file: str = ks[i]
+        let file_imps: view Vec<domino.Import> = vs[i]
+        let j: u64 = 0u64
+        while j < file_imps.len() {
+            let imp: view domino.Import = file_imps[j]
+            if resolver.is_internal_specifier(imp.from_module) {
+                work.push(ResolveWorkItem {
+                    importing_file: imp_file.clone(),
+                    imported_name: imp.imported_name.clone(),
+                    local_name: imp.local_name.clone(),
+                    from_module: imp.from_module.clone(),
+                    is_dynamic: imp.is_dynamic,
+                })
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    let nw: u64 = work.len()
+    let resolved_list: Vec<Option<str>> = if nw >= 64u64 {
+        std.tasks.par_map_dynamic(work.view_of(), 32u64, |item: ResolveWorkItem| -> Option<str> {
+            resolver.resolve_internal_fast(item.importing_file, item.from_module)
+        })
+    } else {
+        let seq: Vec<Option<str>> = Vec.with_capacity(nw)
+        let wi: u64 = 0u64
+        while wi < nw {
+            seq.push(resolver.resolve_internal_fast(work[wi].importing_file, work[wi].from_module))
+            wi += 1u64
+        }
+        seq
+    }
+
+    // Fallback to disk Fs only for misses (package.json exports, .d.ts, symlinks, etc.)
+    // Pop work & resolved_list in lockstep to move owned strings with zero cloning.
+    let fallback_cache: Map<str, Option<str>> = Map.new()
+    let index: Map<str, Vec<ImportIndexEntry>> = Map.new()
+
+    while !work.is_empty() && !resolved_list.is_empty() {
+        let item: ResolveWorkItem = try { work.pop()? } catch { NotFound { .. } => break }
+        let fast_hit: Option<str> = try { resolved_list.pop()? } catch { NotFound { .. } => break }
+        let target_opt: Option<str> = match fast_hit {
+            .Some(hit) => .Some(move hit)
+            .None => {
+                let dir_str: str = domino.path_parent(item.importing_file) ?? ""
+                let ck: str = make_index_key(dir_str, item.from_module)
+                match fallback_cache.get_cloned(ck) {
+                    .Some(cached) => cached
+                    .None => {
+                        let res: Option<str> = resolver.resolve_from_file(projects, item.importing_file, item.from_module)
+                        fallback_cache.insert(move ck, res.clone())
+                        res
+                    }
+                }
+            }
+        }
+
+        if target_opt is .Some(resolved) {
+            let key: str = make_index_key(resolved, item.imported_name)
+            index.push_entry(move key, ImportIndexEntry {
+                importing_file: item.importing_file,
+                local_name: item.local_name,
+                from_module: item.from_module,
+                is_dynamic: item.is_dynamic,
+            })
+        }
+    }
+
+    // Sort entries deterministically for reproducible traversal & reports
+    let vals: [Vec<ImportIndexEntry>] = index.values_view_mut()
+    let vi: u64 = 0u64
+    while vi < vals.len() {
+        sort_import_entries(mut vals[vi])
+        vi += 1u64
+    }
+
+    index
+}
+
+priv fn build_reexport_index_table(
+    exports_map: Map<str, Vec<domino.Export>>,
+    projects: [domino.Project],
+    resolver: domino.oxc.WorkspaceResolver,
+) -> Map<str, Vec<ReexportIndexEntry>> needs { std.sys.Fs } {
+    let index: Map<str, Vec<ReexportIndexEntry>> = Map.new()
+    let ks: [str] = exports_map.keys_view()
+    let vs: [Vec<domino.Export>] = exports_map.values_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let reexporting_file: str = ks[i]
+        let file_exps: view Vec<domino.Export> = vs[i]
+        let j: u64 = 0u64
+        while j < file_exps.len() {
+            let exp: view domino.Export = file_exps[j]
+            if exp.re_export_from is .Some(from_mod) {
+                if resolver.resolve_from_file(projects, reexporting_file, from_mod) is .Some(resolved) {
+                    let owned_exp: domino.Export = domino.Export {
+                        exported_name: exp.exported_name.clone(),
+                        local_name: match exp.local_name { .Some(s) => .Some(s.clone()), .None => .None },
+                        re_export_from: match exp.re_export_from { .Some(s) => .Some(s.clone()), .None => .None },
+                    }
+                    index.push_entry(move resolved, ReexportIndexEntry {
+                        reexporting_file: reexporting_file.clone(),
+                        export: move owned_exp,
+                    })
+                }
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    index
+}
+
+pub fn WorkspaceAnalyzer.resolve_workspace_specifier(
+    a: WorkspaceAnalyzer,
+    from_file: str,
+    specifier: str,
+) -> Option<str> needs { std.sys.Fs } {
+    a.resolver.resolve_from_file(a.projects.view_of(), from_file, specifier)
+}
+
+/// Find all local references to `symbol_name` in `file_path` (1-indexed line & column).
+pub fn WorkspaceAnalyzer.find_local_references(
+    a: WorkspaceAnalyzer,
+    file_path: str,
+    symbol_name: str,
+) -> Vec<domino.Reference> fails { domino.DominoError } {
+    let .Some(parsed) = a.files.get_view(file_path) else {
+        fail domino.DominoError { message: "File not found: ${file_path}" }
+    }
+    let offsets: Vec<u32> = parsed.find_local_ref_offsets(symbol_name)
+    if offsets.is_empty() { return [] }
+    let lines: domino.LineIndex = domino.LineIndex.new(parsed.source)
+    let refs: Vec<domino.Reference> = Vec.with_capacity(offsets.len())
+    let i: u64 = 0u64
+    while i < offsets.len() {
+        let (line, col) = lines.offset_to_line_col(parsed.source, offsets[i].to_u64())
+        refs.push(domino.Reference {
+            file_path: file_path.clone(),
+            line: line,
+            column: col,
+        })
+        i += 1u64
+    }
+    refs
+}
+
+/// Find all member accesses `namespace_name.property_name` in `file_path`.
+pub fn WorkspaceAnalyzer.find_namespace_member_access(
+    a: WorkspaceAnalyzer,
+    file_path: str,
+    namespace_name: str,
+    property_name: str,
+) -> Vec<domino.Reference> fails { domino.DominoError } {
+    let .Some(parsed) = a.files.get_view(file_path) else {
+        fail domino.DominoError { message: "File not found: ${file_path}" }
+    }
+    let offsets: Vec<u32> = parsed.find_member_access_offsets(namespace_name, property_name)
+    if offsets.is_empty() { return [] }
+    let lines: domino.LineIndex = domino.LineIndex.new(parsed.source)
+    let refs: Vec<domino.Reference> = Vec.with_capacity(offsets.len())
+    let i: u64 = 0u64
+    while i < offsets.len() {
+        let (line, col) = lines.offset_to_line_col(parsed.source, offsets[i].to_u64())
+        refs.push(domino.Reference {
+            file_path: file_path.clone(),
+            line: line,
+            column: col,
+        })
+        i += 1u64
+    }
+    refs
+}
+
+/// Find enclosing top-level symbol(s) at 1-based `line` and 0-based char `column`.
+pub fn WorkspaceAnalyzer.find_node_at_line(
+    a: WorkspaceAnalyzer,
+    file_path: str,
+    line: u64,
+    column: u64,
+    mut prof: domino.Profiler,
+) -> Vec<str> needs { std.sys.Clock } fails { domino.DominoError } {
+    let t0: u64 = prof.now_ns()
+    let .Some(parsed) = a.files.get_view(file_path) else {
+        fail domino.DominoError { message: "File not found: ${file_path}" }
+    }
+    let lines: domino.LineIndex = domino.LineIndex.new(parsed.source)
+    let result: Vec<str> = parsed.find_top_level_symbols(lines, line, column)
+    if prof.enabled {
+        prof.record_symbol_extraction(prof.now_ns() - t0)
+    }
+    result
+}
+
+/// Recover enclosing top-level symbols for pure deletions from base-revision source.
+pub fn find_deleted_symbols(file_path: str, base_source: str, deleted_lines: [u64]) -> Vec<str> {
+    if deleted_lines.is_empty() { return [] }
+    let cleaned: str = domino.strip_bom(base_source)
+    let parsed: domino.oxc.ParsedFile = domino.oxc.parse_file(file_path, cleaned)
+    let lines: domino.LineIndex = domino.LineIndex.new(parsed.source)
+    let symbols: Vec<str> = []
+    let i: u64 = 0u64
+    while i < deleted_lines.len() {
+        let names: Vec<str> = parsed.find_top_level_symbols(lines, deleted_lines[i], 0u64)
+        let j: u64 = 0u64
+        while j < names.len() {
+            if !symbols.contains(names[j]) {
+                symbols.push(names[j].clone())
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    symbols
+}
+
+/// Check if `symbol_name` is exported from `file_path`.
+pub fn WorkspaceAnalyzer.is_symbol_exported(a: WorkspaceAnalyzer, file_path: str, symbol_name: str) -> bool {
+    let .Some(exps) = a.exports.get_view(file_path) else { return false }
+    let i: u64 = 0u64
+    while i < exps.len() {
+        let e: view domino.Export = exps[i]
+        if e.exported_name == symbol_name { return true }
+        if e.local_name is .Some(loc) {
+            if loc == symbol_name { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Find all exported symbols in `file_path` that reference `local_symbol`.
+pub fn WorkspaceAnalyzer.find_exported_symbols_using(
+    a: WorkspaceAnalyzer,
+    file_path: str,
+    local_symbol: str,
+    mut prof: domino.Profiler,
+) -> Vec<str> fails { domino.DominoError } {
+    let exported_symbols: Vec<str> = []
+    let .Some(exps) = a.exports.get_view(file_path) else { return exported_symbols }
+    if exps.is_empty() { return exported_symbols }
+
+    let .Some(parsed) = a.files.get_view(file_path) else {
+        fail domino.DominoError { message: "File not found: ${file_path}" }
+    }
+    let offsets: Vec<u32> = parsed.find_local_ref_offsets(local_symbol)
+    if offsets.is_empty() { return exported_symbols }
+
+    // Build LineIndex once for this file and map all reference offsets to enclosing containers
+    let lines: domino.LineIndex = domino.LineIndex.new(parsed.source)
+    let containers: Set<str> = Set.new()
+    let i: u64 = 0u64
+    while i < offsets.len() {
+        let (line, col) = lines.offset_to_line_col(parsed.source, offsets[i].to_u64())
+        let c_names: Vec<str> = parsed.find_top_level_symbols(lines, line, col)
+        let j: u64 = 0u64
+        while j < c_names.len() {
+            let _ = containers.insert(c_names[j].clone())
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    let k: u64 = 0u64
+    while k < exps.len() {
+        let e: view domino.Export = exps[k]
+        if e.re_export_from.is_none() {
+            let local_name: str = match e.local_name {
+                .Some(loc) => loc.clone()
+                .None => e.exported_name.clone()
+            }
+            if local_name != local_symbol && containers.contains(local_name) {
+                exported_symbols.push(e.exported_name.clone())
+            }
+        }
+        k += 1u64
+    }
+
+    let _ = prof.enabled
+    exported_symbols
+}
+
+/// Byte offsets of string literal specifiers in structured imports/re-exports.
+pub fn WorkspaceAnalyzer.structured_specifier_offsets(a: WorkspaceAnalyzer, file_path: str) -> Vec<u32> {
+    match a.files.get_view(file_path) {
+        .Some(parsed) => parsed.structured_specifier_offsets.clone()
+        .None => []
+    }
+}

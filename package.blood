@@ -1,0 +1,12 @@
+Package {
+    name: "domino"
+    version: "2.2.2"
+    toolchain: "0.0.23"
+    src: "src"
+    entry: "domino.main"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+    ]
+}

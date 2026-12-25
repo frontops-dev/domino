@@ -1,0 +1,283 @@
+namespace domino
+
+pub const TURBO_GLOBAL_DEPENDENCIES: str = "globalDependencies"
+pub const ROOT_TSCONFIG_NAMED_INPUT: str = "rootTsConfig"
+
+pub struct GlobalPattern {
+    pub named_input: str
+    pub raw_pattern: str
+    pub pattern: str
+    /// `<path>/**` for a glob-free entry, `.None` when the entry has glob syntax.
+    pub directory: Option<str>
+}
+
+pub struct ResolvedNamedInputs {
+    pub global_patterns: Vec<GlobalPattern>
+    pub negation_patterns: Vec<str>
+}
+
+priv fn has_glob_syntax(path: str) -> bool {
+    let i: u64 = 0u64
+    while i < path.len() {
+        let c: u8 = path.byte(i)
+        if c == 42u8 || c == 63u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8 || c == 33u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn compile_global_pattern(named_input: str, raw_pattern: str, path: str) -> Option<GlobalPattern> {
+    if has_glob_syntax(path) {
+        return .Some(GlobalPattern {
+            named_input: named_input.clone(),
+            raw_pattern: raw_pattern.clone(),
+            pattern: path.clone(),
+            directory: .None,
+        })
+    }
+    let end: u64 = path.len()
+    while end > 0u64 && path.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 { return .None }
+    let trimmed: str = path[0u64..end].clone()
+    let dir_pat: str = "${trimmed}/**"
+    .Some(GlobalPattern {
+        named_input: named_input.clone(),
+        raw_pattern: raw_pattern.clone(),
+        pattern: move trimmed,
+        directory: .Some(move dir_pat),
+    })
+}
+
+/// Resolve workspace global-invalidation rules: Nx before Turborepo.
+pub fn resolve_global_inputs(cwd: str) -> Option<ResolvedNamedInputs> needs { std.sys.Fs } {
+    if domino.workspace.is_nx_workspace(cwd) {
+        return resolve_from_nx_json(cwd)
+    }
+    if domino.workspace.is_turbo_workspace(cwd) {
+        return resolve_from_turbo_json(cwd)
+    }
+    .None
+}
+
+pub fn resolve_from_nx_json(cwd: str) -> Option<ResolvedNamedInputs> needs { std.sys.Fs } {
+    let content: str = try { std.sys.Fs.read_text(path_join(cwd, "nx.json"))? } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let .Some(val) = parse_jsonc(content) else { return .None }
+    let .Some(ni_val) = val.get_view("namedInputs") else { return .None }
+
+    let all_inputs: Map<str, Vec<str>> = Map.new()
+    match ni_val {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < std.buf.len(keys) {
+                let entries: Vec<str> = []
+                match values[i] {
+                    .List { items } => {
+                        let j: u64 = 0u64
+                        while j < std.buf.len(items) {
+                            if items[j].as_str() is .Some(s) {
+                                entries.push(move s)
+                            }
+                            j += 1u64
+                        }
+                    }
+                    _ => ()
+                }
+                all_inputs.insert(keys[i].clone(), move entries)
+                i += 1u64
+            }
+        }
+        _ => return .None
+    }
+    if all_inputs.len() == 0u64 { return .None }
+
+    let resolved: Vec<(str, str)> = []
+    let visited: Set<str> = Set.new()
+    resolve_named_input_rec("default", "default", all_inputs, mut resolved, mut visited)
+    if resolved.is_empty() { return .None }
+
+    let global_patterns: Vec<GlobalPattern> = []
+    let negation_patterns: Vec<str> = []
+
+    let i: u64 = 0u64
+    while i < resolved.len() {
+        let origin: str = resolved[i].0.clone()
+        let pat: str = resolved[i].1.clone()
+        if pat.starts_with("!") {
+            let negated: str = pat[1u64..pat.len()].clone()
+            if negated.starts_with("{projectRoot}/") {
+                negation_patterns.push(negated[14u64..negated.len()].clone())
+            }
+        } else if pat.starts_with("{workspaceRoot}/") {
+            let suffix: str = pat[16u64..pat.len()].clone()
+            if compile_global_pattern(origin, pat, suffix) is .Some(gp) {
+                global_patterns.push(move gp)
+            }
+        }
+        i += 1u64
+    }
+
+    if global_patterns.is_empty() && negation_patterns.is_empty() {
+        return .None
+    }
+    .Some(ResolvedNamedInputs {
+        global_patterns: move global_patterns,
+        negation_patterns: move negation_patterns,
+    })
+}
+
+priv fn resolve_named_input_rec(
+    name: str,
+    origin: str,
+    all_inputs: Map<str, Vec<str>>,
+    mut resolved: Vec<(str, str)>,
+    mut visited: Set<str>,
+) {
+    if !visited.insert(name.clone()) { return }
+    let .Some(entries) = all_inputs.get_cloned(name) else { return }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let s: str = entries[i].clone()
+        if s.starts_with("{") || s.starts_with("!") {
+            resolved.push((origin.clone(), move s))
+        } else {
+            resolve_named_input_rec(s, s, all_inputs, mut resolved, mut visited)
+        }
+        i += 1u64
+    }
+}
+
+pub fn resolve_from_turbo_json(cwd: str) -> Option<ResolvedNamedInputs> needs { std.sys.Fs } {
+    let .Some(global_deps) = domino.workspace.parse_turbo_global_dependencies(cwd) else { return .None }
+    if global_deps.is_empty() { return .None }
+
+    let global_patterns: Vec<GlobalPattern> = []
+    let i: u64 = 0u64
+    while i < global_deps.len() {
+        let raw: str = global_deps[i].clone()
+        if raw.starts_with("!") || raw.starts_with("/") || raw == ".." || raw.starts_with("../") {
+            i += 1u64
+            continue
+        }
+        let compiled: str = if raw.starts_with("./") { raw[2u64..raw.len()].clone() } else { raw.clone() }
+        if compile_global_pattern(TURBO_GLOBAL_DEPENDENCIES, raw, compiled) is .Some(gp) {
+            global_patterns.push(move gp)
+        }
+        i += 1u64
+    }
+    if global_patterns.is_empty() { return .None }
+    .Some(ResolvedNamedInputs {
+        global_patterns: move global_patterns,
+        negation_patterns: [],
+    })
+}
+
+pub fn ResolvedNamedInputs.matches_global_pattern(inputs: ResolvedNamedInputs, file_path: str) -> Option<GlobalPattern> {
+    let i: u64 = 0u64
+    while i < inputs.global_patterns.len() {
+        let gp: view GlobalPattern = inputs.global_patterns[i]
+        let under_dir: bool = match gp.directory {
+            .Some(dpat) => glob_match_cross_sep(dpat, file_path)
+            .None => false
+        }
+        if under_dir || glob_match_cross_sep(gp.pattern, file_path) {
+            return .Some(GlobalPattern {
+                named_input: gp.named_input.clone(),
+                raw_pattern: gp.raw_pattern.clone(),
+                pattern: gp.pattern.clone(),
+                directory: match gp.directory {
+                    .Some(d) => .Some(d.clone())
+                    .None => .None
+                },
+            })
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn ResolvedNamedInputs.is_negated(inputs: ResolvedNamedInputs, file_path: str, project_root: str) -> bool {
+    if inputs.negation_patterns.is_empty() { return false }
+    let .Some(rel) = strip_prefix_path(file_path, project_root) else { return false }
+    let i: u64 = 0u64
+    while i < inputs.negation_patterns.len() {
+        if glob_match_cross_sep(inputs.negation_patterns[i], rel) { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn check_global_invalidation(inputs: ResolvedNamedInputs, changed_files: [ChangedFile]) -> Vec<GlobalTrigger> {
+    let triggers: Vec<GlobalTrigger> = []
+    let i: u64 = 0u64
+    while i < changed_files.len() {
+        let fp: str = changed_files[i].file_path.clone()
+        if inputs.matches_global_pattern(fp) is .Some(gp) {
+            triggers.push(GlobalTrigger {
+                file: move fp,
+                named_input: gp.named_input,
+                raw_pattern: gp.raw_pattern,
+            })
+        }
+        i += 1u64
+    }
+    triggers
+}
+
+pub fn root_tsconfig_triggers(changed_files: [ChangedFile], existing: [GlobalTrigger]) -> Vec<GlobalTrigger> {
+    let out: Vec<GlobalTrigger> = []
+    let i: u64 = 0u64
+    while i < changed_files.len() {
+        let fp: str = changed_files[i].file_path.clone()
+        if fp == domino.oxc.ROOT_TSCONFIG_FILE {
+            let already: bool = false
+            let j: u64 = 0u64
+            while j < existing.len() {
+                if existing[j].file == fp { already = true; break }
+                j += 1u64
+            }
+            if !already {
+                out.push(GlobalTrigger {
+                    file: fp.clone(),
+                    named_input: ROOT_TSCONFIG_NAMED_INPUT,
+                    raw_pattern: "{workspaceRoot}/${fp}",
+                })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn filter_negated_files(
+    inputs: ResolvedNamedInputs,
+    move changed_files: Vec<ChangedFile>,
+    projects: [Project],
+) -> Vec<ChangedFile> {
+    if inputs.negation_patterns.is_empty() { return changed_files }
+    let out: Vec<ChangedFile> = []
+    let i: u64 = 0u64
+    while i < changed_files.len() {
+        let fp: str = changed_files[i].file_path.clone()
+        let negated: bool = false
+        let j: u64 = 0u64
+        while j < projects.len() {
+            if inputs.is_negated(fp, projects[j].root) {
+                negated = true
+                break
+            }
+            j += 1u64
+        }
+        if !negated {
+            out.push(changed_files[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}

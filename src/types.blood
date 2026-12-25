@@ -1,0 +1,348 @@
+namespace domino
+
+pub const VERSION: str = "2.2.2"
+
+@derive(Eq, Show)
+pub struct DominoError {
+    pub message: str
+}
+
+pub fn domino_err(msg: str) -> DominoError {
+    DominoError { message: msg.clone() }
+}
+
+/// Lockfile change detection strategy
+@derive(Eq, Copy, Show)
+pub enum LockfileStrategy {
+    None,
+    Direct,
+    Full,
+}
+
+pub fn LockfileStrategy.parse(s: str) -> LockfileStrategy fails { DominoError } {
+    let low: str = ascii_lower(s)
+    if low == "none" { return LockfileStrategy.None }
+    if low == "direct" { return LockfileStrategy.Direct }
+    if low == "full" { return LockfileStrategy.Full }
+    fail DominoError { message: "Invalid lockfile strategy '${s}'. Expected: none, direct, full" }
+}
+
+pub fn LockfileStrategy.as_str(s: LockfileStrategy) -> str {
+    match s {
+        .None => "none"
+        .Direct => "direct"
+        .Full => "full"
+    }
+}
+
+/// How a change to the workspace-root `tsconfig.base.json` affects projects
+@derive(Eq, Copy, Show)
+pub enum RootTsconfigStrategy {
+    All,
+    Aliases,
+    None,
+}
+
+pub fn RootTsconfigStrategy.parse(s: str) -> RootTsconfigStrategy fails { DominoError } {
+    let low: str = ascii_lower(s)
+    if low == "all" { return RootTsconfigStrategy.All }
+    if low == "aliases" { return RootTsconfigStrategy.Aliases }
+    if low == "none" { return RootTsconfigStrategy.None }
+    fail DominoError { message: "Invalid root tsconfig strategy '${s}'. Expected: all, aliases, none" }
+}
+
+pub fn RootTsconfigStrategy.as_str(s: RootTsconfigStrategy) -> str {
+    match s {
+        .All => "all"
+        .Aliases => "aliases"
+        .None => "none"
+    }
+}
+
+/// A project in the workspace
+@derive(Eq, Show)
+pub struct Project {
+    pub name: str
+    pub root: str
+    pub source_root: str
+    pub ts_config: Option<str>
+    pub implicit_dependencies: Vec<str>
+    pub config_dependencies: Vec<str>
+    pub targets: Vec<str>
+}
+
+/// A file with changed lines from git diff
+@derive(Eq, Show)
+pub struct ChangedFile {
+    pub file_path: str
+    pub changed_lines: Vec<u64>
+    pub deleted_lines: Vec<u64>
+}
+
+/// A reference to a symbol in source code (1-indexed line and column)
+@derive(Eq, Show)
+pub struct Reference {
+    pub file_path: str
+    pub line: u64
+    pub column: u64
+}
+
+/// A reference to a non-source asset in a source file
+@derive(Eq, Show)
+pub struct AssetReference {
+    pub source_file: str
+    pub line: u64
+    pub column: u64
+    pub matched_path: str
+}
+
+/// Import information extracted from a JS/TS file
+@derive(Eq, Show)
+pub struct Import {
+    pub imported_name: str
+    pub local_name: str
+    pub from_module: str
+    pub is_type_only: bool
+    pub is_dynamic: bool
+}
+
+/// Export information extracted from a JS/TS file
+@derive(Eq, Show)
+pub struct Export {
+    pub exported_name: str
+    pub local_name: Option<str>
+    pub re_export_from: Option<str>
+}
+
+/// Configuration for the true-affected algorithm
+pub struct TrueAffectedConfig {
+    pub cwd: str
+    pub base: str
+    pub head: Option<str>
+    pub projects: Vec<Project>
+    pub lockfile_strategy: LockfileStrategy
+    pub root_tsconfig_strategy: RootTsconfigStrategy
+}
+
+/// Changed file that triggered global invalidation
+@derive(Eq, Show)
+pub struct GlobalTrigger {
+    pub file: str
+    pub named_input: str
+    pub raw_pattern: str
+}
+
+/// Aggregate counts for the HTML report
+@derive(Eq, Copy, Show)
+pub struct ReportTotals {
+    pub globally_invalidated: u64
+    pub semantically_affected: u64
+    pub overlap: u64
+    pub changed_files: u64
+}
+
+/// Reason why a project is affected
+@derive(Eq, Show)
+pub enum AffectCause {
+    DirectChange {
+        file: str
+        symbol: Option<str>
+        line: u64
+    },
+    ImportedSymbol {
+        source_project: str
+        symbol: str
+        via_file: str
+        source_file: str
+    },
+    ReExported {
+        through_file: str
+        symbol: str
+        source_file: str
+    },
+    ImplicitDependency {
+        depends_on: str
+    },
+    TargetConfigDependency {
+        depends_on: str
+    },
+    AssetChange {
+        asset_file: str
+        referenced_in: str
+        line: u64
+    },
+    LockfileChange {
+        dependency: str
+        importing_file: str
+    },
+    TsconfigPathAlias {
+        alias: str
+        importing_files: Vec<str>
+        file_count: u64
+    },
+    GlobalInvalidation {
+        file: str
+        named_input: str
+    },
+}
+
+@derive(Eq, Show)
+pub struct AffectedProjectInfo {
+    pub name: str
+    pub causes: Vec<AffectCause>
+}
+
+@derive(Eq, Show)
+pub struct AffectedReport {
+    pub projects: Vec<AffectedProjectInfo>
+    pub global_triggers: Vec<GlobalTrigger>
+    pub totals: ReportTotals
+    pub version: str
+    pub run_started_at_unix_secs: i64
+}
+
+@derive(Eq, Show)
+pub struct AffectedResult {
+    pub affected_projects: Vec<str>
+    pub report: Option<AffectedReport>
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn cause_rank(c: AffectCause) -> u64 {
+    match c {
+        .DirectChange { .. } => 0u64
+        .ImportedSymbol { .. } => 1u64
+        .ReExported { .. } => 2u64
+        .ImplicitDependency { .. } => 3u64
+        .TargetConfigDependency { .. } => 4u64
+        .AssetChange { .. } => 5u64
+        .LockfileChange { .. } => 6u64
+        .TsconfigPathAlias { .. } => 7u64
+        .GlobalInvalidation { .. } => 8u64
+    }
+}
+
+priv fn cmp_opt_str(a: Option<str>, b: Option<str>) -> Ordering {
+    match a {
+        .None => match b {
+            .None => Ordering.Equal
+            .Some(_) => Ordering.Less
+        }
+        .Some(sa) => match b {
+            .None => Ordering.Greater
+            .Some(sb) => std.Ord.cmp(sa, sb)
+        }
+    }
+}
+
+priv fn cmp_str_vec(a: Vec<str>, b: Vec<str>) -> Ordering {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let m: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < m {
+        let ord: Ordering = std.Ord.cmp(a[i], b[i])
+        if ord != Ordering.Equal { return ord }
+        i += 1u64
+    }
+    std.Ord.cmp(na, nb)
+}
+
+pub fn cmp_affect_cause(a: AffectCause, b: AffectCause) -> Ordering {
+    let ra: u64 = cause_rank(a)
+    let rb: u64 = cause_rank(b)
+    if ra != rb { return std.Ord.cmp(ra, rb) }
+    match a {
+        .DirectChange { file: fa, symbol: sa, line: la } => match b {
+            .DirectChange { file: fb, symbol: sb, line: lb } => {
+                let c1 = std.Ord.cmp(fa, fb)
+                if c1 != Ordering.Equal { return c1 }
+                let c2 = cmp_opt_str(sa, sb)
+                if c2 != Ordering.Equal { return c2 }
+                std.Ord.cmp(la, lb)
+            }
+            _ => Ordering.Equal
+        }
+        .ImportedSymbol { source_project: spa, symbol: sa, via_file: va, source_file: sfa } => match b {
+            .ImportedSymbol { source_project: spb, symbol: sb, via_file: vb, source_file: sfb } => {
+                let c1 = std.Ord.cmp(spa, spb)
+                if c1 != Ordering.Equal { return c1 }
+                let c2 = std.Ord.cmp(sa, sb)
+                if c2 != Ordering.Equal { return c2 }
+                let c3 = std.Ord.cmp(va, vb)
+                if c3 != Ordering.Equal { return c3 }
+                std.Ord.cmp(sfa, sfb)
+            }
+            _ => Ordering.Equal
+        }
+        .ReExported { through_file: ta, symbol: sa, source_file: sfa } => match b {
+            .ReExported { through_file: tb, symbol: sb, source_file: sfb } => {
+                let c1 = std.Ord.cmp(ta, tb)
+                if c1 != Ordering.Equal { return c1 }
+                let c2 = std.Ord.cmp(sa, sb)
+                if c2 != Ordering.Equal { return c2 }
+                std.Ord.cmp(sfa, sfb)
+            }
+            _ => Ordering.Equal
+        }
+        .ImplicitDependency { depends_on: da } => match b {
+            .ImplicitDependency { depends_on: db } => std.Ord.cmp(da, db)
+            _ => Ordering.Equal
+        }
+        .TargetConfigDependency { depends_on: da } => match b {
+            .TargetConfigDependency { depends_on: db } => std.Ord.cmp(da, db)
+            _ => Ordering.Equal
+        }
+        .AssetChange { asset_file: aa, referenced_in: ra2, line: la } => match b {
+            .AssetChange { asset_file: ab, referenced_in: rb2, line: lb } => {
+                let c1 = std.Ord.cmp(aa, ab)
+                if c1 != Ordering.Equal { return c1 }
+                let c2 = std.Ord.cmp(ra2, rb2)
+                if c2 != Ordering.Equal { return c2 }
+                std.Ord.cmp(la, lb)
+            }
+            _ => Ordering.Equal
+        }
+        .LockfileChange { dependency: da, importing_file: fa } => match b {
+            .LockfileChange { dependency: db, importing_file: fb } => {
+                let c1 = std.Ord.cmp(da, db)
+                if c1 != Ordering.Equal { return c1 }
+                std.Ord.cmp(fa, fb)
+            }
+            _ => Ordering.Equal
+        }
+        .TsconfigPathAlias { alias: aa, importing_files: fa, file_count: ca } => match b {
+            .TsconfigPathAlias { alias: ab, importing_files: fb, file_count: cb } => {
+                let c1 = std.Ord.cmp(aa, ab)
+                if c1 != Ordering.Equal { return c1 }
+                let c2 = cmp_str_vec(fa, fb)
+                if c2 != Ordering.Equal { return c2 }
+                std.Ord.cmp(ca, cb)
+            }
+            _ => Ordering.Equal
+        }
+        .GlobalInvalidation { file: fa, named_input: na } => match b {
+            .GlobalInvalidation { file: fb, named_input: nb } => {
+                let c1 = std.Ord.cmp(fa, fb)
+                if c1 != Ordering.Equal { return c1 }
+                std.Ord.cmp(na, nb)
+            }
+            _ => Ordering.Equal
+        }
+    }
+}

@@ -1,0 +1,200 @@
+namespace domino
+
+/// Strip leading UTF-8 BOM, `//` line comments, `/* ... */` block comments, and
+/// trailing commas before `}` or `]` from JSONC text (used by tsconfig, turbo.jsonc, bun.lock).
+pub fn strip_jsonc(input: str) -> str {
+    let n: u64 = input.len()
+    let start: u64 = if n >= 3u64 && input.byte(0u64) == 0xEFu8 && input.byte(1u64) == 0xBBu8 && input.byte(2u64) == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+
+    // Pass 1: strip comments while preserving strings and escape sequences.
+    let no_comments = std.bytes.Bytes.with_capacity(n - start)
+    let i: u64 = start
+    while i < n {
+        let c: u8 = input.byte(i)
+        if c == 34u8 {
+            // Double-quoted JSON string
+            no_comments.push_byte(c)
+            i += 1u64
+            while i < n {
+                let sc: u8 = input.byte(i)
+                no_comments.push_byte(sc)
+                i += 1u64
+                if sc == 92u8 && i < n {
+                    no_comments.push_byte(input.byte(i))
+                    i += 1u64
+                } else if sc == 34u8 {
+                    break
+                }
+            }
+        } else if c == 47u8 && i + 1u64 < n && input.byte(i + 1u64) == 47u8 {
+            // Line comment // ...
+            i += 2u64
+            while i < n && input.byte(i) != 10u8 && input.byte(i) != 13u8 {
+                i += 1u64
+            }
+        } else if c == 47u8 && i + 1u64 < n && input.byte(i + 1u64) == 42u8 {
+            // Block comment
+            i += 2u64
+            while i + 1u64 < n {
+                if input.byte(i) == 42u8 && input.byte(i + 1u64) == 47u8 {
+                    i += 2u64
+                    break
+                }
+                i += 1u64
+            }
+            if i + 1u64 == n {
+                i = n
+            }
+        } else {
+            no_comments.push_byte(c)
+            i += 1u64
+        }
+    }
+
+    // Pass 2: remove trailing commas before `}` or `]`.
+    let raw: [u8] = no_comments.view_of()
+    let m: u64 = raw.len()
+    let out = std.bytes.Bytes.with_capacity(m)
+    let j: u64 = 0u64
+    while j < m {
+        let c: u8 = raw[j]
+        if c == 34u8 {
+            out.push_byte(c)
+            j += 1u64
+            while j < m {
+                let sc: u8 = raw[j]
+                out.push_byte(sc)
+                j += 1u64
+                if sc == 92u8 && j < m {
+                    out.push_byte(raw[j])
+                    j += 1u64
+                } else if sc == 34u8 {
+                    break
+                }
+            }
+        } else if c == 44u8 {
+            // Peek ahead past ASCII whitespace for '}' (125) or ']' (93)
+            let k: u64 = j + 1u64
+            while k < m {
+                let wc: u8 = raw[k]
+                if wc == 32u8 || wc == 9u8 || wc == 10u8 || wc == 13u8 {
+                    k += 1u64
+                } else {
+                    break
+                }
+            }
+            if k < m && (raw[k] == 125u8 || raw[k] == 93u8) {
+                // Skip trailing comma
+                j += 1u64
+            } else {
+                out.push_byte(c)
+                j += 1u64
+            }
+        } else {
+            out.push_byte(c)
+            j += 1u64
+        }
+    }
+
+    bytes_to_str_or(out, input)
+}
+
+pub fn parse_jsonc(input: str) -> Option<std.json.Value> {
+    let cleaned: str = strip_jsonc(input)
+    try { .Some(std.json.Value.parse(cleaned)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn parse_json(input: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(input)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Deep JSON structural equality that ignores object key order (for tsconfig diffs).
+pub fn json_semantic_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool { value: va } => match b {
+            .Bool { value: vb } => va == vb
+            _ => false
+        }
+        .Number { value: va } => match b {
+            .Number { value: vb } => va == vb
+            _ => false
+        }
+        .Str { value: va } => match b {
+            .Str { value: vb } => va == vb
+            _ => false
+        }
+        .List { items: ia } => match b {
+            .List { items: ib } => {
+                if std.buf.len(ia) != std.buf.len(ib) { return false }
+                let n: u64 = std.buf.len(ia)
+                let i: u64 = 0u64
+                while i < n {
+                    if !json_semantic_eq(ia[i], ib[i]) { return false }
+                    i += 1u64
+                }
+                true
+            }
+            _ => false
+        }
+        .Object { keys: ka, values: va } => match b {
+            .Object { keys: kb, values: vb } => {
+                // Build deduplicated last-value maps (JSON objects with same keys in any order match)
+                let na: u64 = std.buf.len(ka)
+                let nb: u64 = std.buf.len(kb)
+                let ma: Map<str, u64> = Map.new()
+                let i: u64 = 0u64
+                while i < na {
+                    ma.insert(ka[i].clone(), i)
+                    i += 1u64
+                }
+                let mb: Map<str, u64> = Map.new()
+                let j: u64 = 0u64
+                while j < nb {
+                    mb.insert(kb[j].clone(), j)
+                    j += 1u64
+                }
+                if ma.len() != mb.len() { return false }
+                let klist: [str] = ma.keys_view()
+                let k: u64 = 0u64
+                while k < klist.len() {
+                    let key: str = klist[k].clone()
+                    let ia_opt: Option<u64> = ma.lookup(key)
+                    let ib_opt: Option<u64> = mb.lookup(key)
+                    let .Some(idx_a) = ia_opt else { return false }
+                    let .Some(idx_b) = ib_opt else { return false }
+                    if !json_semantic_eq(va[idx_a], vb[idx_b]) { return false }
+                    k += 1u64
+                }
+                true
+            }
+            _ => false
+        }
+    }
+}
+
+pub fn json_obj_get(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    v.get_view(key)
+}
+
+pub fn json_str_list(v: std.json.Value) -> Option<Vec<str>> {
+    match v {
+        .List { items } => {
+            let out: Vec<str> = []
+            let i: u64 = 0u64
+            let n: u64 = std.buf.len(items)
+            while i < n {
+                if items[i].as_str() is .Some(s) {
+                    out.push(move s)
+                }
+                i += 1u64
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}

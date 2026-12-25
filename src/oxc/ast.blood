@@ -1,0 +1,279 @@
+namespace domino.oxc
+
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u32
+    pub end: u32
+}
+
+@derive(Copy, Eq)
+pub enum TopDeclKind {
+    ExportNamedDecl,
+    ExportSpecifiers,
+    ExportDefault,
+    FunctionDecl,
+    ClassDecl,
+    InterfaceDecl,
+    TypeAliasDecl,
+    EnumDecl,
+    VarDecl,
+}
+
+@derive(Eq)
+pub struct ExportSpecSpan {
+    pub exported_name: str
+    pub start: u32
+    pub end: u32
+}
+
+@derive(Eq)
+pub struct VarDeclaratorSpan {
+    pub name: str
+    pub start: u32
+    pub end: u32
+}
+
+/// Top-level declaration entry for fast span lookup in `find_top_level_symbols`.
+pub struct TopDecl {
+    pub kind: TopDeclKind
+    pub start: u32
+    pub end: u32
+    pub name: Option<str>
+    pub specifiers: Vec<ExportSpecSpan>
+    pub declarators: Vec<VarDeclaratorSpan>
+}
+
+/// Lexical scope node (scope 0 is the module/program root with parent = u32.MAX).
+@derive(Copy, Eq)
+pub struct ScopeNode {
+    pub parent: u32
+    pub is_fn_or_root: bool
+}
+
+/// Symbol declaration inside `scope_id`, referencing byte slice `source[name_start..name_start+name_len]`.
+@derive(Copy, Eq)
+pub struct ScopeDecl {
+    pub name_start: u32
+    pub name_len: u32
+    pub scope_id: u32
+}
+
+/// Identifier reference inside `scope_id`, referencing byte slice `source[start..start+len]`.
+@derive(Copy, Eq)
+pub struct IdentRef {
+    pub start: u32
+    pub len: u32
+    pub scope_id: u32
+}
+
+/// Member access `obj.prop` (StaticMemberExpression) or `Obj.Prop` (TSQualifiedName).
+@derive(Copy, Eq)
+pub struct MemberAccess {
+    pub obj_start: u32
+    pub obj_len: u32
+    pub prop_start: u32
+    pub prop_len: u32
+    pub offset: u32
+}
+
+/// Self-contained parsed and semantically indexed TypeScript/JavaScript file.
+/// Uses flat Copy arrays of byte offsets into `source` — zero lifetimes, zero arenas, zero unsafe.
+pub struct ParsedFile {
+    pub source: str
+    pub imports: Vec<domino.Import>
+    pub exports: Vec<domino.Export>
+    pub top_decls: Vec<TopDecl>
+    pub scopes: Vec<ScopeNode>
+    pub decls: Vec<ScopeDecl>
+    pub refs: Vec<IdentRef>
+    pub member_accesses: Vec<MemberAccess>
+    pub structured_specifier_offsets: Vec<u32>
+}
+
+/// Compare byte slice `src[start..start+len]` against string `target` without allocating.
+@inline
+pub fn slice_eq_str(src: str, start: u32, len: u32, target: str) -> bool {
+    let l: u64 = len.to_u64()
+    if l != target.len() { return false }
+    let s: u64 = start.to_u64()
+    if s + l > src.len() { return false }
+    if l == 0u64 { return true }
+    if src.byte(s) != target.byte(0u64) { return false }
+    let i: u64 = 1u64
+    while i < l {
+        if src.byte(s + i) != target.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Check if `scope` has any ancestor (including itself) in `target_scopes`.
+priv fn scope_reaches_any(scopes: [ScopeNode], start_scope: u32, target_scopes: [u32]) -> bool {
+    let cur: u32 = start_scope
+    let guard: u64 = 0u64
+    let n_scopes: u64 = scopes.len()
+    while cur != std.u32.MAX && guard < 256u64 {
+        let i: u64 = 0u64
+        while i < target_scopes.len() {
+            if target_scopes[i] == cur { return true }
+            i += 1u64
+        }
+        let idx: u64 = cur.to_u64()
+        if idx >= n_scopes { break }
+        cur = scopes[idx].parent
+        guard += 1u64
+    }
+    false
+}
+
+/// Find all local reference byte offsets for `symbol_name` in `file` (matches `oxc_semantic`).
+pub fn ParsedFile.find_local_ref_offsets(file: ParsedFile, symbol_name: str) -> Vec<u32> {
+    let target_len: u32 = symbol_name.len().to_u32()
+    if target_len == 0u32 { return [] }
+    let first_byte: u8 = symbol_name.byte(0u64)
+
+    // 1. Collect all scopes declaring `symbol_name`
+    let decl_scopes: Vec<u32> = []
+    let has_root: bool = false
+    let i: u64 = 0u64
+    let nd: u64 = file.decls.len()
+    while i < nd {
+        let d: ScopeDecl = file.decls[i]
+        if d.name_len == target_len
+            && file.source.byte(d.name_start.to_u64()) == first_byte
+            && slice_eq_str(file.source, d.name_start, d.name_len, symbol_name)
+        {
+            if d.scope_id == 0u32 {
+                has_root = true
+            }
+            decl_scopes.push(d.scope_id)
+        }
+        i += 1u64
+    }
+
+    if decl_scopes.is_empty() { return [] }
+
+    // 2. Collect all identifier references whose lexical scope chain reaches a declaring scope
+    let out: Vec<u32> = []
+    let nr: u64 = file.refs.len()
+    let j: u64 = 0u64
+    if has_root {
+        // Fast path: root scope is an ancestor of every scope in the file
+        while j < nr {
+            let r: IdentRef = file.refs[j]
+            if r.len == target_len
+                && file.source.byte(r.start.to_u64()) == first_byte
+                && slice_eq_str(file.source, r.start, r.len, symbol_name)
+            {
+                out.push(r.start)
+            }
+            j += 1u64
+        }
+    } else {
+        let scopes_v: [ScopeNode] = file.scopes.view_of()
+        let ds_v: [u32] = decl_scopes.view_of()
+        while j < nr {
+            let r: IdentRef = file.refs[j]
+            if r.len == target_len
+                && file.source.byte(r.start.to_u64()) == first_byte
+                && slice_eq_str(file.source, r.start, r.len, symbol_name)
+                && scope_reaches_any(scopes_v, r.scope_id, ds_v)
+            {
+                out.push(r.start)
+            }
+            j += 1u64
+        }
+    }
+    out
+}
+
+/// Find all namespace member access byte offsets matching `namespace_name.property_name`.
+pub fn ParsedFile.find_member_access_offsets(file: ParsedFile, ns_name: str, prop_name: str) -> Vec<u32> {
+    let ns_len: u32 = ns_name.len().to_u32()
+    let prop_len: u32 = prop_name.len().to_u32()
+    if ns_len == 0u32 || prop_len == 0u32 { return [] }
+    let ns0: u8 = ns_name.byte(0u64)
+    let prop0: u8 = prop_name.byte(0u64)
+
+    let out: Vec<u32> = []
+    let i: u64 = 0u64
+    let n: u64 = file.member_accesses.len()
+    while i < n {
+        let m: MemberAccess = file.member_accesses[i]
+        if m.prop_len == prop_len
+            && m.obj_len == ns_len
+            && file.source.byte(m.prop_start.to_u64()) == prop0
+            && file.source.byte(m.obj_start.to_u64()) == ns0
+            && slice_eq_str(file.source, m.prop_start, m.prop_len, prop_name)
+            && slice_eq_str(file.source, m.obj_start, m.obj_len, ns_name)
+        {
+            out.push(m.offset)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Resolve the enclosing top-level symbol(s) at `(line, column)` (1-based line, 0-based char column).
+pub fn ParsedFile.find_top_level_symbols(file: ParsedFile, lines: domino.LineIndex, line: u64, column: u64) -> Vec<str> {
+    let .Some((line_start, line_end, exact_offset)) = lines.line_col_to_offset(file.source, line, column) else {
+        return []
+    }
+    let line_end_inclusive: u64 = if line_end > 0u64 { line_end - 1u64 } else { 0u64 }
+    let off32: u32 = exact_offset.to_u32()
+
+    // Find top-level declaration containing `exact_offset` (smallest span if nested/overlapping)
+    let best_idx: Option<u64> = .None
+    let best_size: u64 = std.u64.MAX
+    let i: u64 = 0u64
+    let n: u64 = file.top_decls.len()
+    while i < n {
+        let d: view TopDecl = file.top_decls[i]
+        if d.start <= off32 && d.end >= off32 {
+            let sz: u64 = (d.end - d.start).to_u64()
+            if sz < best_size {
+                best_size = sz
+                best_idx = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+
+    let .Some(idx) = best_idx else { return [] }
+    let decl: view TopDecl = file.top_decls[idx]
+
+    match decl.kind {
+        .ExportSpecifiers => {
+            let out: Vec<str> = []
+            let j: u64 = 0u64
+            while j < decl.specifiers.len() {
+                let sp: view ExportSpecSpan = decl.specifiers[j]
+                if sp.start.to_u64() <= line_end_inclusive && sp.end.to_u64() >= line_start {
+                    out.push(sp.exported_name.clone())
+                }
+                j += 1u64
+            }
+            out
+        }
+        .VarDecl => {
+            // Check if exact_offset lands inside a specific declarator (`const a = 1, b = 2`)
+            let j: u64 = 0u64
+            while j < decl.declarators.len() {
+                let dv: view VarDeclaratorSpan = decl.declarators[j]
+                if dv.start <= off32 && dv.end >= off32 {
+                    return [dv.name.clone()]
+                }
+                j += 1u64
+            }
+            // Fallback to first binding identifier (e.g. col 0 on `const`)
+            match decl.name {
+                .Some(nm) => [nm.clone()]
+                .None => []
+            }
+        }
+        _ => match decl.name {
+            .Some(nm) => [nm.clone()]
+            .None => []
+        }
+    }
+}

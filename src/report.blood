@@ -1,0 +1,627 @@
+namespace domino
+
+/// Generate a self-contained interactive HTML report with Cytoscape dependency graph
+/// and machine-readable JSON metadata (`#domino-meta`).
+pub fn generate_html_report(report: AffectedReport, output_path: str) needs { std.sys.Fs } fails { DominoError } {
+    let html: str = render_html_report(report)
+    try { std.sys.write_text(output_path, html)? } catch {
+        std.sys.IoError { .. } => fail DominoError { message: "Failed to write HTML report to ${output_path}" }
+    }
+}
+
+priv fn html_escape(s: str) -> str from {} {
+    let n: u64 = s.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c == 38u8 {
+            out.push_str("&amp;")
+        } else if c == 60u8 {
+            out.push_str("&lt;")
+        } else if c == 62u8 {
+            out.push_str("&gt;")
+        } else if c == 34u8 {
+            out.push_str("&quot;")
+        } else if c == 39u8 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn escape_script_close(json: str) -> str {
+    let n: u64 = json.len()
+    let out = std.bytes.Bytes.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = json.byte(i)
+        if c == 60u8 && i + 1u64 < n && json.byte(i + 1u64) == 47u8 {
+            out.push_str("<\\/")
+            i += 2u64
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => json.clone() }
+}
+
+priv fn js_str(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    escape_script_close(w.finish())
+}
+
+priv fn sanitize_node_id(name: str) -> str {
+    let n: u64 = name.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = name.byte(i)
+        let is_alnum: bool = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 95u8
+        if is_alnum {
+            out.push_byte(c)
+        } else {
+            out.push_byte(95u8)
+        }
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => name.clone() }
+}
+
+priv fn write_cause_json(mut w: std.json.Writer, c: AffectCause) {
+    w.begin_object()
+    match c {
+        .DirectChange { file, symbol, line } => {
+            w.field_str("type", "direct_change")
+            w.field_str("file", file)
+            match symbol {
+                .Some(s) => w.field_str("symbol", s)
+                .None => w.field_null("symbol")
+            }
+            w.field_u64("line", line)
+        }
+        .ImportedSymbol { source_project, symbol, via_file, source_file } => {
+            w.field_str("type", "imported_symbol")
+            w.field_str("source_project", source_project)
+            w.field_str("symbol", symbol)
+            w.field_str("via_file", via_file)
+            w.field_str("source_file", source_file)
+        }
+        .ReExported { through_file, symbol, source_file } => {
+            w.field_str("type", "re_exported")
+            w.field_str("through_file", through_file)
+            w.field_str("symbol", symbol)
+            w.field_str("source_file", source_file)
+        }
+        .ImplicitDependency { depends_on } => {
+            w.field_str("type", "implicit_dependency")
+            w.field_str("depends_on", depends_on)
+        }
+        .TargetConfigDependency { depends_on } => {
+            w.field_str("type", "target_config_dependency")
+            w.field_str("depends_on", depends_on)
+        }
+        .AssetChange { asset_file, referenced_in, line } => {
+            w.field_str("type", "asset_change")
+            w.field_str("asset_file", asset_file)
+            w.field_str("referenced_in", referenced_in)
+            w.field_u64("line", line)
+        }
+        .LockfileChange { dependency, importing_file } => {
+            w.field_str("type", "lockfile_change")
+            w.field_str("dependency", dependency)
+            w.field_str("importing_file", importing_file)
+        }
+        .TsconfigPathAlias { alias, importing_files, file_count } => {
+            w.field_str("type", "tsconfig_path_alias")
+            w.field_str("alias", alias)
+            w.key("importing_files")
+            w.begin_array()
+            let i: u64 = 0u64
+            while i < importing_files.len() {
+                w.str(importing_files[i])
+                i += 1u64
+            }
+            w.end_array()
+            w.field_u64("file_count", file_count)
+        }
+        .GlobalInvalidation { file, named_input } => {
+            w.field_str("type", "global_invalidation")
+            w.field_str("file", file)
+            w.field_str("named_input", named_input)
+        }
+    }
+    w.end_object()
+}
+
+priv fn generate_metadata_script(report: AffectedReport) -> str {
+    let w = std.json.Writer.with_capacity(2048u64)
+    w.begin_object()
+
+    w.key("projects")
+    w.begin_array()
+    let pi: u64 = 0u64
+    while pi < report.projects.len() {
+        let proj: view AffectedProjectInfo = report.projects[pi]
+        w.begin_object()
+        w.field_str("name", proj.name)
+        w.key("causes")
+        w.begin_array()
+        let ci: u64 = 0u64
+        while ci < proj.causes.len() {
+            write_cause_json(mut w, proj.causes[ci])
+            ci += 1u64
+        }
+        w.end_array()
+        w.end_object()
+        pi += 1u64
+    }
+    w.end_array()
+
+    if !report.global_triggers.is_empty() {
+        w.key("globalTriggers")
+        w.begin_array()
+        let gi: u64 = 0u64
+        while gi < report.global_triggers.len() {
+            let gt: view GlobalTrigger = report.global_triggers[gi]
+            w.begin_object()
+            w.field_str("file", gt.file)
+            w.field_str("namedInput", gt.named_input)
+            w.field_str("rawPattern", gt.raw_pattern)
+            w.end_object()
+            gi += 1u64
+        }
+        w.end_array()
+    }
+
+    w.key("totals")
+    w.begin_object()
+    w.field_u64("globallyInvalidated", report.totals.globally_invalidated)
+    w.field_u64("semanticallyAffected", report.totals.semantically_affected)
+    w.field_u64("overlap", report.totals.overlap)
+    w.field_u64("changedFiles", report.totals.changed_files)
+    w.end_object()
+
+    w.field_str("version", report.version)
+    w.field_i64("runStartedAtUnixSecs", report.run_started_at_unix_secs)
+    w.end_object()
+
+    let escaped: str = escape_script_close(w.finish())
+    "<script type=\"application/json\" id=\"domino-meta\">${escaped}</script>"
+}
+
+priv fn generate_cytoscape_graph(report: AffectedReport) -> str {
+    let direct_changes: Set<str> = Set.new()
+    // Edge counts keyed by `"${source_id}\x00${target_id}"` -> (import_count, implicit_count)
+    let edge_imports: Map<str, u64> = Map.new()
+    let edge_implicits: Map<str, u64> = Map.new()
+    let edge_keys: Set<str> = Set.new()
+
+    let pi: u64 = 0u64
+    while pi < report.projects.len() {
+        let proj: view AffectedProjectInfo = report.projects[pi]
+        let ci: u64 = 0u64
+        while ci < proj.causes.len() {
+            match proj.causes[ci] {
+                .DirectChange { .. }
+                | .AssetChange { .. }
+                | .LockfileChange { .. }
+                | .TsconfigPathAlias { .. }
+                | .GlobalInvalidation { .. } => {
+                    let _ = direct_changes.insert(proj.name.clone())
+                }
+                .ImportedSymbol { source_project, .. } => {
+                    let k: str = "${source_project}\x00${proj.name}"
+                    let _ = edge_keys.insert(k.clone())
+                    let cur: u64 = edge_imports.get_cloned(k) ?? 0u64
+                    edge_imports.insert(move k, cur + 1u64)
+                }
+                .ImplicitDependency { depends_on }
+                | .TargetConfigDependency { depends_on } => {
+                    let k: str = "${depends_on}\x00${proj.name}"
+                    let _ = edge_keys.insert(k.clone())
+                    let cur: u64 = edge_implicits.get_cloned(k) ?? 0u64
+                    edge_implicits.insert(move k, cur + 1u64)
+                }
+                .ReExported { .. } => ()
+            }
+            ci += 1u64
+        }
+        pi += 1u64
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{ nodes: [")
+
+    let node_ids: Set<str> = Set.new()
+    let ni: u64 = 0u64
+    while ni < report.projects.len() {
+        let pname: str = report.projects[ni].name
+        let ntype: str = if direct_changes.contains(pname) { "direct" } else { "affected" }
+        let nid: str = sanitize_node_id(pname)
+        if ni > 0u64 { out.push_str(", ") }
+        out.push_str("{ data: { id: ")
+        out.push_str(js_str(nid))
+        out.push_str(", label: ")
+        out.push_str(js_str(pname))
+        out.push_str(", type: ")
+        out.push_str(js_str(ntype))
+        out.push_str(" } }")
+        let _ = node_ids.insert(move nid)
+        ni += 1u64
+    }
+
+    out.push_str("], edges: [")
+
+    let sorted_edges: Vec<str> = edge_keys.items()
+    sort_strings(mut sorted_edges)
+    let first_edge: bool = true
+    let ei: u64 = 0u64
+    while ei < sorted_edges.len() {
+        let ek: str = sorted_edges[ei]
+        // Split on NUL
+        let nul_pos: u64 = 0u64
+        while nul_pos < ek.len() && ek.byte(nul_pos) != 0u8 { nul_pos += 1u64 }
+        if nul_pos < ek.len() {
+            let src_name: str = ek[0u64..nul_pos].clone()
+            let tgt_name: str = ek[nul_pos + 1u64..ek.len()].clone()
+            let sid: str = sanitize_node_id(src_name)
+            let tid: str = sanitize_node_id(tgt_name)
+            if node_ids.contains(sid) && node_ids.contains(tid) {
+                let imp_cnt: u64 = edge_imports.get_cloned(ek) ?? 0u64
+                let impl_cnt: u64 = edge_implicits.get_cloned(ek) ?? 0u64
+                if impl_cnt > 0u64 {
+                    if !first_edge { out.push_str(", ") }
+                    first_edge = false
+                    out.push_str("{ data: { source: ")
+                    out.push_str(js_str(sid))
+                    out.push_str(", target: ")
+                    out.push_str(js_str(tid))
+                    out.push_str(", label: \"implicit\", type: \"implicit\" } }")
+                } else if imp_cnt > 0u64 {
+                    if !first_edge { out.push_str(", ") }
+                    first_edge = false
+                    let lbl: str = if imp_cnt == 1u64 { "1 import" } else { "${imp_cnt} imports" }
+                    out.push_str("{ data: { source: ")
+                    out.push_str(js_str(sid))
+                    out.push_str(", target: ")
+                    out.push_str(js_str(tid))
+                    out.push_str(", label: ")
+                    out.push_str(js_str(lbl))
+                    out.push_str(" } }")
+                }
+            }
+        }
+        ei += 1u64
+    }
+
+    out.push_str("] }")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{ nodes: [], edges: [] }" }
+}
+
+@derive(Copy, Eq)
+priv enum GlobalSource {
+    Nx,
+    Turbo,
+    RootTsConfig,
+}
+
+priv fn detect_global_source(names: [str]) -> GlobalSource {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] != ROOT_TSCONFIG_NAMED_INPUT {
+            if names[i] == TURBO_GLOBAL_DEPENDENCIES {
+                return GlobalSource.Turbo
+            }
+            return GlobalSource.Nx
+        }
+        i += 1u64
+    }
+    GlobalSource.RootTsConfig
+}
+
+priv fn generate_global_banner_html(report: AffectedReport) -> str {
+    if report.global_triggers.is_empty() { return "" }
+
+    let project_count: str = format_commas(report.projects.len())
+    let trigger_count: u64 = report.global_triggers.len()
+    let plural: str = if trigger_count == 1u64 { "" } else { "s" }
+
+    let input_names: Vec<str> = []
+    let rows = std.bytes.Bytes.with_capacity(512u64)
+    let i: u64 = 0u64
+    while i < trigger_count {
+        let gt: view GlobalTrigger = report.global_triggers[i]
+        input_names.push(gt.named_input.clone())
+        rows.push_str("<div class=\"global-banner-row\"><span class=\"file\">")
+        rows.push_str(html_escape(gt.file))
+        rows.push_str("</span><span class=\"arrow\">&larr; matched</span><span class=\"input\">")
+        rows.push_str(html_escape(gt.named_input))
+        rows.push_str("</span><span class=\"pattern\">")
+        rows.push_str(html_escape(gt.raw_pattern))
+        rows.push_str("</span></div>")
+        i += 1u64
+    }
+
+    let source: GlobalSource = detect_global_source(input_names.view_of())
+    let summary: str = match source {
+        .Turbo => "<strong>${trigger_count}</strong> changed file${plural} matched Turborepo <code>globalDependencies</code> workspace-root pattern${plural}, so all <strong>${project_count}</strong> projects are marked affected &mdash; the same as <code>turbo run</code> would do."
+        .Nx => "<strong>${trigger_count}</strong> changed file${plural} matched Nx <code>namedInputs</code> workspace-root pattern${plural}, so all <strong>${project_count}</strong> projects are marked affected &mdash; the same as <code>nx affected</code> would do."
+        .RootTsConfig => "The workspace-root <code>${domino.oxc.ROOT_TSCONFIG_FILE}</code> changed. Its path aliases drive module resolution for every project, so all <strong>${project_count}</strong> projects are marked affected."
+    }
+
+    let rows_str: str = bytes_to_str_or(rows, "")
+    "<section class=\"global-banner\" role=\"status\" aria-labelledby=\"gbanner-title\"><div class=\"global-banner-head\"><h3 id=\"gbanner-title\">Global invalidation detected</h3></div><p>${summary}</p><div class=\"global-banner-list\">${rows_str}</div><p>Semantic analysis of the other changed files still ran &mdash; the <em>Detailed impact analysis</em> section below separates projects affected by real code signal from those only swept up by the global rule.</p></section>"
+}
+
+priv fn is_globally_invalidated_only(project: AffectedProjectInfo) -> bool {
+    if project.causes.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < project.causes.len() {
+        if !(project.causes[i] is .GlobalInvalidation { .. }) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn push_html_escaped(mut out: std.bytes.Bytes, s: str) {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c == 38u8 {
+            out.push_str("&amp;")
+        } else if c == 60u8 {
+            out.push_str("&lt;")
+        } else if c == 62u8 {
+            out.push_str("&gt;")
+        } else if c == 34u8 {
+            out.push_str("&quot;")
+        } else if c == 39u8 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+}
+
+priv fn push_cause_html(mut out: std.bytes.Bytes, cause: AffectCause) {
+    out.push_str("<li class=\"cause-item\">")
+    match cause {
+        .DirectChange { file, symbol, line } => {
+            out.push_str("<span class=\"cause-type direct\">Direct Change</span><div class=\"cause-details\">")
+            let loc: str = if line == 0u64 {
+                if symbol.is_some() { " (deleted)" } else { "" }
+            } else {
+                " (line ${line})"
+            }
+            out.push_str("File: <span class=\"code-path\">")
+            push_html_escaped(mut out, file)
+            out.push_str("</span>${loc}")
+            if symbol is .Some(sym) {
+                out.push_str("<br/>Symbol: <span class=\"symbol\">")
+                push_html_escaped(mut out, sym)
+                out.push_str("</span>")
+            }
+            out.push_str("</div>")
+        }
+        .ImportedSymbol { source_project, symbol, via_file, source_file } => {
+            out.push_str("<span class=\"cause-type imported\">Imported Symbol</span><div class=\"cause-details\">Symbol: <span class=\"symbol\">")
+            push_html_escaped(mut out, symbol)
+            out.push_str("</span><br/>From project: <strong>")
+            push_html_escaped(mut out, source_project)
+            out.push_str("</strong><br/>Source: <span class=\"code-path\">")
+            push_html_escaped(mut out, source_file)
+            out.push_str("</span><br/>Imported in: <span class=\"code-path\">")
+            push_html_escaped(mut out, via_file)
+            out.push_str("</span></div>")
+        }
+        .ReExported { through_file, symbol, source_file } => {
+            out.push_str("<span class=\"cause-type reexported\">Re-exported</span><div class=\"cause-details\">Symbol: <span class=\"symbol\">")
+            push_html_escaped(mut out, symbol)
+            out.push_str("</span><br/>Source: <span class=\"code-path\">")
+            push_html_escaped(mut out, source_file)
+            out.push_str("</span><br/>Re-exported via: <span class=\"code-path\">")
+            push_html_escaped(mut out, through_file)
+            out.push_str("</span></div>")
+        }
+        .ImplicitDependency { depends_on } => {
+            out.push_str("<span class=\"cause-type implicit\">Implicit Dependency</span><div class=\"cause-details\">Depends on: <strong>")
+            push_html_escaped(mut out, depends_on)
+            out.push_str("</strong></div>")
+        }
+        .TargetConfigDependency { depends_on } => {
+            out.push_str("<span class=\"cause-type implicit\">Target Config Dependency</span><div class=\"cause-details\">Named in a target's <code>inputs</code> / <code>dependsOn</code>: <strong>")
+            push_html_escaped(mut out, depends_on)
+            out.push_str("</strong></div>")
+        }
+        .AssetChange { asset_file, referenced_in, line } => {
+            out.push_str("<span class=\"cause-type asset\">Asset Change</span><div class=\"cause-details\">Asset: <span class=\"code-path\">")
+            push_html_escaped(mut out, asset_file)
+            out.push_str("</span><br/>Referenced in: <span class=\"code-path\">")
+            push_html_escaped(mut out, referenced_in)
+            out.push_str("</span> (line ${line})</div>")
+        }
+        .LockfileChange { dependency, importing_file } => {
+            out.push_str("<span class=\"cause-type lockfile\">Lockfile Change</span><div class=\"cause-details\">Dependency: <span class=\"symbol\">")
+            push_html_escaped(mut out, dependency)
+            out.push_str("</span><br/>Imported in: <span class=\"code-path\">")
+            push_html_escaped(mut out, importing_file)
+            out.push_str("</span></div>")
+        }
+        .TsconfigPathAlias { alias, importing_files, file_count } => {
+            out.push_str("<span class=\"cause-type lockfile\">Path Alias Change</span><div class=\"cause-details\">Alias: <span class=\"symbol\">")
+            push_html_escaped(mut out, alias)
+            out.push_str("</span> in tsconfig.base.json<br/>Used in: ")
+            let fi: u64 = 0u64
+            while fi < importing_files.len() {
+                if fi > 0u64 { out.push_str(", ") }
+                out.push_str("<span class=\"code-path\">")
+                push_html_escaped(mut out, importing_files[fi])
+                out.push_str("</span>")
+                fi += 1u64
+            }
+            if file_count > importing_files.len() {
+                let unlisted: u64 = file_count - importing_files.len()
+                out.push_str(" and ${unlisted} more")
+            }
+            out.push_str("</div>")
+        }
+        .GlobalInvalidation { file, named_input } => {
+            out.push_str("<span class=\"cause-type global\">Global Invalidation</span><div class=\"cause-details\">Triggered by: <span class=\"code-path\">")
+            push_html_escaped(mut out, file)
+            out.push_str("</span> &nbsp;&larr;&nbsp; matched <code>")
+            push_html_escaped(mut out, named_input)
+            out.push_str("</code></div>")
+        }
+    }
+    out.push_str("</li>")
+}
+
+priv fn generate_details_html(report: AffectedReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+
+    let global_only_idxs: Vec<u64> = []
+    let semantic_idxs: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < report.projects.len() {
+        if is_globally_invalidated_only(report.projects[i]) {
+            global_only_idxs.push(i)
+        } else {
+            semantic_idxs.push(i)
+        }
+        i += 1u64
+    }
+
+    let si: u64 = 0u64
+    while si < semantic_idxs.len() {
+        let project: view AffectedProjectInfo = report.projects[semantic_idxs[si]]
+        let has_direct: bool = false
+        let has_imported: bool = false
+        let ci: u64 = 0u64
+        while ci < project.causes.len() {
+            match project.causes[ci] {
+                .DirectChange { .. }
+                | .AssetChange { .. }
+                | .LockfileChange { .. }
+                | .TsconfigPathAlias { .. } => { has_direct = true }
+                .ImportedSymbol { .. } => { has_imported = true }
+                _ => ()
+            }
+            ci += 1u64
+        }
+
+        let badge: str = if has_direct && has_imported {
+            "<span class=\"affect-badge badge-both\">Direct + Affected</span>"
+        } else if has_direct {
+            "<span class=\"affect-badge badge-direct\">Direct</span>"
+        } else {
+            "<span class=\"affect-badge badge-affected\">Affected</span>"
+        }
+        let filter_type: str = if has_direct && has_imported {
+            "both"
+        } else if has_direct {
+            "direct"
+        } else {
+            "affected"
+        }
+        let cnt: u64 = project.causes.len()
+        let cplural: str = if cnt == 1u64 { "" } else { "s" }
+
+        out.push_str("<div class=\"project-card\" data-filter-type=\"${filter_type}\"><details><summary><div class=\"project-name\"><span>")
+        out.push_str(html_escape(project.name))
+        out.push_str("</span></div><div class=\"badge-container\">${badge}<span class=\"affect-badge\">${cnt} cause${cplural}</span></div></summary><div class=\"cause-list-container\"><ul class=\"cause-list\">")
+
+        let cj: u64 = 0u64
+        while cj < project.causes.len() {
+            push_cause_html(mut out, project.causes[cj])
+            cj += 1u64
+        }
+        out.push_str("</ul></div></details></div>")
+        si += 1u64
+    }
+
+    if !global_only_idxs.is_empty() {
+        let inputs_set: Set<str> = Set.new()
+        let gi: u64 = 0u64
+        while gi < global_only_idxs.len() {
+            let proj: view AffectedProjectInfo = report.projects[global_only_idxs[gi]]
+            let ci: u64 = 0u64
+            while ci < proj.causes.len() {
+                if proj.causes[ci] is .GlobalInvalidation { named_input, .. } {
+                    let _ = inputs_set.insert(named_input.clone())
+                }
+                ci += 1u64
+            }
+            gi += 1u64
+        }
+        let inputs_vec: Vec<str> = inputs_set.items()
+        let group_label: str = if inputs_vec.len() == 1u64 {
+            " via <code>${html_escape(inputs_vec[0u64])}</code>"
+        } else {
+            match detect_global_source(inputs_vec.view_of()) {
+                .Nx => " via Nx <code>namedInputs</code>"
+                .Turbo => " via Turborepo <code>globalDependencies</code>"
+                .RootTsConfig => ""
+            }
+        }
+        let gcount: str = format_commas(global_only_idxs.len())
+        out.push_str("<details class=\"global-only-group\"><summary><strong>${gcount}</strong> projects globally invalidated${group_label}</summary><div class=\"global-only-inner\">")
+        let gk: u64 = 0u64
+        while gk < global_only_idxs.len() {
+            let pname: str = report.projects[global_only_idxs[gk]].name
+            out.push_str("<span class=\"global-only-pill\">")
+            out.push_str(html_escape(pname))
+            out.push_str("</span>")
+            gk += 1u64
+        }
+        out.push_str("</div></details>")
+    }
+
+    bytes_to_str_or(out, "")
+}
+
+pub fn render_html_report(report: AffectedReport) -> str {
+    let graph: str = generate_cytoscape_graph(report)
+    let details: str = generate_details_html(report)
+    let global_banner: str = generate_global_banner_html(report)
+    let metadata_script: str = generate_metadata_script(report)
+    let total_projects: str = format_commas(report.projects.len())
+    let total_causes_n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < report.projects.len() {
+        total_causes_n += report.projects[i].causes.len()
+        i += 1u64
+    }
+    let total_causes: str = format_commas(total_causes_n)
+    let sem_count: str = format_commas(report.totals.semantically_affected)
+    let glob_count: str = format_commas(report.totals.globally_invalidated)
+    let split_style: str = if report.global_triggers.is_empty() { "display: none;" } else { "" }
+
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n<title>domino &middot; Affected Projects Report</title>\n<script defer src=\"https://unpkg.com/cytoscape@3.28.1/dist/cytoscape.min.js\"></script>\n<script defer src=\"https://unpkg.com/dagre@0.8.5/dist/dagre.min.js\"></script>\n<script defer src=\"https://unpkg.com/cytoscape-dagre@2.5.0/cytoscape-dagre.js\"></script>\n")
+    out.push_str("<script>\nconst graphData = ")
+    out.push_str(graph)
+    out.push_str(";\nlet cy;\nfunction initGraph() {\n  if (typeof cytoscape === 'undefined') { return setTimeout(initGraph, 100); }\n  if (typeof cytoscapeDagre !== 'undefined') { cytoscape.use(cytoscapeDagre); }\n  cy = cytoscape({\n    container: document.getElementById('cy'),\n    elements: graphData,\n    style: [\n      { selector: 'node', style: { 'background-color': '#21262d', 'label': 'data(label)', 'color': '#e6edf3', 'text-valign': 'center', 'text-halign': 'center', 'font-size': '12px', 'padding': '12px', 'shape': 'roundrectangle', 'width': 'label', 'height': 'label' } },\n      { selector: 'node[type=\"direct\"]', style: { 'background-color': '#F26F0D', 'border-width': '3px', 'border-color': '#c25608' } },\n      { selector: 'node[type=\"affected\"]', style: { 'background-color': '#79c0ff', 'border-width': '2px', 'border-color': '#388bfd', 'color': '#0d1117' } },\n      { selector: 'edge', style: { 'width': 1.5, 'line-color': '#30363d', 'target-arrow-color': '#30363d', 'target-arrow-shape': 'triangle', 'curve-style': 'bezier', 'label': 'data(label)', 'font-size': '10px', 'color': '#8b949e' } },\n      { selector: 'edge[type=\"implicit\"]', style: { 'line-style': 'dashed', 'line-color': '#e3b341', 'target-arrow-color': '#e3b341' } }\n    ],\n    layout: { name: 'breadthfirst', directed: true, spacingFactor: 1.5, animate: false, fit: true, padding: 30 }\n  });\n  cy.fit(50);\n}\nif (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', initGraph); } else { initGraph(); }\n</script>\n")
+    out.push_str("<style>\nbody { background: #0d1117; color: #e6edf3; font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 24px; }\n.container { max-width: 1200px; margin: 0 auto; }\n#cy { width: 100%; height: 480px; background: #161b22; border: 1px solid #30363d; border-radius: 8px; margin: 16px 0; }\n.summary { display: flex; gap: 16px; flex-wrap: wrap; margin: 16px 0; }\n.stat { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 14px 20px; }\n.global-banner { background: rgba(227, 179, 65, 0.1); border: 1px solid #e3b341; border-radius: 8px; padding: 16px; margin: 16px 0; }\n.project-card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; margin: 8px 0; padding: 12px 16px; }\n.project-card summary { display: flex; justify-content: space-between; cursor: pointer; font-weight: 600; }\n.affect-badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #21262d; margin-left: 6px; }\n.badge-direct { background: #F26F0D; color: #fff; }\n.badge-affected { background: #79c0ff; color: #0d1117; }\n.badge-both { background: #d2a8ff; color: #0d1117; }\n.cause-list { list-style: none; padding: 8px 0 0 0; margin: 0; }\n.cause-item { padding: 8px 0; border-top: 1px solid #21262d; }\n.cause-type { font-size: 11px; font-weight: 600; text-transform: uppercase; padding: 2px 6px; border-radius: 4px; background: #21262d; }\n.code-path, .symbol { font-family: ui-monospace, monospace; font-size: 13px; color: #79c0ff; }\n.global-only-group { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px 16px; margin-top: 16px; }\n.global-only-pill { display: inline-block; background: #21262d; border-radius: 999px; padding: 3px 10px; margin: 4px; font-size: 12px; }\n</style>\n</head>\n<body>\n<div class=\"container\">\n<header><h1>domino &middot; Affected Projects Report</h1><small>v")
+    out.push_str(html_escape(report.version))
+    out.push_str("</small></header>\n")
+    out.push_str(global_banner)
+    out.push_str("\n<div class=\"summary\">\n<div class=\"stat\"><strong>${total_projects}</strong> Affected Projects</div>\n<div class=\"stat\"><strong>${total_causes}</strong> Total Causes</div>\n<div class=\"stat\" style=\"${split_style}\"><strong>${sem_count}</strong> Semantically Affected</div>\n<div class=\"stat\" style=\"${split_style}\"><strong>${glob_count}</strong> Globally Invalidated Only</div>\n</div>\n<section><h2>Dependency Graph</h2><div id=\"cy\"></div></section>\n<section><h2>Detailed impact analysis</h2>")
+    out.push_str(details)
+    out.push_str("</section>\n</div>\n")
+    out.push_str(metadata_script)
+    out.push_str("\n</body>\n</html>\n")
+    bytes_to_str_or(out, "")
+}

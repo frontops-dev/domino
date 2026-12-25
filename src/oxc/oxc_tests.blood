@@ -1,0 +1,81 @@
+namespace domino.oxc
+
+test "parses static and dynamic imports" {
+    let src: str = """
+import Default, { a, b as c, type T } from './foo';
+import * as ns from '@scope/pkg';
+import './side-effect';
+const lazy = () => import('./lazy-mod');
+const dyn = import(variable);
+"""
+    let parsed = parse_file("test.ts", src)
+    assert parsed.imports.len() == 6u64
+    assert parsed.imports[0u64].imported_name == "default"
+    assert parsed.imports[0u64].local_name == "Default"
+    assert parsed.imports[1u64].imported_name == "a"
+    assert parsed.imports[2u64].imported_name == "b"
+    assert parsed.imports[2u64].local_name == "c"
+    assert parsed.imports[3u64].is_type_only
+    assert parsed.imports[4u64].imported_name == "*"
+    assert parsed.imports[4u64].local_name == "ns"
+    assert parsed.imports[5u64].is_dynamic
+    assert parsed.imports[5u64].from_module == "./lazy-mod"
+    // Only the 2 binding static imports are structured (side-effect and dynamic excluded)
+    assert parsed.structured_specifier_offsets.len() == 2u64
+}
+
+test "finds top-level symbols with BOM, CRLF, decorators, and re-exports" {
+    let src: str = "\u{feff}@Decorator()\r\nexport class MyClass {\r\n  x = 1;\r\n}\r\nconst a = 1, b = 2;\r\nexport { Alpha, Beta as Gamma } from './m';\r\nexport default function mainFn() {}\r\n"
+    let parsed = parse_file("test.ts", src)
+    let lines = domino.LineIndex.new(parsed.source)
+
+    assert parsed.find_top_level_symbols(lines, 1u64, 0u64) == ["MyClass"]
+    assert parsed.find_top_level_symbols(lines, 3u64, 2u64) == ["MyClass"]
+    assert parsed.find_top_level_symbols(lines, 5u64, 0u64) == ["a"]
+    assert parsed.find_top_level_symbols(lines, 5u64, 14u64) == ["b"]
+    assert parsed.find_top_level_symbols(lines, 6u64, 0u64) == ["Alpha", "Gamma"]
+    assert parsed.find_top_level_symbols(lines, 7u64, 0u64) == ["default"]
+}
+
+test "local references respect scoping, shadowing, shorthand, JSX, and types" {
+    let src: str = """
+import { Widget, helper } from './lib';
+import * as ui from '@acme/ui';
+
+function f(value: number) { return value; }
+const value = 1;
+export const g = () => ({ value, x: helper(1) });
+export const Comp = () => <Widget title={ui.Title} />;
+export type MyProps = ui.ButtonProps;
+"""
+    let parsed = parse_file("test.tsx", src)
+    let lines = domino.LineIndex.new(parsed.source)
+
+    // `value` referenced on line 4 (param) and line 6 (top-level shorthand)
+    let val_offs = parsed.find_local_ref_offsets("value")
+    assert val_offs.len() == 2u64
+    let (l1, _) = lines.offset_to_line_col(parsed.source, val_offs[0u64].to_u64())
+    let (l2, _) = lines.offset_to_line_col(parsed.source, val_offs[1u64].to_u64())
+    assert l1 == 4u64 && l2 == 6u64
+
+    // `Widget` referenced in JSX `<Widget />`
+    assert parsed.find_local_ref_offsets("Widget").len() == 1u64
+
+    // Namespace member accesses in both value and type positions
+    assert parsed.find_member_access_offsets("ui", "Title").len() == 1u64
+    assert parsed.find_member_access_offsets("ui", "ButtonProps").len() == 1u64
+    assert parsed.find_member_access_offsets("ui", "Missing").len() == 0u64
+}
+
+test "handles regex literals, template strings, and TS generics cleanly" {
+    let src: str = """
+import { fmt } from './fmt';
+const re = /[a-z/]\\/foo/gi;
+const tpl = `hello $${fmt(1 / 2)} world`;
+export const mapFn = <T extends Record<string, number>>(items: Array<T>): T[] => items;
+"""
+    let parsed = parse_file("test.ts", src)
+    assert parsed.find_local_ref_offsets("fmt").len() == 1u64
+    let lines = domino.LineIndex.new(parsed.source)
+    assert parsed.find_top_level_symbols(lines, 4u64, 0u64) == ["mapFn"]
+}

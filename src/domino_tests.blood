@@ -1,0 +1,209 @@
+namespace domino
+
+test "jsonc strips BOM, line/block comments, and trailing commas" {
+    let raw: str = "\u{FEFF}{\n  // line comment\n  \"a\": [1, 2,],\n  \"b\": { \"url\": \"https://example.com//x\", },\n}"
+    let parsed_opt: Option<std.json.Value> = parse_jsonc(raw)
+    assert(parsed_opt.is_some())
+    if parsed_opt is .Some(v) {
+        assert(v.get_view("a").is_some())
+        if v.get_view("b") is .Some(bv) {
+            if bv.get_view("url") is .Some(uv) {
+                assert((uv.as_str() ?? "") == "https://example.com//x")
+            }
+        }
+    }
+}
+
+test "parse_diff tracks changed lines, pure deletions, and cross-project renames" {
+    let diff: str = """
+diff --git a/libs/a/index.ts b/libs/a/index.ts
+index 111..222 100644
+--- a/libs/a/index.ts
++++ b/libs/a/index.ts
+@@ -10,2 +10,0 @@
+-const old1 = 1;
+-const old2 = 2;
+@@ -20 +18,2 @@
++const added1 = 1;
++const added2 = 2;
+diff --git a/libs/old/file.ts b/apps/new/file.ts
+similarity index 100%
+rename from libs/old/file.ts
+rename to apps/new/file.ts
+"""
+    let files: Vec<ChangedFile> = parse_diff(diff)
+    assert(files.len() == 3u64)
+    assert(files[0u64].file_path == "libs/a/index.ts")
+    assert(files[0u64].deleted_lines.len() == 2u64)
+    assert(files[0u64].deleted_lines[0u64] == 10u64)
+    assert(files[0u64].deleted_lines[1u64] == 11u64)
+    assert(files[0u64].changed_lines.len() == 2u64)
+    assert(files[0u64].changed_lines[0u64] == 18u64)
+    assert(files[0u64].changed_lines[1u64] == 19u64)
+    assert(files[1u64].file_path == "apps/new/file.ts")
+    assert(files[2u64].file_path == "libs/old/file.ts")
+}
+
+test "SIMD LineIndex handles CRLF, multibyte UTF-8, and past-EOF" {
+    let src: str = "export const a = '日本語';\r\nexport const b = '🙂';\r\nexport const c = 3;"
+    let idx: LineIndex = LineIndex.new(src)
+    assert(idx.newlines.len() == 2u64)
+    assert(idx.line_to_offset(1u64) == .Some(0u64))
+    assert(idx.line_to_offset(4u64).is_none())
+    let p3: u64 = idx.line_to_offset(3u64) ?? 999u64
+    assert(src[p3..src.len()].starts_with("export const c"))
+    let (line, col) = idx.offset_to_line_col(src, p3 + 7u64)
+    assert(line == 3u64)
+    assert(col == 8u64)
+}
+
+test "lockfile parsers handle npm v3, pnpm multi-doc, yarn classic, yarn berry cacheKey, and bun" {
+    let npm_base: str = """
+{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "dependencies": { "top": "^1.0.0" } },
+    "node_modules/top": { "version": "1.0.0", "dependencies": { "leaf": "^1.0.0" } },
+    "node_modules/leaf": { "version": "1.0.0", "integrity": "sha512-aaa" }
+  }
+}
+"""
+    let npm_head: str = """
+{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "dependencies": { "top": "^1.0.0" } },
+    "node_modules/top": { "version": "1.0.0", "dependencies": { "leaf": "^1.0.0" } },
+    "node_modules/leaf": { "version": "1.0.0", "integrity": "sha512-bbb" }
+  }
+}
+"""
+    let d1: LockfileData = parse_lockfile(npm_base, PackageManager.Npm, [])?
+    let d2: LockfileData = parse_lockfile(npm_head, PackageManager.Npm, [])?
+    let changed: Set<str> = diff_lockfiles(d2, d1)
+    assert(changed.contains("leaf"))
+    let rev: Map<str, Set<str>> = build_reverse_dep_graph(d2)
+    let direct: Set<str> = resolve_to_direct_deps(changed, rev, d2.direct_dependencies)
+    assert(direct.contains("top"))
+    assert(!direct.contains("leaf"))
+
+    let pnpm_txt: str = """
+---
+lockfileVersion: '9.0'
+packages:
+  pm@1.0.0: {}
+---
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      zod:
+        version: 3.22.0
+packages:
+  zod@3.22.0:
+    resolution: { integrity: sha512-z1 }
+"""
+    let dp: LockfileData = parse_lockfile(pnpm_txt, PackageManager.Pnpm, [])?
+    assert(dp.direct_dependencies.contains("zod"))
+    assert(dp.packages.contains("zod@3.22.0"))
+
+    let yb1: str = """
+__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"lodash@npm:^4.17.21":
+  version: 4.17.21
+  checksum: 10c0/aaa
+"""
+    let yb2: str = """
+__metadata:
+  version: 8
+  cacheKey: 11c0
+
+"lodash@npm:^4.17.21":
+  version: 4.17.21
+  checksum: 11c0/bbb
+"""
+    let pkg: Vec<str> = ["{\"dependencies\":{\"lodash\":\"^4.17.21\"}}"]
+    let dy1: LockfileData = parse_lockfile(yb1, PackageManager.Yarn, pkg)?
+    let dy2: LockfileData = parse_lockfile(yb2, PackageManager.Yarn, pkg)?
+    assert(diff_lockfiles(dy2, dy1).is_empty())
+
+    let aff: Set<str> = Set.new()
+    let _ = aff.insert("@scope/pkg")
+    let _ = aff.insert("lodash")
+    assert(match_affected_dependency("@scope/pkg/utils", aff) == .Some("@scope/pkg"))
+    assert(match_affected_dependency("lodash/fp", aff) == .Some("lodash"))
+    assert(match_affected_dependency("./local", aff).is_none())
+}
+
+test "changed_aliases narrows paths-only tsconfig diffs and rejects compilerOption diffs" {
+    let base: str = """
+{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@org/a": ["libs/a/index.ts"],
+      "@org/b/*": ["libs/b/*"]
+    }
+  }
+}
+"""
+    let paths_only: str = """
+{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@org/a": ["libs/a/v2.ts"],
+      "@org/b/*": ["libs/b/*"]
+    }
+  }
+}
+"""
+    let opt_change: str = """
+{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "strict": true,
+    "paths": {
+      "@org/a": ["libs/a/index.ts"],
+      "@org/b/*": ["libs/b/*"]
+    }
+  }
+}
+"""
+    let narrowed: Option<Vec<AliasPattern>> = changed_aliases(base, paths_only)
+    assert(narrowed.is_some())
+    if narrowed is .Some(pats) {
+        assert(pats.len() == 1u64)
+        assert(pats[0u64].alias == "@org/a")
+    }
+    assert(changed_aliases(base, opt_change).is_none())
+}
+
+test "expand_implicit_dependencies handles globs and negations" {
+    let all_projs: Vec<str> = ["lib-a", "lib-b", "lib-internal", "app-web"]
+    let pats: Vec<str> = ["lib-*", "!lib-internal"]
+    let expanded: Vec<str> = expand_implicit_dependencies(pats.view_of(), all_projs.view_of())
+    assert(expanded.len() == 2u64)
+    assert(expanded[0u64] == "lib-a")
+    assert(expanded[1u64] == "lib-b")
+}
+
+test "HTML report escapes closing script tags in metadata JSON" {
+    let report = AffectedReport {
+        projects: [AffectedProjectInfo {
+            name: "bad</script><img onerror=1>",
+            causes: [AffectCause.DirectChange { file: "a.ts", symbol: .Some("x"), line: 1u64 }],
+        }],
+        global_triggers: [],
+        totals: ReportTotals { globally_invalidated: 0u64, semantically_affected: 1u64, overlap: 0u64, changed_files: 1u64 },
+        version: VERSION,
+        run_started_at_unix_secs: 1700000000i64,
+    }
+    let html: str = render_html_report(report)
+    assert(html.contains("id=\"domino-meta\""))
+    assert(!html.contains("bad</script>"))
+    assert(html.contains("bad<\\/script>"))
+}

@@ -136,3 +136,9 @@ tests/fixtures/monorepo/
 # Local Claude Code hooks (user-specific)
 /.claude/hooks.local/
 .DS_Store
+
+# Blood cache and binaries
+.blood/
+/domino
+/domino.exe
+

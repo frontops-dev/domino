@@ -6,6 +6,7 @@
 typedef struct {
     char *data;
     size_t len;
+    void *(*alloc)(size_t);
 } DominoFfiBuf;
 
 int32_t domino_ffi_write(uint64_t ctx, const uint8_t *ptr, size_t len) {
@@ -13,7 +14,7 @@ int32_t domino_ffi_write(uint64_t ctx, const uint8_t *ptr, size_t len) {
     if (!buf) {
         return -1;
     }
-    char *copy = (char *)malloc(len + 1);
+    char *copy = (char *)(buf->alloc ? buf->alloc(len + 1) : malloc(len + 1));
     if (!copy) {
         return -1;
     }

@@ -142,4 +142,6 @@ tests/fixtures/monorepo/
 /domino
 /domino.exe
 *.a
-
+domino_core.dll
+libdomino_core.dylib
+libdomino_core.so

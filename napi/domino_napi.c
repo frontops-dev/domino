@@ -1,17 +1,154 @@
 #define NAPI_VERSION 6
+#if defined(DOMINO_USE_CDYLIB) && !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include <node_api.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(DOMINO_USE_CDYLIB)
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+#else
 #include "domino_ffi.h"
+#endif
 
 typedef struct {
     char *data;
     size_t len;
+    void *(*alloc)(size_t);
 } DominoFfiBuf;
+
+#if defined(DOMINO_USE_CDYLIB)
+typedef void (*fn_blood_thread_enter)(void);
+typedef int32_t (*fn_blood_last_trap_code)(void);
+typedef const char *(*fn_blood_last_trap_msg)(void);
+typedef int32_t (*fn_domino_discover_projects_json)(const uint8_t *, size_t, uint64_t);
+typedef int32_t (*fn_domino_find_affected_json)(const uint8_t *, size_t, uint64_t);
+
+static fn_blood_thread_enter p_blood_thread_enter = NULL;
+static fn_blood_last_trap_code p_blood_last_trap_code = NULL;
+static fn_blood_last_trap_msg p_blood_last_trap_msg = NULL;
+static fn_domino_discover_projects_json p_domino_discover_projects_json = NULL;
+static fn_domino_find_affected_json p_domino_find_affected_json = NULL;
+static bool g_cdylib_loaded = false;
+
+static bool ensure_cdylib_loaded(napi_env env) {
+    if (g_cdylib_loaded) {
+        return true;
+    }
+#if defined(_WIN32)
+    HMODULE self = NULL;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (LPCWSTR)&ensure_cdylib_loaded,
+            &self)) {
+        napi_throw_error(env, NULL, "Failed to locate domino native addon directory");
+        return false;
+    }
+    wchar_t path[4096];
+    DWORD n = GetModuleFileNameW(self, path, (DWORD)(sizeof(path) / sizeof(path[0])));
+    if (n == 0 || n >= (DWORD)(sizeof(path) / sizeof(path[0]))) {
+        napi_throw_error(env, NULL, "Failed to resolve domino native addon path");
+        return false;
+    }
+    wchar_t *slash = wcsrchr(path, L'\\');
+    wchar_t *fslash = wcsrchr(path, L'/');
+    if (fslash && (!slash || fslash > slash)) {
+        slash = fslash;
+    }
+    const wchar_t *dll_name = L"domino_core.dll";
+    if (slash) {
+        slash[1] = L'\0';
+    } else {
+        path[0] = L'\0';
+    }
+    if (wcslen(path) + wcslen(dll_name) + 1 >= (sizeof(path) / sizeof(path[0]))) {
+        napi_throw_error(env, NULL, "domino_core.dll path too long");
+        return false;
+    }
+    wcscat(path, dll_name);
+    HMODULE lib = LoadLibraryW(path);
+    if (!lib) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Failed to load domino_core.dll (Win32 error %lu)", (unsigned long)GetLastError());
+        napi_throw_error(env, NULL, msg);
+        return false;
+    }
+    p_blood_thread_enter = (fn_blood_thread_enter)GetProcAddress(lib, "blood_thread_enter");
+    p_blood_last_trap_code = (fn_blood_last_trap_code)GetProcAddress(lib, "blood_last_trap_code");
+    p_blood_last_trap_msg = (fn_blood_last_trap_msg)GetProcAddress(lib, "blood_last_trap_msg");
+    p_domino_discover_projects_json = (fn_domino_discover_projects_json)GetProcAddress(lib, "domino_discover_projects_json");
+    p_domino_find_affected_json = (fn_domino_find_affected_json)GetProcAddress(lib, "domino_find_affected_json");
+#else
+    Dl_info info;
+    if (!dladdr((void *)&ensure_cdylib_loaded, &info) || !info.dli_fname) {
+        napi_throw_error(env, NULL, "Failed to locate domino native addon directory");
+        return false;
+    }
+    const char *last_slash = strrchr(info.dli_fname, '/');
+    size_t dir_len = last_slash ? (size_t)(last_slash - info.dli_fname + 1) : 0;
+#if defined(__APPLE__)
+    const char *lib_name = "libdomino_core.dylib";
+#else
+    const char *lib_name = "libdomino_core.so";
+#endif
+    size_t lib_len = strlen(lib_name);
+    char *full_path = (char *)malloc(dir_len + lib_len + 1);
+    if (!full_path) {
+        napi_throw_error(env, NULL, "Out of memory");
+        return false;
+    }
+    if (dir_len > 0) {
+        memcpy(full_path, info.dli_fname, dir_len);
+    }
+    memcpy(full_path + dir_len, lib_name, lib_len + 1);
+    void *lib = dlopen(full_path, RTLD_NOW | RTLD_LOCAL);
+    free(full_path);
+    if (!lib) {
+        const char *err = dlerror();
+        napi_throw_error(env, NULL, err ? err : "Failed to load libdomino_core");
+        return false;
+    }
+    p_blood_thread_enter = (fn_blood_thread_enter)dlsym(lib, "blood_thread_enter");
+    p_blood_last_trap_code = (fn_blood_last_trap_code)dlsym(lib, "blood_last_trap_code");
+    p_blood_last_trap_msg = (fn_blood_last_trap_msg)dlsym(lib, "blood_last_trap_msg");
+    p_domino_discover_projects_json = (fn_domino_discover_projects_json)dlsym(lib, "domino_discover_projects_json");
+    p_domino_find_affected_json = (fn_domino_find_affected_json)dlsym(lib, "domino_find_affected_json");
+#endif
+    if (!p_blood_thread_enter || !p_blood_last_trap_code || !p_blood_last_trap_msg ||
+        !p_domino_discover_projects_json || !p_domino_find_affected_json) {
+        napi_throw_error(env, NULL, "Missing required symbol in domino_core library");
+        return false;
+    }
+    g_cdylib_loaded = true;
+    return true;
+}
+
+#define CALL_BLOOD_THREAD_ENTER() p_blood_thread_enter()
+#define CALL_BLOOD_LAST_TRAP_CODE() p_blood_last_trap_code()
+#define CALL_BLOOD_LAST_TRAP_MSG() p_blood_last_trap_msg()
+#define CALL_DOMINO_DISCOVER(p, l, c) p_domino_discover_projects_json((p), (l), (c))
+#define CALL_DOMINO_AFFECTED(p, l, c) p_domino_find_affected_json((p), (l), (c))
+#else
+static bool ensure_cdylib_loaded(napi_env env) {
+    (void)env;
+    return true;
+}
+#define CALL_BLOOD_THREAD_ENTER() blood_thread_enter()
+#define CALL_BLOOD_LAST_TRAP_CODE() blood_last_trap_code()
+#define CALL_BLOOD_LAST_TRAP_MSG() blood_last_trap_msg()
+#define CALL_DOMINO_DISCOVER(p, l, c) domino_discover_projects_json((p), (l), (c))
+#define CALL_DOMINO_AFFECTED(p, l, c) domino_find_affected_json((p), (l), (c))
+#endif
 
 #if defined(_MSC_VER)
 static __declspec(thread) bool g_blood_thread_entered = false;
@@ -21,7 +158,7 @@ static _Thread_local bool g_blood_thread_entered = false;
 
 static void ensure_blood_thread(void) {
     if (!g_blood_thread_entered) {
-        blood_thread_enter();
+        CALL_BLOOD_THREAD_ENTER();
         g_blood_thread_entered = true;
     }
 }
@@ -74,7 +211,7 @@ static bool json_stringify_value(napi_env env, napi_value val, char **out_str, s
 
 static void throw_blood_error(napi_env env, const DominoFfiBuf *buf, int32_t trap_code, const char *fallback) {
     if (trap_code != 0) {
-        const char *msg = blood_last_trap_msg();
+        const char *msg = CALL_BLOOD_LAST_TRAP_MSG();
         napi_throw_error(env, NULL, (msg && msg[0]) ? msg : "Blood runtime trap");
         return;
     }
@@ -103,6 +240,10 @@ static napi_value napi_discover_projects(napi_env env, napi_callback_info info) 
         return NULL;
     }
 
+    if (!ensure_cdylib_loaded(env)) {
+        return NULL;
+    }
+
     char *cwd = NULL;
     size_t cwd_len = 0;
     if (!get_utf8_string(env, argv[0], &cwd, &cwd_len)) {
@@ -110,13 +251,13 @@ static napi_value napi_discover_projects(napi_env env, napi_callback_info info) 
     }
 
     ensure_blood_thread();
-    DominoFfiBuf out = { NULL, 0 };
-    int32_t rc = domino_discover_projects_json(
+    DominoFfiBuf out = { NULL, 0, malloc };
+    int32_t rc = CALL_DOMINO_DISCOVER(
         (const uint8_t *)cwd,
         cwd_len,
         (uint64_t)(uintptr_t)&out
     );
-    int32_t trap = blood_last_trap_code();
+    int32_t trap = CALL_BLOOD_LAST_TRAP_CODE();
     free(cwd);
 
     if (trap != 0 || rc != 0) {
@@ -149,6 +290,10 @@ static napi_value napi_find_affected(napi_env env, napi_callback_info info) {
         return NULL;
     }
 
+    if (!ensure_cdylib_loaded(env)) {
+        return NULL;
+    }
+
     char *opts_json = NULL;
     size_t opts_len = 0;
     if (!json_stringify_value(env, argv[0], &opts_json, &opts_len)) {
@@ -156,13 +301,13 @@ static napi_value napi_find_affected(napi_env env, napi_callback_info info) {
     }
 
     ensure_blood_thread();
-    DominoFfiBuf out = { NULL, 0 };
-    int32_t rc = domino_find_affected_json(
+    DominoFfiBuf out = { NULL, 0, malloc };
+    int32_t rc = CALL_DOMINO_AFFECTED(
         (const uint8_t *)opts_json,
         opts_len,
         (uint64_t)(uintptr_t)&out
     );
-    int32_t trap = blood_last_trap_code();
+    int32_t trap = CALL_BLOOD_LAST_TRAP_CODE();
     free(opts_json);
 
     if (trap != 0 || rc != 0) {

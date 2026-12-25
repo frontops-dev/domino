@@ -10,14 +10,14 @@ const path = require('node:path')
 const REPO_ROOT = path.resolve(__dirname, '..')
 
 const TARGETS = {
-  'x86_64-unknown-linux-gnu': { slug: 'linux-x64-gnu', bloodTarget: 'linux-x64', os: 'linux', arch: 'x64', musl: false, ext: '' },
-  'aarch64-unknown-linux-gnu': { slug: 'linux-arm64-gnu', bloodTarget: 'linux-arm64', os: 'linux', arch: 'arm64', musl: false, ext: '' },
-  'x86_64-unknown-linux-musl': { slug: 'linux-x64-musl', bloodTarget: 'x86_64-unknown-linux-musl', os: 'linux', arch: 'x64', musl: true, ext: '' },
-  'aarch64-unknown-linux-musl': { slug: 'linux-arm64-musl', bloodTarget: 'aarch64-unknown-linux-musl', os: 'linux', arch: 'arm64', musl: true, ext: '' },
-  'aarch64-apple-darwin': { slug: 'darwin-arm64', bloodTarget: 'macos-arm64', os: 'darwin', arch: 'arm64', musl: false, ext: '' },
-  'x86_64-apple-darwin': { slug: 'darwin-x64', bloodTarget: 'macos-x64', os: 'darwin', arch: 'x64', musl: false, ext: '' },
-  'x86_64-pc-windows-msvc': { slug: 'win32-x64-msvc', bloodTarget: 'windows-x64', os: 'win32', arch: 'x64', musl: false, ext: '.exe' },
-  'aarch64-pc-windows-msvc': { slug: 'win32-arm64-msvc', bloodTarget: 'windows-arm64', os: 'win32', arch: 'arm64', musl: false, ext: '.exe' },
+  'x86_64-unknown-linux-gnu': { slug: 'linux-x64-gnu', bloodTarget: 'linux-x64', os: 'linux', arch: 'x64', musl: false, ext: '', useCdylib: false },
+  'aarch64-unknown-linux-gnu': { slug: 'linux-arm64-gnu', bloodTarget: 'linux-arm64', os: 'linux', arch: 'arm64', musl: false, ext: '', useCdylib: false },
+  'x86_64-unknown-linux-musl': { slug: 'linux-x64-musl', bloodTarget: 'x86_64-unknown-linux-musl', os: 'linux', arch: 'x64', musl: true, ext: '', useCdylib: false },
+  'aarch64-unknown-linux-musl': { slug: 'linux-arm64-musl', bloodTarget: 'aarch64-unknown-linux-musl', os: 'linux', arch: 'arm64', musl: true, ext: '', useCdylib: false },
+  'aarch64-apple-darwin': { slug: 'darwin-arm64', bloodTarget: 'macos-arm64', os: 'darwin', arch: 'arm64', musl: false, ext: '', useCdylib: false },
+  'x86_64-apple-darwin': { slug: 'darwin-x64', bloodTarget: 'macos-x64', os: 'darwin', arch: 'x64', musl: false, ext: '', useCdylib: true, cdylibName: 'libdomino_core.dylib' },
+  'x86_64-pc-windows-msvc': { slug: 'win32-x64-msvc', bloodTarget: 'windows-x64', os: 'win32', arch: 'x64', musl: false, ext: '.exe', useCdylib: true, cdylibName: 'domino_core.dll' },
+  'aarch64-pc-windows-msvc': { slug: 'win32-arm64-msvc', bloodTarget: 'windows-arm64', os: 'win32', arch: 'arm64', musl: false, ext: '.exe', useCdylib: true, cdylibName: 'domino_core.dll' },
 }
 
 function isMusl() {
@@ -235,98 +235,142 @@ async function main() {
     const nodeIncludeDir = await ensureNodeHeaders()
     const cc = findCCompiler(targetInfo)
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'domino-napi-build-'))
-    const staticLib = path.join(tmpDir, targetInfo.os === 'win32' ? 'domino.lib' : 'libdomino.a')
     const headerPath = path.join(REPO_ROOT, 'napi', 'domino_ffi.h')
     const nodeOut = path.join(opts.outDir, `domino.${targetInfo.slug}.node`)
 
     try {
-      run(blood, [
-        'build',
-        'domino',
-        ...profileArgs,
-        ...targetArgs,
-        '--emit',
-        'staticlib',
-        '--emit-header',
-        headerPath,
-        '-o',
-        staticLib,
-      ])
-
       const napiSrc = path.join(REPO_ROOT, 'napi', 'domino_napi.c')
       const napiInc = path.join(REPO_ROOT, 'napi')
       const optFlag = opts.release ? '-O3' : '-O0'
 
-      if (targetInfo.os === 'darwin') {
-        const darwinArch = targetInfo.arch === 'arm64' ? 'arm64' : 'x86_64'
-        run(cc, [
-          optFlag,
-          '-arch',
-          darwinArch,
-          '-fPIC',
-          '-bundle',
-          '-undefined',
-          'dynamic_lookup',
-          `-I${nodeIncludeDir}`,
-          `-I${napiInc}`,
-          napiSrc,
-          staticLib,
-          '-lpthread',
-          '-ldl',
-          '-lm',
+      if (targetInfo.useCdylib) {
+        const cdylibOut = path.join(opts.outDir, targetInfo.cdylibName)
+        run(blood, [
+          'build',
+          'domino',
+          ...profileArgs,
+          ...targetArgs,
+          '--emit',
+          'cdylib',
           '-o',
-          nodeOut,
+          cdylibOut,
         ])
-      } else if (targetInfo.os === 'linux') {
-        const extra = []
-        if (targetInfo.musl && cc === 'clang') {
-          extra.push(`--target=${target}`)
+        const coreSizeMb = (fs.statSync(cdylibOut).size / (1024 * 1024)).toFixed(2)
+        console.log(`Built Blood cdylib: ${cdylibOut} (${coreSizeMb} MB)`)
+
+        if (targetInfo.os === 'darwin') {
+          const darwinArch = targetInfo.arch === 'arm64' ? 'arm64' : 'x86_64'
+          run(cc, [
+            optFlag,
+            '-arch',
+            darwinArch,
+            '-fPIC',
+            '-bundle',
+            '-undefined',
+            'dynamic_lookup',
+            '-DDOMINO_USE_CDYLIB',
+            `-I${nodeIncludeDir}`,
+            `-I${napiInc}`,
+            napiSrc,
+            '-ldl',
+            '-o',
+            nodeOut,
+          ])
+        } else if (targetInfo.os === 'win32') {
+          const nodeLib = await ensureWindowsNodeLib(targetInfo.arch)
+          const winOpt = opts.release ? '/O2' : '/Od'
+          const winObj = path.join(tmpDir, 'domino_napi.obj')
+          run(cc, [
+            winOpt,
+            '/MD',
+            '/LD',
+            '/DDOMINO_USE_CDYLIB',
+            `/Fo${winObj}`,
+            `/I${nodeIncludeDir}`,
+            `/I${napiInc}`,
+            napiSrc,
+            nodeLib,
+            'kernel32.lib',
+            `/Fe${nodeOut}`,
+          ])
+        } else {
+          run(cc, [
+            optFlag,
+            '-fPIC',
+            '-shared',
+            '-DDOMINO_USE_CDYLIB',
+            `-I${nodeIncludeDir}`,
+            `-I${napiInc}`,
+            napiSrc,
+            '-ldl',
+            '-o',
+            nodeOut,
+          ])
         }
-        run(cc, [
-          ...extra,
-          optFlag,
-          '-fPIC',
-          '-shared',
-          `-I${nodeIncludeDir}`,
-          `-I${napiInc}`,
-          napiSrc,
-          staticLib,
-          '-lpthread',
-          '-ldl',
-          '-lm',
-          '-Wl,--exclude-libs,ALL',
+      } else {
+        const staticLib = path.join(tmpDir, targetInfo.os === 'win32' ? 'domino.lib' : 'libdomino.a')
+        run(blood, [
+          'build',
+          'domino',
+          ...profileArgs,
+          ...targetArgs,
+          '--emit',
+          'staticlib',
+          '--emit-header',
+          headerPath,
           '-o',
-          nodeOut,
+          staticLib,
         ])
-        if (opts.release) {
-          try {
-            execFileSync('strip', ['--strip-unneeded', nodeOut], { stdio: 'ignore' })
-          } catch {
-            // optional
+
+        if (targetInfo.os === 'darwin') {
+          const darwinArch = targetInfo.arch === 'arm64' ? 'arm64' : 'x86_64'
+          run(cc, [
+            optFlag,
+            '-arch',
+            darwinArch,
+            '-fPIC',
+            '-bundle',
+            '-undefined',
+            'dynamic_lookup',
+            `-I${nodeIncludeDir}`,
+            `-I${napiInc}`,
+            napiSrc,
+            staticLib,
+            '-lpthread',
+            '-ldl',
+            '-lm',
+            '-o',
+            nodeOut,
+          ])
+        } else if (targetInfo.os === 'linux') {
+          const extra = []
+          if (targetInfo.musl && cc === 'clang') {
+            extra.push(`--target=${target}`)
+          }
+          run(cc, [
+            ...extra,
+            optFlag,
+            '-fPIC',
+            '-shared',
+            `-I${nodeIncludeDir}`,
+            `-I${napiInc}`,
+            napiSrc,
+            staticLib,
+            '-lpthread',
+            '-ldl',
+            '-lm',
+            '-Wl,--exclude-libs,ALL',
+            '-o',
+            nodeOut,
+          ])
+          if (opts.release) {
+            try {
+              execFileSync('strip', ['--strip-unneeded', nodeOut], { stdio: 'ignore' })
+            } catch {
+              // optional
+            }
           }
         }
-      } else if (targetInfo.os === 'win32') {
-        const nodeLib = await ensureWindowsNodeLib(targetInfo.arch)
-        const winOpt = opts.release ? '/O2' : '/Od'
-        const winObj = path.join(tmpDir, 'domino_napi.obj')
-        run(cc, [
-          winOpt,
-          '/MD',
-          '/LD',
-          `/Fo${winObj}`,
-          `/I${nodeIncludeDir}`,
-          `/I${napiInc}`,
-          napiSrc,
-          staticLib,
-          nodeLib,
-          'ws2_32.lib',
-          'bcrypt.lib',
-          'advapi32.lib',
-          'userenv.lib',
-          'ntdll.lib',
-          'shell32.lib',
-          `/Fe${nodeOut}`,
-        ])
       }
 
       const sizeMb = (fs.statSync(nodeOut).size / (1024 * 1024)).toFixed(2)

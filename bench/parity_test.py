@@ -752,6 +752,120 @@ leaf@^2.0.0:
                 failed += 1
                 failures.append("  [FAIL] html-report-meta-valid")
 
+        def assert_meta_parity(name: str, repo_dir: Path, expected_symbols: list[str]):
+            global passed, failed
+            b_html = tmp / f"blood-{name}.html"
+            b_res = run_bin(blood_bin, repo_dir, ["affected", "--base", "main", "--report", str(b_html), "--json"])
+            assert b_res.returncode == 0, b_res.stderr
+            b_match = re.search(r'<script type="application/json" id="domino-meta">(.*?)</script>', b_html.read_text(), re.S)
+            assert b_match is not None
+            b_meta = json.loads(b_match.group(1))
+            b_meta.pop("runStartedAtUnixSecs", None)
+
+            direct_syms = [
+                c.get("symbol")
+                for p in b_meta.get("projects", [])
+                for c in p.get("causes", [])
+                if c.get("type") == "direct_change"
+            ]
+            if rust_bin is not None:
+                r_html = tmp / f"rust-{name}.html"
+                r_res = run_bin(rust_bin, repo_dir, ["affected", "--base", "main", "--report", str(r_html), "--json"])
+                assert r_res.returncode == 0, r_res.stderr
+                r_match = re.search(r'<script type="application/json" id="domino-meta">(.*?)</script>', r_html.read_text(), re.S)
+                assert r_match is not None
+                r_meta = json.loads(r_match.group(1))
+                r_meta.pop("runStartedAtUnixSecs", None)
+                if r_meta == b_meta and direct_syms == expected_symbols:
+                    passed += 1
+                    print(f"  [PASS] {name} -> symbols={direct_syms}")
+                else:
+                    failed += 1
+                    msg = f"  [FAIL] {name}: symbols={direct_syms} expected={expected_symbols}\n    rust : {json.dumps(r_meta, indent=2)}\n    blood: {json.dumps(b_meta, indent=2)}"
+                    print(msg)
+                    failures.append(msg)
+            else:
+                if direct_syms == expected_symbols:
+                    passed += 1
+                    print(f"  [PASS] {name} -> symbols={direct_syms}")
+                else:
+                    failed += 1
+                    msg = f"  [FAIL] {name}: symbols={direct_syms} expected={expected_symbols}"
+                    print(msg)
+                    failures.append(msg)
+
+        r8 = tmp / "repo_multiline_generics"
+        generic_fn_v1 = (
+            "function transformEntry<\n"
+            "  T extends { readonly url?: string; readonly body?: unknown; readonly headers?: unknown },\n"
+            ">(entry: T): T {\n"
+            "  return { ...entry };\n"
+            "}\n"
+            "export { transformEntry };\n"
+        )
+        generic_iface_v1 = (
+            "type ProviderDef = { name: string };\n"
+            "type Schema = { kind: string };\n"
+            "type ExtractPath<T> = T;\n"
+            "type NoInfer<T> = T;\n"
+            "type AuthFn<P, D> = (p: P, d: D) => boolean;\n"
+            "interface BasePage<P, D, Pr, S> {\n"
+            "  auth: AuthFn<P, D>;\n"
+            "  fetch: () => D;\n"
+            "  render: () => void;\n"
+            "  update: () => void;\n"
+            "  providers: Pr;\n"
+            "  schema: S;\n"
+            "}\n"
+            "interface PageProperties<\n"
+            "  TParams,\n"
+            "  TData,\n"
+            "  TProviders extends ProviderDef | undefined = ProviderDef | undefined,\n"
+            "  TSchema extends Schema | undefined = undefined,\n"
+            "  TInferred extends NoInfer<ExtractPath<TData>> = NoInfer<\n"
+            "    ExtractPath<TData>\n"
+            "  >,\n"
+            "> extends Omit<\n"
+            "      BasePage<TParams, TData, TProviders, TSchema>,\n"
+            "      'auth' | 'fetch' | 'render' | 'update'\n"
+            "    >,\n"
+            "    Partial<\n"
+            "      Pick<BasePage<TParams, TData, TProviders, TSchema>, 'providers'>\n"
+            "    > {\n"
+            "  readonly auth?: AuthFn<TParams, TData>;\n"
+            "}\n"
+            "export type { PageProperties };\n"
+        )
+        init_repo(r8, {
+            "nx.json": "{}",
+            "libs/core/project.json": json.dumps({"name": "core", "sourceRoot": "libs/core/src"}),
+            "libs/core/src/entry.ts": generic_fn_v1,
+            "libs/core/src/page.ts": generic_iface_v1,
+        })
+
+        git(r8, "checkout", "-b", "t-generic-fn")
+        commit_changes(r8, {
+            "libs/core/src/entry.ts": generic_fn_v1.replace(">(entry: T): T {", ">(entry: Readonly<T>): T {"),
+        })
+        assert_meta_parity("html-report-meta-multiline-generic-function", r8, ["transformEntry"])
+        git(r8, "checkout", "main")
+
+        git(r8, "checkout", "-b", "t-generic-iface")
+        commit_changes(r8, {
+            "libs/core/src/page.ts": (
+                generic_iface_v1
+                .replace("> extends Omit<", "> extends Omit< /* c1 */")
+                .replace("    >,", "    >, /* c2 */")
+                .replace("    > {", "    > { /* c3 */")
+            ),
+        })
+        assert_meta_parity(
+            "html-report-meta-multiline-generic-interface",
+            r8,
+            ["PageProperties", "PageProperties", "PageProperties"],
+        )
+        git(r8, "checkout", "main")
+
     print("\n==========================================")
     print(f"PARITY SUMMARY: {passed} passed, {failed} failed")
     print("==========================================")

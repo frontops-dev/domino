@@ -117,6 +117,15 @@ priv fn Parser.bump(mut p: Parser) {
     p.lex.advance()
 }
 
+priv fn Parser.split_gt(mut p: Parser) -> bool {
+    let gt_end: u32 = p.lex.cur.start + 1u32
+    if p.lex.split_gt() {
+        p.last_end = gt_end
+        return true
+    }
+    false
+}
+
 priv fn Parser.checkpoint(p: Parser) -> ParserCheckpoint {
     ParserCheckpoint {
         lex_state: p.lex.save(),
@@ -2471,7 +2480,7 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
             // Legacy TS type assertion `<Type>expr`
             p.bump()
             p.parse_type(depth + 1u64)
-            let _ = p.lex.split_gt()
+            let _ = p.split_gt()
             let _ = p.parse_unary(depth + 1u64)
             return expr_none()
         }
@@ -2831,7 +2840,7 @@ priv fn Parser.parse_ts_type_params(mut p: Parser, depth: u64) {
             break
         }
     }
-    let _ = p.lex.split_gt()
+    let _ = p.split_gt()
 }
 
 priv fn Parser.parse_ts_type_args(mut p: Parser, depth: u64) {
@@ -2848,7 +2857,7 @@ priv fn Parser.parse_ts_type_args(mut p: Parser, depth: u64) {
             break
         }
     }
-    let _ = p.lex.split_gt()
+    let _ = p.split_gt()
 }
 
 priv fn Parser.try_parse_ts_type_args_strict(mut p: Parser, depth: u64) -> bool {
@@ -2867,7 +2876,7 @@ priv fn Parser.try_parse_ts_type_args_strict(mut p: Parser, depth: u64) -> bool 
             break
         }
     }
-    p.lex.split_gt()
+    p.split_gt()
 }
 
 priv fn Parser.parse_ts_return_type(mut p: Parser, depth: u64) {

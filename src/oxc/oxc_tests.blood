@@ -164,3 +164,43 @@ test "windows path normalization and prefix stripping" {
     assert domino.strip_prefix_path("C:\\Users\\runner\\repo\\apps\\web\\src\\index.ts", "C:/Users/runner/repo") == .Some("apps/web/src/index.ts")
     assert domino.path_starts_with("C:\\Users\\runner\\repo\\apps\\web", "C:/Users/runner/repo")
 }
+
+test "multiline generic function and interface closing '>' attribute enclosing symbol" {
+    let src: str = """
+function transformEntry<
+  T extends { readonly url?: string; readonly body?: unknown; readonly headers?: unknown },
+>(entry: T): T {
+  return { ...entry };
+}
+
+interface PageProperties<
+  TParams,
+  TData,
+  TProviders extends ProviderDef | undefined = ProviderDef | undefined,
+  TSchema extends Schema | undefined = undefined,
+  TInferred extends NoInfer<ExtractPath<TData>> = NoInfer<
+    ExtractPath<TData>
+  >,
+> extends Omit<
+      BasePage<TParams, TData, TProviders, TSchema>,
+      'auth' | 'fetch' | 'render' | 'update'
+    >,
+    Partial<
+      Pick<BasePage<TParams, TData, TProviders, TSchema>, 'providers'>
+    > {
+  readonly auth?: AuthFn<TParams, TData>;
+}
+"""
+    let parsed = parse_file("generics.ts", src)
+    let lines = domino.LineIndex.new(parsed.source)
+
+    // Line 3: `>(entry: T): T {`
+    assert parsed.find_top_level_symbols(lines, 3u64, 0u64) == ["transformEntry"]
+    // Line 15: `> extends Omit<`
+    assert parsed.find_top_level_symbols(lines, 15u64, 0u64) == ["PageProperties"]
+    // Line 18: `    >,`
+    assert parsed.find_top_level_symbols(lines, 18u64, 0u64) == ["PageProperties"]
+    // Line 21: `    > {`
+    assert parsed.find_top_level_symbols(lines, 21u64, 0u64) == ["PageProperties"]
+}
+

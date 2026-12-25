@@ -150,16 +150,22 @@ pub fn canonical_workspace_root(cwd: str) -> str needs { std.sys.Fs } fails { Do
 
 /// Check if a path is an existing regular file (follows symlinks).
 pub fn is_existing_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    if st.kind is .File { return true }
+    if !(st.kind is .Symlink) { return false }
     let resolved: str = try { std.path.resolve(path)? } catch { std.sys.IoError { .. } => return false }
-    let st: std.sys.Stat = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return false }
-    st.kind is .File
+    let st2: std.sys.Stat = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return false }
+    st2.kind is .File
 }
 
 /// Check if a path is an existing directory (follows symlinks).
 pub fn is_existing_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    if st.kind is .Dir { return true }
+    if !(st.kind is .Symlink) { return false }
     let resolved: str = try { std.path.resolve(path)? } catch { std.sys.IoError { .. } => return false }
-    let st: std.sys.Stat = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return false }
-    st.kind is .Dir
+    let st2: std.sys.Stat = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return false }
+    st2.kind is .Dir
 }
 
 /// Check if anything exists at path.

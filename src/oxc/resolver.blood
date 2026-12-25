@@ -731,6 +731,14 @@ priv fn WorkspaceResolver.resolve_path_candidate(r: WorkspaceResolver, candidate
         return .Some(move p)
     }
 
+    // If the parent directory does not exist on disk, neither `candidate`, `candidate.<ext>`,
+    // nor `candidate/index.<ext>` can exist — avoid 13+ failing stat syscalls.
+    if domino.path_parent(candidate) is .Some(pdir) {
+        if !domino.is_existing_dir(pdir) {
+            return .None
+        }
+    }
+
     // 1. Extension alias remapping (.js -> .ts/.tsx/.js, .jsx -> .tsx/.jsx, .mjs -> .mts/.mjs, .cjs -> .cts/.cjs)
     if candidate.ends_with(".mjs") {
         let stem: str = candidate[0u64..candidate.len() - 4u64].clone()
@@ -885,9 +893,17 @@ priv fn WorkspaceResolver.check_file(r: WorkspaceResolver, abs_path: str) -> Opt
         return .Some(move rel)
     }
     // Fallback to disk for non-indexed files (e.g. .d.ts, root files, symlink targets)
-    if !domino.is_existing_file(abs_path) {
-        return .None
+    let st: std.sys.Stat = try { std.sys.Fs.stat(abs_path)? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind is .File {
+        let canonical: str = try { std.path.resolve(abs_path)? } catch { std.sys.IoError { .. } => abs_path.clone() }
+        return domino.strip_prefix_path(canonical, r.cwd)
     }
-    let canonical: str = try { std.path.resolve(abs_path)? } catch { std.sys.IoError { .. } => abs_path.clone() }
-    domino.strip_prefix_path(canonical, r.cwd)
+    if st.kind is .Symlink {
+        let canonical: str = try { std.path.resolve(abs_path)? } catch { std.sys.IoError { .. } => return .None }
+        let st2: std.sys.Stat = try { std.sys.Fs.stat(canonical)? } catch { std.sys.IoError { .. } => return .None }
+        if st2.kind is .File {
+            return domino.strip_prefix_path(canonical, r.cwd)
+        }
+    }
+    .None
 }

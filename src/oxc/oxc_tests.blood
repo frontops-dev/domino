@@ -79,3 +79,80 @@ export const mapFn = <T extends Record<string, number>>(items: Array<T>): T[] =>
     let lines = domino.LineIndex.new(parsed.source)
     assert parsed.find_top_level_symbols(lines, 4u64, 0u64) == ["mapFn"]
 }
+
+test "union of parenthesized function type keeps class body intact" {
+    let src: str = """
+import { tracedHelper } from './tracing';
+export class IsolatedPlugin {
+  callTraced<T>(
+    store:
+      | ((result: T, extra: string) => Promise<boolean>)
+      | null
+  ): Promise<T> {
+    return Promise.resolve({} as T);
+  }
+  run() {
+    return tracedHelper();
+  }
+}
+"""
+    let parsed = parse_file("isolated.ts", src)
+    let offs = parsed.find_local_ref_offsets("tracedHelper")
+    assert offs.len() == 1u64
+    let lines = domino.LineIndex.new(parsed.source)
+    let (ln, col) = lines.offset_to_line_col(parsed.source, offs[0u64].to_u64())
+    assert parsed.find_top_level_symbols(lines, ln, col) == ["IsolatedPlugin"]
+}
+
+test "nested symbol attribution and non-exported keyword headers match oxc" {
+    let src: str = """
+type Opts<T> = {
+  metric: T;
+};
+function helper() {
+  const inner = {
+    a: 1,
+  };
+  return inner;
+}
+describe('suite', () => {
+  const result = compute({
+    value: 42,
+  });
+});
+"""
+    let parsed = parse_file("parity.ts", src)
+    let lines = domino.LineIndex.new(parsed.source)
+
+    // Non-exported `type` and `function` header col 0 -> [] (offset is on node itself, not a child)
+    assert parsed.find_top_level_symbols(lines, 1u64, 0u64) == []
+    assert parsed.find_top_level_symbols(lines, 2u64, 0u64) == ["Opts"]
+    assert parsed.find_top_level_symbols(lines, 4u64, 0u64) == []
+    // Inside `helper`, outer function overrides inner `const inner`
+    assert parsed.find_top_level_symbols(lines, 6u64, 0u64) == ["helper"]
+    // Inside anonymous `describe(() => ...)`, multi-line `const result` is outermost named ancestor
+    assert parsed.find_top_level_symbols(lines, 11u64, 0u64) == []
+    assert parsed.find_top_level_symbols(lines, 12u64, 0u64) == ["result"]
+}
+
+test "parenthesized object literal with nested destructured arrow does not desync" {
+    let src: str = """
+import { targetFn } from './dep';
+export const Comp = (groups: any[]) => {
+  const mapped = groups.map(g => ({
+    ...g,
+    items: g.items.filter(({ id }) => id > 0),
+    cols: g.cols.map(({ name, type }) => ({ name, type })),
+  }));
+  return targetFn(mapped);
+};
+"""
+    let parsed = parse_file("comp.tsx", src)
+    let offs = parsed.find_local_ref_offsets("targetFn")
+    assert offs.len() == 1u64
+    let lines = domino.LineIndex.new(parsed.source)
+    let (ln, col) = lines.offset_to_line_col(parsed.source, offs[0u64].to_u64())
+    assert parsed.find_top_level_symbols(lines, ln, col) == ["Comp"]
+}
+
+

@@ -7,16 +7,12 @@ pub struct Span {
 }
 
 @derive(Copy, Eq)
-pub enum TopDeclKind {
-    ExportNamedDecl,
+pub enum SymbolNodeKind {
+    NamedDecl,
+    VarDeclaration,
+    ExportNamed,
     ExportSpecifiers,
     ExportDefault,
-    FunctionDecl,
-    ClassDecl,
-    InterfaceDecl,
-    TypeAliasDecl,
-    EnumDecl,
-    VarDecl,
 }
 
 @derive(Eq)
@@ -26,21 +22,18 @@ pub struct ExportSpecSpan {
     pub end: u32
 }
 
-@derive(Eq)
-pub struct VarDeclaratorSpan {
-    pub name: str
+/// Compact AST symbol node for `find_top_level_symbols` (mirrors oxc's ancestor walk).
+/// All spans are byte offsets into `ParsedFile.source`.
+@derive(Copy, Eq)
+pub struct SymbolNode {
+    pub kind: SymbolNodeKind
     pub start: u32
     pub end: u32
-}
-
-/// Top-level declaration entry for fast span lookup in `find_top_level_symbols`.
-pub struct TopDecl {
-    pub kind: TopDeclKind
-    pub start: u32
-    pub end: u32
-    pub name: Option<str>
-    pub specifiers: Vec<ExportSpecSpan>
-    pub declarators: Vec<VarDeclaratorSpan>
+    pub name_start: u32
+    pub name_len: u32
+    pub children_start: u32
+    pub children_len: u16
+    pub spec_idx: u16
 }
 
 /// Lexical scope node (scope 0 is the module/program root with parent = u32.MAX).
@@ -82,7 +75,9 @@ pub struct ParsedFile {
     pub source: str
     pub imports: Vec<domino.Import>
     pub exports: Vec<domino.Export>
-    pub top_decls: Vec<TopDecl>
+    pub symbol_nodes: Vec<SymbolNode>
+    pub symbol_child_spans: Vec<Span>
+    pub export_spec_groups: Vec<Vec<ExportSpecSpan>>
     pub scopes: Vec<ScopeNode>
     pub decls: Vec<ScopeDecl>
     pub refs: Vec<IdentRef>
@@ -214,7 +209,31 @@ pub fn ParsedFile.find_member_access_offsets(file: ParsedFile, ns_name: str, pro
     out
 }
 
-/// Resolve the enclosing top-level symbol(s) at `(line, column)` (1-based line, 0-based char column).
+priv fn symbol_kind_rank(kind: SymbolNodeKind) -> u64 {
+    match kind {
+        .NamedDecl => 0u64
+        .VarDeclaration => 1u64
+        .ExportNamed | .ExportSpecifiers | .ExportDefault => 2u64
+    }
+}
+
+priv fn has_containing_child(spans: [Span], start: u32, len: u16, off: u32) -> bool {
+    let i: u64 = start.to_u64()
+    let end: u64 = i + len.to_u64()
+    let n: u64 = spans.len()
+    let lim: u64 = if end < n { end } else { n }
+    while i < lim {
+        let sp: Span = spans[i]
+        if sp.start <= off && off <= sp.end {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Resolve the enclosing symbol(s) at `(line, column)` (1-based line, 0-based char column).
+/// Mirrors Rust `WorkspaceAnalyzer::find_top_level_symbols` over oxc AST nodes.
 pub fn ParsedFile.find_top_level_symbols(file: ParsedFile, lines: domino.LineIndex, line: u64, column: u64) -> Vec<str> {
     let .Some((line_start, line_end, exact_offset)) = lines.line_col_to_offset(file.source, line, column) else {
         return []
@@ -222,58 +241,110 @@ pub fn ParsedFile.find_top_level_symbols(file: ParsedFile, lines: domino.LineInd
     let line_end_inclusive: u64 = if line_end > 0u64 { line_end - 1u64 } else { 0u64 }
     let off32: u32 = exact_offset.to_u32()
 
-    // Find top-level declaration containing `exact_offset` (smallest span if nested/overlapping)
-    let best_idx: Option<u64> = .None
-    let best_size: u64 = std.u64.MAX
+    // Collect all symbol nodes containing `exact_offset` (inclusive on both ends).
+    let hits: Vec<u64> = []
     let i: u64 = 0u64
-    let n: u64 = file.top_decls.len()
+    let n: u64 = file.symbol_nodes.len()
     while i < n {
-        let d: view TopDecl = file.top_decls[i]
-        if d.start <= off32 && d.end >= off32 {
-            let sz: u64 = (d.end - d.start).to_u64()
-            if sz < best_size {
-                best_size = sz
-                best_idx = .Some(i)
-            }
+        let nd: SymbolNode = file.symbol_nodes[i]
+        if nd.start <= off32 && off32 <= nd.end {
+            hits.push(i)
         }
         i += 1u64
     }
+    if hits.is_empty() { return [] }
 
-    let .Some(idx) = best_idx else { return [] }
-    let decl: view TopDecl = file.top_decls[idx]
+    // Insertion-sort hits innermost-to-outermost: (span size ASC, kind_rank ASC).
+    let m: u64 = hits.len()
+    let a: u64 = 1u64
+    while a < m {
+        let key_idx: u64 = hits[a]
+        let key_nd: SymbolNode = file.symbol_nodes[key_idx]
+        let key_sz: u64 = (key_nd.end - key_nd.start).to_u64()
+        let key_rk: u64 = symbol_kind_rank(key_nd.kind)
+        let b: u64 = a
+        while b > 0u64 {
+            let prev_idx: u64 = hits[b - 1u64]
+            let prev_nd: SymbolNode = file.symbol_nodes[prev_idx]
+            let prev_sz: u64 = (prev_nd.end - prev_nd.start).to_u64()
+            let prev_rk: u64 = symbol_kind_rank(prev_nd.kind)
+            if prev_sz > key_sz || (prev_sz == key_sz && prev_rk > key_rk) {
+                hits[b] = prev_idx
+                b -= 1u64
+            } else {
+                break
+            }
+        }
+        hits[b] = key_idx
+        a += 1u64
+    }
 
-    match decl.kind {
-        .ExportSpecifiers => {
-            let out: Vec<str> = []
-            let j: u64 = 0u64
-            while j < decl.specifiers.len() {
-                let sp: view ExportSpecSpan = decl.specifiers[j]
-                if sp.start.to_u64() <= line_end_inclusive && sp.end.to_u64() >= line_start {
-                    out.push(sp.exported_name.clone())
+    // Walk innermost-to-outermost, mirroring Rust's parent walk.
+    let child_spans_v: [Span] = file.symbol_child_spans.view_of()
+    let found_export_wrapper: bool = false
+    let top_name_start: u32 = 0u32
+    let top_name_len: u32 = 0u32
+    let k: u64 = 0u64
+    while k < m {
+        let nd: SymbolNode = file.symbol_nodes[hits[k]]
+        match nd.kind {
+            .ExportDefault => {
+                return ["default"]
+            }
+            .ExportNamed => {
+                found_export_wrapper = true
+                if nd.name_len > 0u32 {
+                    let s: u64 = nd.name_start.to_u64()
+                    let e: u64 = s + nd.name_len.to_u64()
+                    return [file.source[s..e].clone()]
                 }
-                j += 1u64
+                // Inline declaration with no simple binding (e.g. `export const { a } = ...`)
+                top_name_len = 0u32
             }
-            out
-        }
-        .VarDecl => {
-            // Check if exact_offset lands inside a specific declarator (`const a = 1, b = 2`)
-            let j: u64 = 0u64
-            while j < decl.declarators.len() {
-                let dv: view VarDeclaratorSpan = decl.declarators[j]
-                if dv.start <= off32 && dv.end >= off32 {
-                    return [dv.name.clone()]
+            .ExportSpecifiers => {
+                found_export_wrapper = true
+                if top_name_len == 0u32 && nd.spec_idx != std.u16.MAX {
+                    let g_idx: u64 = nd.spec_idx.to_u64()
+                    if g_idx < file.export_spec_groups.len() {
+                        let specs: view Vec<ExportSpecSpan> = file.export_spec_groups[g_idx]
+                        let out: Vec<str> = []
+                        let j: u64 = 0u64
+                        while j < specs.len() {
+                            let sp: view ExportSpecSpan = specs[j]
+                            if sp.start.to_u64() <= line_end_inclusive && sp.end.to_u64() >= line_start {
+                                out.push(sp.exported_name.clone())
+                            }
+                            j += 1u64
+                        }
+                        if !out.is_empty() {
+                            return out
+                        }
+                    }
                 }
-                j += 1u64
             }
-            // Fallback to first binding identifier (e.g. col 0 on `const`)
-            match decl.name {
-                .Some(nm) => [nm.clone()]
-                .None => []
+            .NamedDecl => {
+                if !found_export_wrapper && nd.name_len > 0u32
+                    && has_containing_child(child_spans_v, nd.children_start, nd.children_len, off32)
+                {
+                    top_name_start = nd.name_start
+                    top_name_len = nd.name_len
+                }
+            }
+            .VarDeclaration => {
+                if !found_export_wrapper && top_name_len == 0u32 && nd.name_len > 0u32 {
+                    top_name_start = nd.name_start
+                    top_name_len = nd.name_len
+                }
             }
         }
-        _ => match decl.name {
-            .Some(nm) => [nm.clone()]
-            .None => []
-        }
+        k += 1u64
+    }
+
+    if top_name_len > 0u32 {
+        let s: u64 = top_name_start.to_u64()
+        let e: u64 = s + top_name_len.to_u64()
+        [file.source[s..e].clone()]
+    } else {
+        []
     }
 }

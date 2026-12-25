@@ -198,7 +198,9 @@ pub fn WorkspaceAnalyzer.new(
             source: raw.source,
             imports: [],
             exports: [],
-            top_decls: parsed.top_decls,
+            symbol_nodes: parsed.symbol_nodes,
+            symbol_child_spans: parsed.symbol_child_spans,
+            export_spec_groups: parsed.export_spec_groups,
             scopes: parsed.scopes,
             decls: parsed.decls,
             refs: parsed.refs,
@@ -299,8 +301,13 @@ priv fn build_import_index_table(
         let target_opt: Option<str> = match fast_hit {
             .Some(hit) => .Some(move hit)
             .None => {
-                let dir_str: str = domino.path_parent(item.importing_file) ?? ""
-                let ck: str = make_index_key(dir_str, item.from_module)
+                let is_rel: bool = item.from_module.starts_with(".") || item.from_module.starts_with("/")
+                let ck: str = if is_rel {
+                    let dir_str: str = domino.path_parent(item.importing_file) ?? ""
+                    make_index_key(dir_str, item.from_module)
+                } else {
+                    item.from_module.clone()
+                }
                 match fallback_cache.get_cloned(ck) {
                     .Some(cached) => cached
                     .None => {
@@ -340,6 +347,7 @@ priv fn build_reexport_index_table(
     resolver: domino.oxc.WorkspaceResolver,
 ) -> Map<str, Vec<ReexportIndexEntry>> needs { std.sys.Fs } {
     let index: Map<str, Vec<ReexportIndexEntry>> = Map.new()
+    let reexport_cache: Map<str, Option<str>> = Map.new()
     let ks: [str] = exports_map.keys_view()
     let vs: [Vec<domino.Export>] = exports_map.values_view()
     let i: u64 = 0u64
@@ -350,7 +358,22 @@ priv fn build_reexport_index_table(
         while j < file_exps.len() {
             let exp: view domino.Export = file_exps[j]
             if exp.re_export_from is .Some(from_mod) {
-                if resolver.resolve_from_file(projects, reexporting_file, from_mod) is .Some(resolved) {
+                let is_rel: bool = from_mod.starts_with(".") || from_mod.starts_with("/")
+                let ck: str = if is_rel {
+                    let dir_str: str = domino.path_parent(reexporting_file) ?? ""
+                    make_index_key(dir_str, from_mod)
+                } else {
+                    from_mod.clone()
+                }
+                let res_opt: Option<str> = match reexport_cache.get_cloned(ck) {
+                    .Some(cached) => cached
+                    .None => {
+                        let r: Option<str> = resolver.resolve_from_file(projects, reexporting_file, from_mod)
+                        reexport_cache.insert(move ck, r.clone())
+                        r
+                    }
+                }
+                if res_opt is .Some(resolved) {
                     let owned_exp: domino.Export = domino.Export {
                         exported_name: exp.exported_name.clone(),
                         local_name: match exp.local_name { .Some(s) => .Some(s.clone()), .None => .None },

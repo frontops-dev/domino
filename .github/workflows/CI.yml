@@ -4,7 +4,6 @@ name: CI
   push:
     branches:
       - main
-      - blood-rewrite
     tags-ignore:
       - '**'
   pull_request:
@@ -37,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -222,6 +221,24 @@ jobs:
           --target ${{ matrix.settings.target }}
           --cli-name domino-${{ matrix.settings.target }}${{ matrix.settings.ext }}
           --out-dir dist-artifacts
+      - name: Run Blood unit tests (macOS)
+        if: matrix.settings.target == 'aarch64-apple-darwin'
+        run: blood test
+      - name: Test N-API bindings (macOS, Node 22)
+        if: matrix.settings.target == 'aarch64-apple-darwin'
+        env:
+          NAPI_RS_NATIVE_LIBRARY_PATH: ${{ github.workspace }}/dist-artifacts/domino.darwin-arm64.node
+        run: npm test
+      - name: Setup Node 20 (macOS)
+        if: matrix.settings.target == 'aarch64-apple-darwin'
+        uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+      - name: Test N-API bindings (macOS, Node 20)
+        if: matrix.settings.target == 'aarch64-apple-darwin'
+        env:
+          NAPI_RS_NATIVE_LIBRARY_PATH: ${{ github.workspace }}/dist-artifacts/domino.darwin-arm64.node
+        run: npm test
       - name: Upload artifacts
         uses: actions/upload-artifact@v6
         with:
@@ -236,8 +253,6 @@ jobs:
       fail-fast: false
       matrix:
         settings:
-          - host: macos-latest
-            target: aarch64-apple-darwin
           - host: windows-latest
             target: x86_64-pc-windows-msvc
         node: ['20', '22']

@@ -65,13 +65,21 @@ runs:
         echo "Downloading ${URL}"
         curl -fsSL --retry 3 --retry-delay 2 "$URL" -o "$ARCHIVE"
         if [ "${{ steps.archive.outputs.ext }}" = "zip" ]; then
-          unzip -q "$ARCHIVE" -d "$DIR"
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -q "$ARCHIVE" -d "$DIR"
+          elif command -v 7z >/dev/null 2>&1; then
+            7z x -y "$ARCHIVE" "-o$DIR" >/dev/null
+          else
+            WIN_ARCHIVE=$(cygpath -w "$ARCHIVE" 2>/dev/null || echo "$ARCHIVE")
+            WIN_DIR=$(cygpath -w "$DIR" 2>/dev/null || echo "$DIR")
+            powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '${WIN_ARCHIVE}' -DestinationPath '${WIN_DIR}' -Force"
+          fi
         else
           tar -xzf "$ARCHIVE" -C "$DIR"
         fi
         rm -f "$ARCHIVE"
 
-    - name: Add Blood to PATH
+    - name: Add Blood to PATH and fetch dependencies
       shell: bash
       run: |
         set -euo pipefail
@@ -88,5 +96,12 @@ runs:
         fi
         BIN_DIR=$(dirname "$BIN_PATH")
         chmod +x "$BIN_PATH" || true
-        echo "$BIN_DIR" >> "$GITHUB_PATH"
+        if [ "${RUNNER_OS}" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then
+          cygpath -w "$BIN_DIR" >> "$GITHUB_PATH"
+        else
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+        fi
         "$BIN_PATH" --version
+        if [ -f "package.blood" ]; then
+          "$BIN_PATH" pkg fetch
+        fi

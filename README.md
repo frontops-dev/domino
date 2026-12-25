@@ -5,59 +5,65 @@
 <h1 align="center">domino</h1>
 
 <p align="center">
-  A high-performance Rust implementation of <b>True Affected</b> — semantic change detection for monorepos using the Oxc parser.
+  A high-performance <b>Blood</b> implementation of <b>True Affected</b> — semantic change detection for monorepos with a pure-Blood Oxc Core subset (lexer, TS/TSX/JS/JSX parser, scope/reference analyzer, and module resolver).
 </p>
 <br />
 
+## Blood Rewrite (`blood-rewrite` branch)
+
+This branch replaces the Rust + N-API codebase with pure [Blood](https://github.com/anomalyco/blood) (`toolchain: "0.0.23"`), including a zero-`unsafe`, arena-free pure-Blood implementation of the Oxc Core subset Domino needs (`src/oxc/`). N-API bindings are dropped for now (WebAssembly may be added later).
+
+### Build & Test (Blood `0.0.23`)
+
+```bash
+# Type-check, lint, and run unit tests
+blood check
+blood lint
+blood test
+
+# Build optimized native release binary
+blood build domino.main --release --opt=3 --lto=full -o ./domino
+
+# Run CLI
+./domino affected --base main --json
+```
+
+### Parity & Benchmarks (Blood vs Rust)
+
+Measured on 4-vCPU Linux x86_64 (Intel Xeon 2.00 GHz), comparing `cargo build --release` (`opt-level=3`, `lto=true`, `codegen-units=1`, `strip=true`) vs `blood build --release --opt=3 --lto=full` across 7 interleaved trials per case with 100% output parity verified before timing:
+
+| Metric / Scenario | Rust + Oxc | Pure Blood | Delta |
+| --- | ---: | ---: | ---: |
+| Cold release build | 235s (3m 55s) | 12.7s | **18.5× faster** |
+| Stripped binary size | 5.40 MiB | 1.84 MiB | **2.94× smaller** |
+| Small (12 proj / 60 files) — core cascade | 39.7 ms (13.8 MB) | 23.2 ms (13.8 MB) | **1.71× faster** |
+| Medium (60 proj / 600 files) — multi-file PR | 204.8 ms (82.5 MB) | 82.2 ms (14.0 MB) | **2.49× faster, 5.9× less RAM** |
+| Large (200 proj / 2,400 files, 365k LOC) — leaf | 447.7 ms (274.5 MB) | 210.5 ms (45.4 MB) | **2.13× faster, 6.0× less RAM** |
+| Large (200 proj / 2,400 files) — core cascade | 480.7 ms (280.4 MB) | 221.8 ms (45.3 MB) | **2.17× faster, 6.2× less RAM** |
+| Large (200 proj / 2,400 files) — multi-file PR | 617.8 ms (292.1 MB) | 237.8 ms (45.6 MB) | **2.60× faster, 6.4× less RAM** |
+| Large (200 proj / 2,400 files) — lockfile full | 517.2 ms (280.4 MB) | 232.5 ms (46.7 MB) | **2.22× faster, 6.0× less RAM** |
+| Large (200 proj / 2,400 files) — tsconfig alias | 649.2 ms (280.4 MB) | 294.7 ms (45.5 MB) | **2.20× faster, 6.2× less RAM** |
+
+Reproduce parity & benchmarks anytime:
+
+```bash
+python3 bench/parity_test.py --blood ./domino --rust /path/to/domino-rust
+python3 bench/benchmark.py   --blood ./domino --rust /path/to/domino-rust --runs 7
+```
+
 ## Overview
 
-domino is a drop-in replacement for the TypeScript version of [traf](https://github.com/lemonade-hq/traf), providing the same semantic analysis capabilities with significantly better performance thanks to Rust and the Oxc parser.
+domino is a drop-in replacement for the TypeScript version of [traf](https://github.com/lemonade-hq/traf), providing semantic change detection at the AST level across Nx, Turborepo, Rush, and generic npm/yarn/pnpm/bun monorepos.
 
 ## Features
 
 - **Semantic Change Detection**: Analyzes actual code changes at the AST level, not just file changes
 - **Cross-File Reference Tracking**: Follows symbol references across your entire workspace
 - **Lockfile Change Detection**: Detects dependency version changes in npm, yarn, pnpm, and bun lockfiles and traces affected projects
-- **Fast Oxc Parser**: 3-5x faster than TypeScript's compiler API
-- **Workspace Support**: Works with Nx, Turborepo, and generic npm/yarn/pnpm/bun workspaces
+- **Pure-Blood Oxc Core (`src/oxc/`)**: Flat byte-offset TS/TSX/JS/JSX lexer, parser, lexical scope/reference analyzer, and zero-syscall in-memory workspace/TS/Node resolver
+- **Workspace Support**: Works with Nx, Turborepo, Rush, and generic npm/yarn/pnpm/bun workspaces
 - **Global Invalidation**: Honors Nx `namedInputs` workspace-root patterns (e.g. `sharedGlobals`) and Turborepo `globalDependencies` from `turbo.json` / `turbo.jsonc`, so a change to a shared root file marks every project affected
-- **Root tsconfig changes**: A change to the workspace-root `tsconfig.base.json` is handled in every workspace type by `--root-tsconfig-strategy` (Node: `rootTsconfigStrategy`). The default, `aliases`, narrows a change to `compilerOptions.paths` alone: files using an added, removed or re-targeted alias are affected, whether they import it, `require` it, `import()` it, side-effect-import it or re-export it (config and other non-source files in a project root count too; `.git`, `node_modules` and files whose first 8 KiB are not UTF-8 are skipped, and a project rooted at the workspace root is checked through its `sourceRoot` only), and what uses them is traced. An import that binds a name is traced like a changed symbol, through the code using it; a named re-export by its name; an `export *` by every name importers take from the barrel, except names the barrel exports itself; and a file that reaches the alias without a binding has every export traced (as does one that only mentions it in a comment, `jest.mock()` or `declare module`, an accepted over-selection). Any other change (another compiler option, `baseUrl`, `extends`, a child `paths` appearing or vanishing under `extends`, an unparseable file, or an alias key with a `*` other than a trailing `/*`) affects every project. `all` always affects every project; `none` treats the file like any other root file. A `namedInputs` entry that lists the file still invalidates globally whatever the strategy
-- **Module Resolution**: Uses oxc_resolver (same as Rolldown and Nova) for accurate module resolution
-
-## Quick Start
-
-```bash
-# Run directly with npx (no installation required)
-npx @front-ops/domino@latest affected
-
-# Show all projects in the workspace
-npx @front-ops/domino@latest affected --all
-```
-
-## Installation
-
-### Using npx (Recommended)
-
-No installation required! Just run:
-
-```bash
-npx @front-ops/domino@latest affected
-```
-
-### Binary Installation
-
-If you prefer to use the standalone binary:
-
-```bash
-# Clone and build from source
-git clone git@github.com:frontops-dev/domino.git
-cd domino
-cargo build --release
-
-# The binary will be available at ./target/release/domino
-# You can then run it from anywhere:
-/path/to/domino/target/release/domino affected
-```
+- **Root tsconfig changes**: A change to the workspace-root `tsconfig.base.json` is handled in every workspace type by `--root-tsconfig-strategy`. The default, `aliases`, narrows a change to `compilerOptions.paths` alone: files using an added, removed or re-targeted alias are affected, whether they import it, `require` it, `import()` it, side-effect-import it or re-export it (config and other non-source files in a project root count too; `.git`, `node_modules` and files whose first 8 KiB are not UTF-8 are skipped, and a project rooted at the workspace root is checked through its `sourceRoot` only), and what uses them is traced. An import that binds a name is traced like a changed symbol, through the code using it; a named re-export by its name; an `export *` by every name importers take from the barrel, except names the barrel exports itself; and a file that reaches the alias without a binding has every export traced (as does one that only mentions it in a comment, `jest.mock()` or `declare module`, an accepted over-selection). Any other change (another compiler option, `baseUrl`, `extends`, a child `paths` appearing or vanishing under `extends`, an unparseable file, or an alias key with a `*` other than a trailing `/*`) affects every project. `all` always affects every project; `none` treats the file like any other root file. A `namedInputs` entry that lists the file still invalidates globally whatever the strategy
 
 ## Usage
 

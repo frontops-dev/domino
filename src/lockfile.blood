@@ -1,0 +1,1275 @@
+namespace domino
+
+/// Maximum lockfile size we will read from disk or git (256 MB).
+pub const MAX_LOCKFILE_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+/// Maximum nesting depth for npm v1 lockfile recursive `dependencies` objects.
+priv const NPM_V1_MAX_DEPTH: u64 = 64u64
+
+/// Maximum package.json size we will load (10 MB).
+priv const MAX_PKG_JSON_BYTES: u64 = 10u64 * 1024u64 * 1024u64
+
+@derive(Eq, Copy, Show)
+pub enum PackageManager {
+    Npm,
+    Yarn,
+    Pnpm,
+    Bun,
+}
+
+@derive(Eq, Show)
+pub struct PackageInfo {
+    pub version: str
+    pub dependencies: Map<str, str>
+    pub integrity: Option<str>
+}
+
+pub struct LockfileData {
+    pub direct_dependencies: Set<str>
+    pub packages: Map<str, PackageInfo>
+    pub integrity_scope: Option<str>
+}
+
+pub fn LockfileData.empty() -> LockfileData {
+    LockfileData {
+        direct_dependencies: Set.new(),
+        packages: Map.new(),
+        integrity_scope: .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Detection helpers
+// ---------------------------------------------------------------------------
+
+/// Auto-detect the package manager by probing for known lockfile names.
+/// Priority: npm > yarn > pnpm > bun.
+pub fn detect_package_manager(cwd: str) -> Option<PackageManager> needs { std.sys.Fs } {
+    if path_exists(path_join(cwd, "package-lock.json")) { return .Some(PackageManager.Npm) }
+    if path_exists(path_join(cwd, "yarn.lock")) { return .Some(PackageManager.Yarn) }
+    if path_exists(path_join(cwd, "pnpm-lock.yaml")) { return .Some(PackageManager.Pnpm) }
+    if path_exists(path_join(cwd, "bun.lock")) { return .Some(PackageManager.Bun) }
+    .None
+}
+
+pub fn lockfile_name(pm: PackageManager) -> str {
+    match pm {
+        .Npm => "package-lock.json"
+        .Yarn => "yarn.lock"
+        .Pnpm => "pnpm-lock.yaml"
+        .Bun => "bun.lock"
+    }
+}
+
+pub fn has_lockfile_changed(changed_files: Vec<ChangedFile>, pm: PackageManager) -> bool {
+    let name: str = lockfile_name(pm)
+    let i: u64 = 0u64
+    while i < changed_files.len() {
+        if changed_files[i].file_path == name { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn is_dependency_manifest(file_path: str, pm: Option<PackageManager>, lockfile_changed: bool) -> bool {
+    if pm is .Some(p) {
+        if file_path == lockfile_name(p) { return true }
+    }
+    file_path == "package.json" && lockfile_changed
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    let t: str = s.trim()
+    if t.is_empty() { return .None }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.len() {
+        let c: u8 = t.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        let digit: u64 = (c - 48u8).to_u64()
+        if val > (18446744073709551615u64 - digit) / 10u64 { return .None }
+        val = val * 10u64 + digit
+        i += 1u64
+    }
+    .Some(val)
+}
+
+/// Read a file at `file_path` from a git revision with MAX_LOCKFILE_BYTES guard.
+/// Returns `.None` when the object does not exist at that revision.
+pub fn get_file_from_revision(repo_path: str, revision: str, file_path: str) -> Option<str> needs { std.sys.Process } fails { DominoError } {
+    let revision_path: str = "${revision}:${file_path}"
+
+    // Phase 1: check size via `git cat-file -s` without materializing content.
+    let size_out = run_git(repo_path, ["cat-file", "-s", revision_path.clone()])?
+    if !git_succeeded(size_out) {
+        let stderr: str = size_out.stderr
+        if stderr.contains("Not a valid object name")
+            || stderr.contains("does not exist")
+            || stderr.contains("bad file")
+        {
+            return .None
+        }
+        fail DominoError { message: "git cat-file -s failed for '${revision_path}': ${stderr.trim()}" }
+    }
+
+    let .Some(size) = parse_u64_strict(size_out.stdout) else {
+        fail DominoError { message: "git cat-file -s returned unparseable size for '${revision_path}': ${size_out.stdout.trim()}" }
+    }
+
+    if size > MAX_LOCKFILE_BYTES {
+        let mb: u64 = MAX_LOCKFILE_BYTES / (1024u64 * 1024u64)
+        fail DominoError { message: "Git object '${revision_path}' exceeds ${mb} MB size limit (${size} bytes)" }
+    }
+
+    // Phase 2: read content (size already validated).
+    let out = run_git(repo_path, ["cat-file", "-p", revision_path.clone()])?
+    if !git_succeeded(out) {
+        fail DominoError { message: "git cat-file -p failed for '${revision_path}' (object exists but content unreadable)" }
+    }
+    .Some(out.stdout)
+}
+
+// ---------------------------------------------------------------------------
+// Lockfile Parsing
+// ---------------------------------------------------------------------------
+
+pub fn parse_lockfile(content: str, pm: PackageManager, pkg_json_contents: Vec<str>) -> LockfileData fails { DominoError } {
+    if content.len() > MAX_LOCKFILE_BYTES {
+        let mb: u64 = MAX_LOCKFILE_BYTES / (1024u64 * 1024u64)
+        fail DominoError { message: "Lockfile exceeds ${mb} MB size limit" }
+    }
+    match pm {
+        .Npm => parse_npm_lockfile(content)?
+        .Pnpm => parse_pnpm_lockfile(content)?
+        .Yarn => parse_yarn_lockfile(content, pkg_json_contents)?
+        .Bun => parse_bun_lockfile(content)?
+    }
+}
+
+priv fn collect_json_dep_keys(obj: std.json.Value, key_name: str, mut out: Set<str>) {
+    if obj.get_view(key_name) is .Some(dv) {
+        match dv {
+            .Object { keys, .. } => {
+                let i: u64 = 0u64
+                while i < std.buf.len(keys) {
+                    let _ = out.insert(keys[i].clone())
+                    i += 1u64
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn collect_json_dep_map(obj: std.json.Value, key_name: str, mut deps: Map<str, str>) {
+    if obj.get_view(key_name) is .Some(dv) {
+        match dv {
+            .Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < std.buf.len(keys) {
+                    let ver: str = match values[i].as_str() {
+                        .Some(s) => s
+                        .None => ""
+                    }
+                    deps.insert(keys[i].clone(), move ver)
+                    i += 1u64
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn parse_npm_lockfile(content: str) -> LockfileData fails { DominoError } {
+    let .Some(parsed) = parse_json(content) else {
+        fail DominoError { message: "npm lockfile: invalid JSON" }
+    }
+
+    let direct_dependencies: Set<str> = Set.new()
+    let packages: Map<str, PackageInfo> = Map.new()
+
+    let lockfile_version: u64 = match parsed.get_view("lockfileVersion") {
+        .Some(v) => v.as_u64() ?? 1u64
+        .None => 1u64
+    }
+
+    if lockfile_version >= 2u64 {
+        if parsed.get_view("packages") is .Some(pkgs_val) {
+            match pkgs_val {
+                .Object { keys, values } => {
+                    let n: u64 = std.buf.len(keys)
+                    packages.reserve(n)
+
+                    if pkgs_val.get_view("") is .Some(root_val) {
+                        collect_json_dep_keys(root_val, "dependencies", mut direct_dependencies)
+                        collect_json_dep_keys(root_val, "devDependencies", mut direct_dependencies)
+                        collect_json_dep_keys(root_val, "optionalDependencies", mut direct_dependencies)
+                    }
+
+                    let i: u64 = 0u64
+                    while i < n {
+                        let key: str = keys[i].clone()
+                        if !key.is_empty() && !package_name_from_key(key).is_empty() {
+                            let val: view std.json.Value = values[i]
+                            let version: str = match val.get_view("version") {
+                                .Some(vv) => match vv.as_str() { .Some(s) => s, .None => "" }
+                                .None => ""
+                            }
+                            let deps: Map<str, str> = Map.new()
+                            collect_json_dep_map(val, "dependencies", mut deps)
+                            collect_json_dep_map(val, "devDependencies", mut deps)
+                            collect_json_dep_map(val, "optionalDependencies", mut deps)
+                            let integrity: Option<str> = match val.get_view("integrity") {
+                                .Some(iv) => iv.as_str()
+                                .None => .None
+                            }
+                            packages.insert(move key, PackageInfo {
+                                version: move version,
+                                dependencies: move deps,
+                                integrity: move integrity,
+                            })
+                        }
+                        i += 1u64
+                    }
+                }
+                _ => ()
+            }
+        }
+    } else if parsed.get_view("dependencies") is .Some(deps_val) {
+        match deps_val {
+            .Object { keys, .. } => {
+                let i: u64 = 0u64
+                while i < std.buf.len(keys) {
+                    let _ = direct_dependencies.insert(keys[i].clone())
+                    i += 1u64
+                }
+            }
+            _ => ()
+        }
+        parse_npm_v1_deps(deps_val, mut packages, 0u64)
+    }
+
+    LockfileData {
+        direct_dependencies: move direct_dependencies,
+        packages: move packages,
+        integrity_scope: .None,
+    }
+}
+
+priv fn parse_npm_v1_deps(deps_val: std.json.Value, mut packages: Map<str, PackageInfo>, depth: u64) {
+    if depth > NPM_V1_MAX_DEPTH { return }
+    match deps_val {
+        .Object { keys, values } => {
+            let n: u64 = std.buf.len(keys)
+            let i: u64 = 0u64
+            while i < n {
+                let name: str = keys[i].clone()
+                let val: view std.json.Value = values[i]
+                let version: str = match val.get_view("version") {
+                    .Some(vv) => match vv.as_str() { .Some(s) => s, .None => "" }
+                    .None => ""
+                }
+                let sub_deps: Map<str, str> = Map.new()
+                collect_json_dep_map(val, "requires", mut sub_deps)
+                let integrity: Option<str> = match val.get_view("integrity") {
+                    .Some(iv) => iv.as_str()
+                    .None => .None
+                }
+                packages.insert(move name, PackageInfo {
+                    version: move version,
+                    dependencies: move sub_deps,
+                    integrity: move integrity,
+                })
+                if val.get_view("dependencies") is .Some(nested) {
+                    parse_npm_v1_deps(nested, mut packages, depth + 1u64)
+                }
+                i += 1u64
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn find_last_substr(s: str, needle: str) -> Option<u64> {
+    let n: u64 = s.len()
+    let m: u64 = needle.len()
+    if m == 0u64 || m > n { return .None }
+    let last: Option<u64> = .None
+    let pos: u64 = 0u64
+    while pos + m <= n {
+        let found: Option<u64> = try { .Some(s.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(idx) = found else { break }
+        last = .Some(idx)
+        pos = idx + 1u64
+    }
+    last
+}
+
+priv fn find_byte_from(s: str, target: u8, start: u64) -> Option<u64> {
+    let n: u64 = s.len()
+    let i: u64 = start
+    while i < n {
+        if s.byte(i) == target { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rfind_byte(s: str, target: u8) -> Option<u64> {
+    let i: u64 = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn trim_quotes(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end && s.byte(start) == 34u8 {
+        start += 1u64
+    }
+    while end > start && s.byte(end - 1u64) == 34u8 {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+/// Extract bare package name from a lockfile key across npm/pnpm/yarn/bun formats.
+pub fn package_name_from_key(key: str) -> str {
+    // npm v3 full paths: "node_modules/debug/node_modules/ms" -> "ms"
+    if find_last_substr(key, "node_modules/") is .Some(last_nm) {
+        let start: u64 = last_nm + 13u64
+        return key[start..key.len()].clone()
+    }
+
+    let stripped0: str = if key.starts_with("/") { key[1u64..key.len()].clone() } else { key.clone() }
+    let search_start0: u64 = if stripped0.starts_with("@") { 1u64 } else { 0u64 }
+    let stripped: str = trim_quotes(stripped0)
+    let search_start: u64 = if stripped.starts_with("@") { 1u64 } else { search_start0 }
+
+    if search_start < stripped.len() {
+        if find_byte_from(stripped, 64u8, search_start) is .Some(at_pos) {
+            if at_pos > 0u64 {
+                return stripped[0u64..at_pos].clone()
+            }
+        }
+    }
+
+    stripped
+}
+
+priv fn yaml_resolve_node(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId {
+    if doc.kind(id) is .Alias {
+        if doc.resolve(id) is .Some(target) { return target }
+    }
+    id
+}
+
+priv fn yaml_scalar_str(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    let target: yaml.NodeId = yaml_resolve_node(doc, id)
+    if doc.kind(target) is .Scalar {
+        return doc.as_str(target)
+    }
+    .None
+}
+
+priv fn yaml_collect_map_keys(doc: yaml.Doc, map_id: yaml.NodeId, mut out: Set<str>) {
+    let resolved: yaml.NodeId = yaml_resolve_node(doc, map_id)
+    if !(doc.kind(resolved) is .Map) { return }
+    let cur: Option<yaml.NodeId> = doc.first_child(resolved)
+    while cur is .Some(k_id) {
+        let .Some(v_id) = doc.next_child(resolved, k_id) else { break }
+        if yaml_scalar_str(doc, k_id) is .Some(name) {
+            let _ = out.insert(move name)
+        }
+        cur = doc.next_child(resolved, v_id)
+    }
+}
+
+priv fn yaml_collect_dep_map(doc: yaml.Doc, map_id: yaml.NodeId, strip_npm_prefix: bool, mut out: Map<str, str>) {
+    let resolved: yaml.NodeId = yaml_resolve_node(doc, map_id)
+    if !(doc.kind(resolved) is .Map) { return }
+    let cur: Option<yaml.NodeId> = doc.first_child(resolved)
+    while cur is .Some(k_id) {
+        let .Some(v_id) = doc.next_child(resolved, k_id) else { break }
+        if yaml_scalar_str(doc, k_id) is .Some(name) {
+            if yaml_scalar_str(doc, v_id) is .Some(ver_raw) {
+                let ver: str = if strip_npm_prefix && ver_raw.starts_with("npm:") {
+                    ver_raw[4u64..ver_raw.len()].clone()
+                } else {
+                    ver_raw
+                }
+                out.insert(move name, move ver)
+            }
+        }
+        cur = doc.next_child(resolved, v_id)
+    }
+}
+
+/// Parse pnpm lockfile (single-document v5-v9 or multi-document pnpm 10).
+priv fn parse_pnpm_lockfile(content: str) -> LockfileData fails { DominoError } {
+    let doc: yaml.Doc = try { yaml.parse_all(content)? } catch {
+        yaml.Error { .. } => fail DominoError { message: "pnpm lockfile: invalid YAML" }
+    }
+    let count: u64 = doc.doc_count()
+    if count == 0u64 {
+        fail DominoError { message: "pnpm lockfile: empty input" }
+    }
+
+    let direct_dependencies: Set<str> = Set.new()
+    let packages: Map<str, PackageInfo> = Map.new()
+
+    let d: u64 = 0u64
+    while d < count {
+        if doc.doc_root(d) is .Some(raw_root) {
+            let root: yaml.NodeId = yaml_resolve_node(doc, raw_root)
+            if doc.kind(root) is .Map {
+                // Collect direct deps from ALL importers (root + workspace packages)
+                if doc.get(root, "importers") is .Some(imp_raw) {
+                    let imp_map: yaml.NodeId = yaml_resolve_node(doc, imp_raw)
+                    if doc.kind(imp_map) is .Map {
+                        let cur: Option<yaml.NodeId> = doc.first_child(imp_map)
+                        while cur is .Some(k_id) {
+                            let .Some(v_id) = doc.next_child(imp_map, k_id) else { break }
+                            let imp_val: yaml.NodeId = yaml_resolve_node(doc, v_id)
+                            if doc.kind(imp_val) is .Map {
+                                if doc.get(imp_val, "dependencies") is .Some(dep_id) {
+                                    yaml_collect_map_keys(doc, dep_id, mut direct_dependencies)
+                                }
+                                if doc.get(imp_val, "devDependencies") is .Some(dep_id) {
+                                    yaml_collect_map_keys(doc, dep_id, mut direct_dependencies)
+                                }
+                                if doc.get(imp_val, "optionalDependencies") is .Some(dep_id) {
+                                    yaml_collect_map_keys(doc, dep_id, mut direct_dependencies)
+                                }
+                            }
+                            cur = doc.next_child(imp_map, v_id)
+                        }
+                    }
+                }
+
+                // Collect packages (later documents overlay/merge earlier documents)
+                if doc.get(root, "packages") is .Some(pkgs_raw) {
+                    let pkgs_map: yaml.NodeId = yaml_resolve_node(doc, pkgs_raw)
+                    if doc.kind(pkgs_map) is .Map {
+                        let cur: Option<yaml.NodeId> = doc.first_child(pkgs_map)
+                        while cur is .Some(k_id) {
+                            let .Some(v_id) = doc.next_child(pkgs_map, k_id) else { break }
+                            if yaml_scalar_str(doc, k_id) is .Some(key_str) {
+                                let (pkg_name, version) = parse_pnpm_package_key(key_str)
+                                if !pkg_name.is_empty() {
+                                    let val_node: yaml.NodeId = yaml_resolve_node(doc, v_id)
+                                    let deps: Map<str, str> = Map.new()
+                                    let integrity: Option<str> = .None
+                                    if doc.kind(val_node) is .Map {
+                                        if doc.get(val_node, "dependencies") is .Some(dep_id) {
+                                            yaml_collect_dep_map(doc, dep_id, false, mut deps)
+                                        }
+                                        if doc.get(val_node, "optionalDependencies") is .Some(dep_id) {
+                                            yaml_collect_dep_map(doc, dep_id, false, mut deps)
+                                        }
+                                        if doc.get(val_node, "resolution") is .Some(res_raw) {
+                                            let res_node: yaml.NodeId = yaml_resolve_node(doc, res_raw)
+                                            if doc.kind(res_node) is .Map {
+                                                if doc.get(res_node, "integrity") is .Some(int_id) {
+                                                    integrity = yaml_scalar_str(doc, int_id)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Merge into existing entry if an earlier YAML document already defined this key
+                                    if packages.get_cloned(key_str) is .Some(existing) {
+                                        let merged_deps: Map<str, str> = existing.dependencies
+                                        let dk: [str] = deps.keys_view()
+                                        let dv: [str] = deps.values_view()
+                                        let di: u64 = 0u64
+                                        while di < dk.len() {
+                                            merged_deps.insert(dk[di].clone(), dv[di].clone())
+                                            di += 1u64
+                                        }
+                                        let merged_ver: str = if !version.is_empty() { version } else { existing.version }
+                                        let merged_int: Option<str> = match integrity {
+                                            .Some(h) => .Some(move h)
+                                            .None => existing.integrity
+                                        }
+                                        packages.insert(move key_str, PackageInfo {
+                                            version: move merged_ver,
+                                            dependencies: move merged_deps,
+                                            integrity: move merged_int,
+                                        })
+                                    } else {
+                                        packages.insert(move key_str, PackageInfo {
+                                            version: move version,
+                                            dependencies: move deps,
+                                            integrity: move integrity,
+                                        })
+                                    }
+                                }
+                            }
+                            cur = doc.next_child(pkgs_map, v_id)
+                        }
+                    }
+                }
+            }
+        }
+        d += 1u64
+    }
+
+    LockfileData {
+        direct_dependencies: move direct_dependencies,
+        packages: move packages,
+        integrity_scope: .None,
+    }
+}
+
+pub fn parse_pnpm_package_key(key: str) -> (str, str) {
+    let k0: str = if key.starts_with("/") { key[1u64..key.len()].clone() } else { key.clone() }
+    // Strip pnpm v6+ parenthesized peer-dep suffix: "foo@1.0.0(bar@2.0.0)" -> "foo@1.0.0"
+    let k1: str = match find_byte_from(k0, 40u8, 0u64) {
+        .Some(p) => k0[0u64..p].clone()
+        .None => k0
+    }
+    let search_start: u64 = if k1.starts_with("@") { 1u64 } else { 0u64 }
+    if search_start < k1.len() {
+        if find_byte_from(k1, 64u8, search_start) is .Some(at_pos) {
+            if at_pos == 0u64 {
+                return (k1, "")
+            }
+            let name: str = k1[0u64..at_pos].clone()
+            let ver_raw: str = k1[at_pos + 1u64..k1.len()].clone()
+            // Strip pnpm v5 underscore peer-dep suffix: "1.0.0_react@16.0.0" -> "1.0.0"
+            let ver: str = match find_byte_from(ver_raw, 95u8, 0u64) {
+                .Some(u) => ver_raw[0u64..u].clone()
+                .None => ver_raw
+            }
+            return (move name, move ver)
+        }
+    }
+    (k1, "")
+}
+
+priv fn extract_direct_deps_into(pkg_json: str, mut out: Set<str>) {
+    if parse_json(pkg_json) is .Some(parsed) {
+        collect_json_dep_keys(parsed, "dependencies", mut out)
+        collect_json_dep_keys(parsed, "devDependencies", mut out)
+        collect_json_dep_keys(parsed, "optionalDependencies", mut out)
+    }
+}
+
+priv fn parse_yarn_lockfile(content: str, pkg_json_contents: Vec<str>) -> LockfileData fails { DominoError } {
+    let direct_dependencies: Set<str> = Set.new()
+    let i: u64 = 0u64
+    while i < pkg_json_contents.len() {
+        extract_direct_deps_into(pkg_json_contents[i], mut direct_dependencies)
+        i += 1u64
+    }
+
+    if content.contains("__metadata:") {
+        let (packages, scope) = parse_yarn_berry_packages(content)?
+        return LockfileData {
+            direct_dependencies: move direct_dependencies,
+            packages: move packages,
+            integrity_scope: move scope,
+        }
+    }
+
+    let packages = parse_yarn_classic_packages(content)
+    LockfileData {
+        direct_dependencies: move direct_dependencies,
+        packages: move packages,
+        integrity_scope: .None,
+    }
+}
+
+priv fn extract_yarn_berry_name(key: str) -> str {
+    let first0: str = match find_byte_from(key, 44u8, 0u64) {
+        .Some(c) => key[0u64..c].clone()
+        .None => key.clone()
+    }
+    let first: str = first0.trim()
+    let protocols: Vec<str> = ["@npm:", "@workspace:", "@patch:", "@file:", "@link:", "@portal:"]
+    let p: u64 = 0u64
+    while p < protocols.len() {
+        if find_last_substr(first, protocols[p]) is .Some(pos) {
+            return first[0u64..pos].clone()
+        }
+        p += 1u64
+    }
+    if rfind_byte(first, 64u8) is .Some(at_pos) {
+        if at_pos > 0u64 {
+            return first[0u64..at_pos].clone()
+        }
+    }
+    first
+}
+
+priv fn parse_yarn_berry_packages(content: str) -> (Map<str, PackageInfo>, Option<str>) fails { DominoError } {
+    let doc: yaml.Doc = try { yaml.parse(content)? } catch {
+        yaml.Error { .. } => fail DominoError { message: "yarn berry lockfile: invalid YAML" }
+    }
+    let packages: Map<str, PackageInfo> = Map.new()
+    let .Some(raw_root) = doc.root_id() else { return (move packages, .None) }
+    let root: yaml.NodeId = yaml_resolve_node(doc, raw_root)
+    if !(doc.kind(root) is .Map) { return (move packages, .None) }
+
+    let cache_key: Option<str> = .None
+    if doc.get(root, "__metadata") is .Some(meta_raw) {
+        let meta: yaml.NodeId = yaml_resolve_node(doc, meta_raw)
+        if doc.kind(meta) is .Map {
+            if doc.get(meta, "cacheKey") is .Some(ck_id) {
+                cache_key = yaml_scalar_str(doc, ck_id)
+            }
+        }
+    }
+
+    let cur: Option<yaml.NodeId> = doc.first_child(root)
+    while cur is .Some(k_id) {
+        let .Some(v_id) = doc.next_child(root, k_id) else { break }
+        if yaml_scalar_str(doc, k_id) is .Some(key_str) {
+            if key_str != "__metadata" && key_str.contains("@") && !extract_yarn_berry_name(key_str).is_empty() {
+                let entry: yaml.NodeId = yaml_resolve_node(doc, v_id)
+                if doc.kind(entry) is .Map {
+                    let version_str: str = match doc.get(entry, "version") {
+                        .Some(vid) => yaml_scalar_str(doc, vid) ?? ""
+                        .None => ""
+                    }
+                    let deps: Map<str, str> = Map.new()
+                    if doc.get(entry, "dependencies") is .Some(did) {
+                        yaml_collect_dep_map(doc, did, true, mut deps)
+                    }
+                    if doc.get(entry, "optionalDependencies") is .Some(did) {
+                        yaml_collect_dep_map(doc, did, true, mut deps)
+                    }
+                    if doc.get(entry, "peerDependencies") is .Some(did) {
+                        yaml_collect_dep_map(doc, did, true, mut deps)
+                    }
+                    let integrity: Option<str> = match doc.get(entry, "checksum") {
+                        .Some(cid) => yaml_scalar_str(doc, cid)
+                        .None => .None
+                    }
+                    packages.insert(move key_str, PackageInfo {
+                        version: move version_str,
+                        dependencies: move deps,
+                        integrity: move integrity,
+                    })
+                }
+            }
+        }
+        cur = doc.next_child(root, v_id)
+    }
+
+    (move packages, move cache_key)
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+/// Match Yarn Classic entry header grammar:
+/// `^("?@?[^@"\s]+@[^":\s]+"?(?:,\s*"?@?[^@"\s]+@[^":\s]+"?)*):`
+/// Returns the captured group 1 (everything before `:`).
+priv fn parse_yarn_classic_header(line: str) -> Option<str> {
+    let n: u64 = line.len()
+    let pos: u64 = 0u64
+    let items: u64 = 0u64
+
+    loop {
+        if items > 0u64 {
+            if pos >= n || line.byte(pos) != 44u8 { break }
+            pos += 1u64
+            while pos < n && is_ascii_ws(line.byte(pos)) {
+                pos += 1u64
+            }
+        }
+
+        // Optional leading `"`
+        let quoted: bool = false
+        if pos < n && line.byte(pos) == 34u8 {
+            quoted = true
+            pos += 1u64
+        }
+        // Optional leading `@` (scoped package)
+        if pos < n && line.byte(pos) == 64u8 { pos += 1u64 }
+
+        // [^@"\s]+
+        let name_start: u64 = pos
+        while pos < n {
+            let c: u8 = line.byte(pos)
+            if c == 64u8 || c == 34u8 || is_ascii_ws(c) { break }
+            pos += 1u64
+        }
+        if pos == name_start { return .None }
+
+        // Literal `@`
+        if pos >= n || line.byte(pos) != 64u8 { return .None }
+        pos += 1u64
+
+        // [^":\s]+ (and stop at `,` when unquoted so multi-selector headers like `a@^1, b@^2:` parse)
+        let ver_start: u64 = pos
+        while pos < n {
+            let c: u8 = line.byte(pos)
+            if c == 34u8 || c == 58u8 || is_ascii_ws(c) || (!quoted && c == 44u8) { break }
+            pos += 1u64
+        }
+        if pos == ver_start { return .None }
+
+        // Optional trailing `"`
+        if pos < n && line.byte(pos) == 34u8 { pos += 1u64 }
+
+        items += 1u64
+        if pos < n && line.byte(pos) == 58u8 {
+            return .Some(line[0u64..pos].clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_yarn_classic_dep_line(line: str) -> Option<(str, str)> {
+    let t: str = line.trim()
+    if t.is_empty() || t.ends_with(":") { return .None }
+
+    if t.starts_with("\"") {
+        let rest0: str = t[1u64..t.len()].clone()
+        let .Some(end_quote) = find_byte_from(rest0, 34u8, 0u64) else { return .None }
+        let name: str = rest0[0u64..end_quote].clone()
+        let rest: str = rest0[end_quote + 1u64..rest0.len()].trim()
+        let ver: str = trim_quotes(rest)
+        return .Some((move name, move ver))
+    }
+
+    let .Some(sp) = find_byte_from(t, 32u8, 0u64) else { return .None }
+    let name: str = trim_quotes(t[0u64..sp].clone())
+    let ver: str = trim_quotes(t[sp + 1u64..t.len()].clone())
+    .Some((move name, move ver))
+}
+
+priv fn parse_yarn_classic_packages(content: str) -> Map<str, PackageInfo> {
+    let packages: Map<str, PackageInfo> = Map.new()
+
+    let current_key: Option<str> = .None
+    let current_version: str = ""
+    let current_deps: Map<str, str> = Map.new()
+    let current_integrity: Option<str> = .None
+    let in_dependencies: bool = false
+
+    let lines: Vec<str> = content.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i]
+        let trimmed: str = line.trim()
+        if line.starts_with("#") || trimmed.is_empty() {
+            in_dependencies = false
+            if current_key is .Some(key) {
+                let owned_key: str = key.clone()
+                packages.insert(move owned_key, PackageInfo {
+                    version: move current_version,
+                    dependencies: move current_deps,
+                    integrity: move current_integrity,
+                })
+                current_version = ""
+                current_deps = Map.new()
+                current_integrity = .None
+            }
+            current_key = .None
+            i += 1u64
+            continue
+        }
+
+        if !line.starts_with(" ") && !line.starts_with("\t") {
+            if current_key is .Some(key) {
+                let owned_key: str = key.clone()
+                packages.insert(move owned_key, PackageInfo {
+                    version: move current_version,
+                    dependencies: move current_deps,
+                    integrity: move current_integrity,
+                })
+                current_version = ""
+                current_deps = Map.new()
+                current_integrity = .None
+            }
+            in_dependencies = false
+            current_key = parse_yarn_classic_header(line)
+            i += 1u64
+            continue
+        }
+
+        if trimmed.starts_with("version ") {
+            current_version = trim_quotes(trimmed[8u64..trimmed.len()].clone())
+            i += 1u64
+            continue
+        }
+
+        if !in_dependencies && trimmed.starts_with("integrity ") {
+            current_integrity = .Some(trim_quotes(trimmed[10u64..trimmed.len()].clone()))
+            i += 1u64
+            continue
+        }
+
+        if trimmed == "dependencies:" || trimmed == "optionalDependencies:" {
+            in_dependencies = true
+            i += 1u64
+            continue
+        }
+
+        if in_dependencies {
+            if parse_yarn_classic_dep_line(trimmed) is .Some((dep_name, dep_ver)) {
+                current_deps.insert(move dep_name, move dep_ver)
+            } else {
+                in_dependencies = false
+            }
+        }
+        i += 1u64
+    }
+
+    if current_key is .Some(key) {
+        let owned_key: str = key.clone()
+        packages.insert(move owned_key, PackageInfo {
+            version: move current_version,
+            dependencies: move current_deps,
+            integrity: move current_integrity,
+        })
+    }
+
+    packages
+}
+
+priv fn parse_bun_lockfile(content: str) -> LockfileData fails { DominoError } {
+    let .Some(parsed) = parse_jsonc(content) else {
+        fail DominoError { message: "bun lockfile: invalid JSONC" }
+    }
+
+    let direct_dependencies: Set<str> = Set.new()
+    let packages: Map<str, PackageInfo> = Map.new()
+
+    if parsed.get_view("workspaces") is .Some(ws_val) {
+        match ws_val {
+            .Object { values, .. } => {
+                let i: u64 = 0u64
+                while i < std.buf.len(values) {
+                    let entry: view std.json.Value = values[i]
+                    collect_json_dep_keys(entry, "dependencies", mut direct_dependencies)
+                    collect_json_dep_keys(entry, "devDependencies", mut direct_dependencies)
+                    collect_json_dep_keys(entry, "optionalDependencies", mut direct_dependencies)
+                    i += 1u64
+                }
+            }
+            _ => ()
+        }
+    }
+
+    if parsed.get_view("packages") is .Some(pkgs_val) {
+        match pkgs_val {
+            .Object { keys, values } => {
+                let n: u64 = std.buf.len(keys)
+                packages.reserve(n)
+                let i: u64 = 0u64
+                while i < n {
+                    let key: str = keys[i].clone()
+                    match values[i] {
+                        .List { items } => {
+                            let m: u64 = std.buf.len(items)
+                            let version: str = if m > 0u64 {
+                                match items[0u64].as_str() { .Some(s) => s, .None => "" }
+                            } else {
+                                ""
+                            }
+                            let deps: Map<str, str> = Map.new()
+                            let integrity: Option<str> = .None
+                            let j: u64 = 1u64
+                            while j < m {
+                                match items[j] {
+                                    .Object { keys: dk, values: dv } => {
+                                        let di: u64 = 0u64
+                                        while di < std.buf.len(dk) {
+                                            if dv[di].as_str() is .Some(v) {
+                                                deps.insert(dk[di].clone(), move v)
+                                            }
+                                            di += 1u64
+                                        }
+                                    }
+                                    .Str { value } => {
+                                        if integrity.is_none() && is_sri_hash(value) {
+                                            integrity = .Some(value.clone())
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                                j += 1u64
+                            }
+                            packages.insert(move key, PackageInfo {
+                                version: move version,
+                                dependencies: move deps,
+                                integrity: move integrity,
+                            })
+                        }
+                        _ => ()
+                    }
+                    i += 1u64
+                }
+            }
+            _ => ()
+        }
+    }
+
+    LockfileData {
+        direct_dependencies: move direct_dependencies,
+        packages: move packages,
+        integrity_scope: .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reverse Dependency Graph
+// ---------------------------------------------------------------------------
+
+pub fn build_reverse_dep_graph(data: LockfileData) -> Map<str, Set<str>> {
+    let reverse: Map<str, Set<str>> = Map.with_capacity(data.packages.len())
+    let ks: [str] = data.packages.keys_view()
+    let vs: [PackageInfo] = data.packages.values_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let parent_name: str = package_name_from_key(ks[i])
+        let dep_keys: [str] = vs[i].dependencies.keys_view()
+        let j: u64 = 0u64
+        while j < dep_keys.len() {
+            let dep: str = dep_keys[j].clone()
+            let idx: u64 = reverse.ensure(move dep, Set.new())
+            let vals: [Set<str>] = reverse.values_view_mut()
+            let _ = vals[idx].insert(parent_name.clone())
+            j += 1u64
+        }
+        i += 1u64
+    }
+    reverse
+}
+
+pub fn resolve_to_direct_deps(
+    changed_packages: Set<str>,
+    reverse_graph: Map<str, Set<str>>,
+    direct_deps: Set<str>,
+) -> Set<str> {
+    let result: Set<str> = Set.new()
+    let items: [str] = changed_packages.items_view()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let pkg: str = items[i].clone()
+        if direct_deps.contains(pkg) {
+            let _ = result.insert(move pkg)
+        } else {
+            let queue: Vec<str> = [pkg.clone()]
+            let visited: Set<str> = Set.new()
+            let _ = visited.insert(move pkg)
+            while !queue.is_empty() {
+                let current: str = try { queue.pop()? } catch { NotFound { .. } => break }
+                if reverse_graph.get_view(current) is .Some(parents) {
+                    let pitems: [str] = parents.items_view()
+                    let j: u64 = 0u64
+                    while j < pitems.len() {
+                        let parent: str = pitems[j].clone()
+                        if direct_deps.contains(parent) {
+                            let _ = result.insert(move parent)
+                        } else if visited.insert(parent.clone()) {
+                            queue.push(move parent)
+                        }
+                        j += 1u64
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Diffing
+// ---------------------------------------------------------------------------
+
+priv fn is_sri_hash(s: str) -> bool {
+    s.starts_with("sha1-")
+        || s.starts_with("sha256-")
+        || s.starts_with("sha384-")
+        || s.starts_with("sha512-")
+}
+
+priv fn hash_algorithm(hash: str) -> Option<str> {
+    if !is_sri_hash(hash) { return .None }
+    match find_byte_from(hash, 45u8, 0u64) {
+        .Some(dash) => .Some(hash[0u64..dash].clone())
+        .None => .None
+    }
+}
+
+priv fn package_changed(previous: PackageInfo, current: PackageInfo, compare_integrity: bool) -> bool {
+    if previous.version != current.version { return true }
+    if !compare_integrity { return false }
+    if previous.integrity is .Some(before) {
+        if current.integrity is .Some(after) {
+            return hash_algorithm(before) == hash_algorithm(after) && before != after
+        }
+    }
+    false
+}
+
+pub fn diff_lockfile_packages(current: Map<str, PackageInfo>, previous: Map<str, PackageInfo>) -> Set<str> {
+    diff_packages(current, previous, true)
+}
+
+priv fn diff_packages(current: Map<str, PackageInfo>, previous: Map<str, PackageInfo>, compare_integrity: bool) -> Set<str> {
+    let changed: Set<str> = Set.new()
+    let cks: [str] = current.keys_view()
+    let cvs: [PackageInfo] = current.values_view()
+    let i: u64 = 0u64
+    while i < cks.len() {
+        let key: str = cks[i]
+        match previous.get_view(key) {
+            .Some(prev_info) => {
+                if package_changed(prev_info, cvs[i], compare_integrity) {
+                    let _ = changed.insert(package_name_from_key(key))
+                }
+            }
+            .None => {
+                let _ = changed.insert(package_name_from_key(key))
+            }
+        }
+        i += 1u64
+    }
+
+    let pks: [str] = previous.keys_view()
+    let j: u64 = 0u64
+    while j < pks.len() {
+        if !current.contains(pks[j]) {
+            let _ = changed.insert(package_name_from_key(pks[j]))
+        }
+        j += 1u64
+    }
+
+    changed
+}
+
+pub fn diff_lockfiles(current: LockfileData, previous: LockfileData) -> Set<str> {
+    let same_scope: bool = current.integrity_scope == previous.integrity_scope
+    diff_packages(current.packages, previous.packages, same_scope)
+}
+
+// ---------------------------------------------------------------------------
+// High-Level API
+// ---------------------------------------------------------------------------
+
+priv fn read_if_small(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .None }
+    if st.len > MAX_PKG_JSON_BYTES { return .None }
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn extract_workspace_patterns_from_pkg_json(pkg_json: str) -> Vec<str> {
+    let .Some(parsed) = parse_json(pkg_json) else { return [] }
+    let .Some(ws) = parsed.get_view("workspaces") else { return [] }
+    if json_str_list(ws) is .Some(list) { return list }
+    if ws.get_view("packages") is .Some(pkgs) {
+        if json_str_list(pkgs) is .Some(list) { return list }
+    }
+    []
+}
+
+priv fn collect_workspace_pkg_jsons(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let result: Vec<str> = []
+    let .Some(root_content) = read_if_small(path_join(cwd, "package.json")) else { return result }
+    let patterns: Vec<str> = extract_workspace_patterns_from_pkg_json(root_content)
+    result.push(move root_content)
+    if patterns.is_empty() { return result }
+
+    let opts: walk.Options = walk.Options.new([cwd.clone()])
+    opts.hidden = true
+    opts.enter_git = false
+    opts.gitignore = walk.GitIgnorePolicy.RepoOnly
+    opts.excludes.push(walk.Glob.parse("node_modules/"))
+    let walker = walk.Walk.new(opts)
+    loop {
+        let .Some(entry) = walker.next() else { break }
+        if !(entry.kind is .File) || entry.name != "package.json" { continue }
+        let .Some(rel) = strip_prefix_path(entry.path, cwd) else { continue }
+        let .Some(parent) = path_parent(rel) else { continue }
+        if parent.is_empty() { continue }
+        let matched: bool = false
+        let p: u64 = 0u64
+        while p < patterns.len() {
+            if glob_match_cross_sep(patterns[p], parent) {
+                matched = true
+                break
+            }
+            p += 1u64
+        }
+        if matched {
+            if read_if_small(entry.path) is .Some(pkg_content) {
+                result.push(move pkg_content)
+            }
+        }
+    }
+    result
+}
+
+priv fn list_package_jsons_at_revision(cwd: str, revision: str) -> Vec<str> needs { std.sys.Process } fails { DominoError } {
+    let out = run_git(cwd, ["ls-tree", "-r", "--name-only", revision.clone()])?
+    if !git_succeeded(out) {
+        fail DominoError { message: "git ls-tree failed for '${revision}'" }
+    }
+    let result: Vec<str> = []
+    let lines: Vec<str> = out.stdout.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i]
+        if line.ends_with("/package.json") && !line.contains("node_modules/") {
+            result.push(line.clone())
+        }
+        i += 1u64
+    }
+    result
+}
+
+priv fn collect_base_workspace_pkg_jsons(cwd: str, merge_base: str) -> Vec<str> needs { std.sys.Process } fails { DominoError } {
+    let result: Vec<str> = []
+    let .Some(root_pkg) = get_file_from_revision(cwd, merge_base, "package.json")? else { return result }
+    let patterns: Vec<str> = extract_workspace_patterns_from_pkg_json(root_pkg)
+    result.push(move root_pkg)
+    if patterns.is_empty() { return result }
+
+    let base_pkgs: Vec<str> = list_package_jsons_at_revision(cwd, merge_base)?
+    let i: u64 = 0u64
+    while i < base_pkgs.len() {
+        let pkg_path: str = base_pkgs[i]
+        if path_parent(pkg_path) is .Some(parent) {
+            let matched: bool = false
+            let p: u64 = 0u64
+            while p < patterns.len() {
+                if glob_match_cross_sep(patterns[p], parent) {
+                    matched = true
+                    break
+                }
+                p += 1u64
+            }
+            if matched {
+                if get_file_from_revision(cwd, merge_base, pkg_path)? is .Some(content) {
+                    result.push(move content)
+                }
+            }
+        }
+        i += 1u64
+    }
+    result
+}
+
+pub fn find_affected_dependencies(
+    cwd: str,
+    merge_base: str,
+    pm: PackageManager,
+) -> Set<str> needs { std.sys.Fs, std.sys.Process } fails { DominoError } {
+    let name: str = lockfile_name(pm)
+    let lockfile_path: str = path_join(cwd, name)
+
+    let st: std.sys.Stat = try { std.sys.Fs.stat(lockfile_path)? } catch {
+        std.sys.IoError { .. } => fail DominoError { message: "Read lockfile metadata failed: ${lockfile_path}" }
+    }
+    if st.len > MAX_LOCKFILE_BYTES {
+        let mb: u64 = MAX_LOCKFILE_BYTES / (1024u64 * 1024u64)
+        fail DominoError { message: "Lockfile ${name} exceeds ${mb} MB size limit (${st.len} bytes)" }
+    }
+
+    let current_content: str = try { std.sys.Fs.read_text(lockfile_path)? } catch {
+        std.sys.IoError { .. } => fail DominoError { message: "Read lockfile failed: ${lockfile_path}" }
+        std.Malformed { .. } => fail DominoError { message: "Lockfile is not valid UTF-8: ${lockfile_path}" }
+    }
+
+    let current_pkg_jsons: Vec<str> = if pm == PackageManager.Yarn {
+        collect_workspace_pkg_jsons(cwd)
+    } else {
+        []
+    }
+
+    let base_pkg_jsons: Vec<str> = if pm == PackageManager.Yarn {
+        collect_base_workspace_pkg_jsons(cwd, merge_base)?
+    } else {
+        []
+    }
+
+    let current_data: LockfileData = parse_lockfile(current_content, pm, current_pkg_jsons)?
+    let previous_data: LockfileData = match get_file_from_revision(cwd, merge_base, name)? {
+        .Some(content) => parse_lockfile(content, pm, base_pkg_jsons)?
+        .None => LockfileData.empty()
+    }
+
+    let changed_packages: Set<str> = diff_lockfiles(current_data, previous_data)
+    if changed_packages.is_empty() {
+        return Set.new()
+    }
+
+    let merged_reverse: Map<str, Set<str>> = build_reverse_dep_graph(current_data)
+    let previous_reverse: Map<str, Set<str>> = build_reverse_dep_graph(previous_data)
+    let pks: [str] = previous_reverse.keys_view()
+    let pvs: [Set<str>] = previous_reverse.values_view()
+    let i: u64 = 0u64
+    while i < pks.len() {
+        let idx: u64 = merged_reverse.ensure(pks[i].clone(), Set.new())
+        let mvals: [Set<str>] = merged_reverse.values_view_mut()
+        let pitems: [str] = pvs[i].items_view()
+        let j: u64 = 0u64
+        while j < pitems.len() {
+            let _ = mvals[idx].insert(pitems[j].clone())
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    let merged_direct: Set<str> = Set.with_capacity(
+        current_data.direct_dependencies.len() + previous_data.direct_dependencies.len()
+    )
+    let cd: [str] = current_data.direct_dependencies.items_view()
+    let k: u64 = 0u64
+    while k < cd.len() {
+        let _ = merged_direct.insert(cd[k].clone())
+        k += 1u64
+    }
+    let pd: [str] = previous_data.direct_dependencies.items_view()
+    let m: u64 = 0u64
+    while m < pd.len() {
+        let _ = merged_direct.insert(pd[m].clone())
+        m += 1u64
+    }
+
+    resolve_to_direct_deps(changed_packages, merged_reverse, merged_direct)
+}
+
+/// Extract bare npm package name from an import specifier.
+/// `@scope/pkg/sub/path` -> `@scope/pkg`, `lib/utils` -> `lib`.
+priv fn bare_package_from_specifier(specifier: str) -> str {
+    if specifier.starts_with("@") {
+        if find_byte_from(specifier, 47u8, 0u64) is .Some(first_slash) {
+            if find_byte_from(specifier, 47u8, first_slash + 1u64) is .Some(second_slash) {
+                return specifier[0u64..second_slash].clone()
+            }
+        }
+        return specifier.clone()
+    }
+    match find_byte_from(specifier, 47u8, 0u64) {
+        .Some(slash) => specifier[0u64..slash].clone()
+        .None => specifier.clone()
+    }
+}
+
+/// If `from_module` matches an affected direct dependency, return that dependency's canonical name.
+pub fn match_affected_dependency(from_module: str, affected_deps: Set<str>) -> Option<str> {
+    if from_module.starts_with(".") || from_module.starts_with("/") {
+        return .None
+    }
+    let pkg_name: str = bare_package_from_specifier(from_module)
+    if affected_deps.contains(pkg_name) {
+        return .Some(move pkg_name)
+    }
+    .None
+}

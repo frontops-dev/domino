@@ -1,0 +1,295 @@
+namespace domino
+
+/// Run a git command in `repo_path` and return its Output (does not fail on non-zero exit).
+pub fn run_git(repo_path: str, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { DominoError } {
+    let cmd = std.sys.command("git")
+    cmd.args = move args
+    cmd.cwd = repo_path.clone()
+    try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail DominoError { message: "Failed to execute git command" }
+    }
+}
+
+pub fn git_succeeded(out: std.sys.Output) -> bool {
+    match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+/// Detect the default branch (tries origin/main, then origin/master, fallback origin/main).
+pub fn detect_default_branch(repo_path: str) -> str needs { std.sys.Process } {
+    let ok_main: bool = try {
+        let out = run_git(repo_path, ["rev-parse", "--verify", "origin/main"])?
+        git_succeeded(out)
+    } catch { DominoError { .. } => false }
+    if ok_main { return "origin/main" }
+
+    let ok_master: bool = try {
+        let out = run_git(repo_path, ["rev-parse", "--verify", "origin/master"])?
+        git_succeeded(out)
+    } catch { DominoError { .. } => false }
+    if ok_master { return "origin/master" }
+
+    "origin/main"
+}
+
+priv fn resolve_ref(repo_path: str, reference: str) -> str needs { std.sys.Process } fails { DominoError } {
+    let out = run_git(repo_path, ["rev-parse", reference.clone()])?
+    if !git_succeeded(out) {
+        fail DominoError { message: "Git rev-parse failed for '${reference}': ${out.stderr}" }
+    }
+    out.stdout.trim()
+}
+
+pub fn get_merge_base(repo_path: str, base: str, head: str) -> str needs { std.sys.Process } fails { DominoError } {
+    let out = run_git(repo_path, ["merge-base", base.clone(), head.clone()])?
+    if git_succeeded(out) {
+        let oid: str = out.stdout.trim()
+        if !oid.is_empty() { return oid }
+    }
+    resolve_ref(repo_path, base)?
+}
+
+pub fn get_diff(repo_path: str, base: str, head: Option<str>) -> str needs { std.sys.Process } fails { DominoError } {
+    let args: Vec<str> = ["diff"]
+    match head {
+        .Some(h) => args.push("${base}..${h}")
+        .None => args.push(base.clone())
+    }
+    args.push("--unified=0")
+    args.push("--relative")
+    let out = run_git(repo_path, move args)?
+    if !git_succeeded(out) {
+        fail DominoError { message: "Git diff failed for base '${base}': ${out.stderr}" }
+    }
+    out.stdout
+}
+
+/// Read file contents at a given git revision (relative to `repo_path`).
+/// Returns `.None` when the file did not exist at that revision.
+pub fn get_file_at_revision(repo_path: str, revision: str, path: str) -> Option<str> needs { std.sys.Process } fails { DominoError } {
+    let spec: str = "${revision}:./${path}"
+    let out = run_git(repo_path, ["show", spec])?
+    if !git_succeeded(out) {
+        return .None
+    }
+    .Some(out.stdout)
+}
+
+/// Get changed files and merge-base SHA.
+pub fn get_changed_files(repo_path: str, base: str, head: Option<str>) -> (Vec<ChangedFile>, str) needs { std.sys.Process } fails { DominoError } {
+    let diff_base: str = match head {
+        .Some(_) => resolve_ref(repo_path, base)?
+        .None => get_merge_base(repo_path, base, "HEAD")?
+    }
+    let diff: str = get_diff(repo_path, diff_base, head)?
+    let files: Vec<ChangedFile> = parse_diff(diff)
+    (move files, diff_base)
+}
+
+/// Fast byte-level parser for unified=0 git diffs.
+pub fn parse_diff(diff: str) -> Vec<ChangedFile> {
+    let result: Vec<ChangedFile> = []
+    let n: u64 = diff.len()
+    let needle: str = "diff --git "
+    let pos: u64 = 0u64
+    let starts: Vec<u64> = []
+
+    while pos < n {
+        let found: Option<u64> = try { .Some(diff.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(idx) = found else { break }
+        if idx == 0u64 || diff.byte(idx - 1u64) == 10u8 {
+            starts.push(idx)
+        }
+        pos = idx + needle.len()
+    }
+
+    let k: u64 = 0u64
+    let count: u64 = starts.len()
+    while k < count {
+        let seg_start: u64 = starts[k]
+        let seg_end: u64 = if k + 1u64 < count { starts[k + 1u64] } else { n }
+        let chunk: str = diff[seg_start..seg_end]
+        parse_single_file_diff(chunk, mut result)
+        k += 1u64
+    }
+    result
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c != 34u8 { out.push_byte(c) }
+        i += 1u64
+    }
+    let res: str = try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+    res.trim()
+}
+
+priv fn extract_diff_header_path(first_line: str) -> Option<str> {
+    // Format: `diff --git a/path b/path` or `diff --git "a/path" "b/path"`
+    let a_pos_opt: Option<u64> = try { .Some(first_line.find(" a/")?) } catch { NotFound { .. } => .None }
+    let start: u64 = match a_pos_opt {
+        .Some(p) => p + 3u64
+        .None => {
+            let qa_opt: Option<u64> = try { .Some(first_line.find("\"a/")?) } catch { NotFound { .. } => .None }
+            let .Some(qp) = qa_opt else { return .None }
+            qp + 3u64
+        }
+    }
+    // Find last `" b/` or ` b/`
+    let b_pos: Option<u64> = find_last_b_marker(first_line, start)
+    let .Some(end_idx) = b_pos else { return .None }
+    if end_idx < start { return .None }
+    .Some(strip_quotes(first_line[start..end_idx]))
+}
+
+priv fn find_last_b_marker(line: str, from: u64) -> Option<u64> {
+    let n: u64 = line.len()
+    let found: Option<u64> = .None
+    let i: u64 = from
+    while i + 2u64 < n {
+        let c: u8 = line.byte(i)
+        if (c == 32u8 || c == 34u8) && line.byte(i + 1u64) == 98u8 && line.byte(i + 2u64) == 47u8 {
+            found = .Some(i)
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn parse_u64_at(line: str, mut at: u64) -> (Option<u64>, u64) {
+    let n: u64 = line.len()
+    let start: u64 = at
+    let val: u64 = 0u64
+    while at < n {
+        let c: u8 = line.byte(at)
+        if c >= 48u8 && c <= 57u8 {
+            val = val * 10u64 + (c - 48u8).to_u64()
+            at += 1u64
+        } else {
+            break
+        }
+    }
+    if at == start { return (.None, at) }
+    (.Some(val), at)
+}
+
+priv fn parse_hunk_header(line: str, mut changed_lines: Vec<u64>, mut deleted_lines: Vec<u64>) {
+    // Format: `@@ -X[,Y] +Z[,W] @@...`
+    if !line.starts_with("@@ -") { return }
+    let at: u64 = 4u64
+    let (old_start_opt, at1) = parse_u64_at(line, mut at)
+    let .Some(old_start) = old_start_opt else { return }
+    let at2: u64 = at1
+    let old_count: u64 = 1u64
+    if at2 < line.len() && line.byte(at2) == 44u8 {
+        let next_pos: u64 = at2 + 1u64
+        let (oc_opt, at3) = parse_u64_at(line, mut next_pos)
+        let .Some(oc) = oc_opt else { return }
+        old_count = oc
+        at2 = at3
+    }
+    if at2 + 1u64 >= line.len() || line.byte(at2) != 32u8 || line.byte(at2 + 1u64) != 43u8 {
+        return
+    }
+    let plus_pos: u64 = at2 + 2u64
+    let (new_start_opt, at4) = parse_u64_at(line, mut plus_pos)
+    let .Some(new_start) = new_start_opt else { return }
+    let at5: u64 = at4
+    let new_count: u64 = 1u64
+    if at5 < line.len() && line.byte(at5) == 44u8 {
+        let next_pos2: u64 = at5 + 1u64
+        let (nc_opt, at6) = parse_u64_at(line, mut next_pos2)
+        let .Some(nc) = nc_opt else { return }
+        new_count = nc
+        at5 = at6
+    }
+    if at5 + 2u64 >= line.len() || line.byte(at5) != 32u8 || line.byte(at5 + 1u64) != 64u8 || line.byte(at5 + 2u64) != 64u8 {
+        return
+    }
+    if new_count == 0u64 {
+        let i: u64 = 0u64
+        while i < old_count {
+            deleted_lines.push(old_start + i)
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < new_count {
+            changed_lines.push(new_start + i)
+            i += 1u64
+        }
+    }
+}
+
+priv fn parse_single_file_diff(file_diff: str, mut out: Vec<ChangedFile>) {
+    let lines: Vec<str> = file_diff.lines()
+    if lines.is_empty() { return }
+    let .Some(header_path) = extract_diff_header_path(lines[0u64]) else { return }
+
+    let new_path: Option<str> = .None
+    let renamed_from: Option<str> = .None
+    let is_binary: bool = false
+    let changed_lines: Vec<u64> = []
+    let deleted_lines: Vec<u64> = []
+
+    let i: u64 = 1u64
+    let n: u64 = lines.len()
+    while i < n {
+        let line: str = lines[i]
+        if line.starts_with("@@ -") {
+            parse_hunk_header(line, mut changed_lines, mut deleted_lines)
+        } else if line.starts_with("rename to ") {
+            if new_path.is_none() {
+                new_path = .Some(strip_quotes(line[10u64..line.len()]))
+            }
+        } else if line.starts_with("copy to ") {
+            if new_path.is_none() {
+                new_path = .Some(strip_quotes(line[8u64..line.len()]))
+            }
+        } else if line.starts_with("rename from ") {
+            if renamed_from.is_none() {
+                renamed_from = .Some(strip_quotes(line[12u64..line.len()]))
+            }
+        } else if line.starts_with("Binary files") {
+            is_binary = true
+        }
+        i += 1u64
+    }
+
+    let is_rename_or_copy: bool = new_path.is_some()
+    let final_path: str = match new_path {
+        .Some(np) => np
+        .None => header_path
+    }
+
+    if changed_lines.is_empty() {
+        if is_rename_or_copy {
+            changed_lines.push(1u64)
+        } else if !deleted_lines.is_empty() {
+            // Keep deletion-only file
+        } else if is_binary {
+            // Keep binary file
+        } else {
+            return
+        }
+    }
+
+    out.push(ChangedFile {
+        file_path: move final_path,
+        changed_lines: move changed_lines,
+        deleted_lines: move deleted_lines,
+    })
+
+    if renamed_from is .Some(old_path) {
+        out.push(ChangedFile {
+            file_path: move old_path,
+            changed_lines: [],
+            deleted_lines: [],
+        })
+    }
+}

@@ -1,0 +1,351 @@
+namespace domino
+
+priv const ALIAS_CHUNK_BYTES: u64 = 8192u64
+priv const ALIAS_MAX_FILE_BYTES: u64 = 2097152u64
+
+@derive(Eq)
+pub struct AliasPattern {
+    pub alias: str
+    pub prefix: str
+    pub wildcard: bool
+}
+
+pub fn AliasPattern.new(alias: str) -> Option<AliasPattern> {
+    let wildcard: bool = alias.ends_with("/*")
+    let prefix: str = if wildcard {
+        let stem: str = alias[0u64..alias.len() - 2u64].clone()
+        "${stem}/"
+    } else {
+        alias.clone()
+    }
+    if prefix.is_empty() || prefix.contains("*") {
+        return .None
+    }
+    .Some(AliasPattern {
+        alias: alias.clone(),
+        prefix: move prefix,
+        wildcard: wildcard,
+    })
+}
+
+pub fn AliasPattern.matches(ap: AliasPattern, specifier: str) -> bool {
+    if ap.wildcard {
+        specifier.len() > ap.prefix.len() && specifier.starts_with(ap.prefix)
+    } else {
+        specifier == ap.prefix
+    }
+}
+
+priv fn is_quote_byte(b: u8) -> bool {
+    b == 39u8 || b == 34u8 || b == 96u8
+}
+
+/// Fast zero-regex byte scan for quoted string literals matching `['"`]{prefix}([^'"`\n]+)?['"`]`.
+pub fn AliasPattern.mention_offsets(ap: AliasPattern, source: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let plen: u64 = ap.prefix.len()
+    let n: u64 = source.len()
+    if plen == 0u64 || n < plen + 2u64 { return out }
+    let pos: u64 = 1u64
+    while pos + plen < n {
+        let found: Option<u64> = try { .Some(source.find_from(ap.prefix, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(idx) = found else { break }
+        if idx > 0u64 && is_quote_byte(source.byte(idx - 1u64)) {
+            let after: u64 = idx + plen
+            if !ap.wildcard {
+                if after < n && is_quote_byte(source.byte(after)) {
+                    out.push(idx - 1u64)
+                    pos = after + 1u64
+                    continue
+                }
+            } else {
+                // Scan 1+ chars not in {'\"`\n} until a closing quote
+                let k: u64 = after
+                while k < n {
+                    let c: u8 = source.byte(k)
+                    if c == 10u8 || is_quote_byte(c) { break }
+                    k += 1u64
+                }
+                if k > after && k < n && is_quote_byte(source.byte(k)) {
+                    out.push(idx - 1u64)
+                    pos = k + 1u64
+                    continue
+                }
+            }
+        }
+        pos = idx + 1u64
+    }
+    out
+}
+
+pub fn AliasPattern.mentioned_in(ap: AliasPattern, source: str) -> bool {
+    if !source.contains(ap.prefix) { return false }
+    !ap.mention_offsets(source).is_empty()
+}
+
+/// Remove `compilerOptions.paths` from parsed tsconfig JSON, returning `(stripped_config, paths_map)`.
+/// Returns `.None` if tsconfig doesn't have the required object shape.
+priv fn strip_paths_from_tsconfig(cfg: std.json.Value) -> Option<(std.json.Value, Option<Map<str, std.json.Value>>)> {
+    match cfg {
+        .Object { keys, values } => {
+            let new_keys: Vec<str> = []
+            let new_vals: Vec<std.json.Value> = []
+            let found_paths: Option<Map<str, std.json.Value>> = .None
+            let n: u64 = std.buf.len(keys)
+            let i: u64 = 0u64
+            while i < n {
+                let k: str = keys[i].clone()
+                if k == "compilerOptions" {
+                    match values[i] {
+                        .Object { keys: ckeys, values: cvals } => {
+                            let ck_out: Vec<str> = []
+                            let cv_out: Vec<std.json.Value> = []
+                            let cn: u64 = std.buf.len(ckeys)
+                            let j: u64 = 0u64
+                            while j < cn {
+                                if ckeys[j] == "paths" {
+                                    match cvals[j] {
+                                        .Object { keys: pkeys, values: pvals } => {
+                                            let pm: Map<str, std.json.Value> = Map.new()
+                                            let m: u64 = 0u64
+                                            while m < std.buf.len(pkeys) {
+                                                pm.insert(pkeys[m].clone(), pvals[m].clone())
+                                                m += 1u64
+                                            }
+                                            found_paths = .Some(move pm)
+                                        }
+                                        _ => return .None
+                                    }
+                                } else {
+                                    ck_out.push(ckeys[j].clone())
+                                    cv_out.push(cvals[j].clone())
+                                }
+                                j += 1u64
+                            }
+                            if !ck_out.is_empty() {
+                                new_keys.push("compilerOptions")
+                                new_vals.push(std.json.Value.Object { keys: move ck_out.items, values: move cv_out.items })
+                            }
+                        }
+                        _ => return .None
+                    }
+                } else {
+                    new_keys.push(move k)
+                    new_vals.push(values[i].clone())
+                }
+                i += 1u64
+            }
+            let stripped = std.json.Value.Object { keys: move new_keys.items, values: move new_vals.items }
+            .Some((move stripped, move found_paths))
+        }
+        _ => .None
+    }
+}
+
+/// Diff base vs head `tsconfig.base.json`. Returns `.Some(changed_aliases)` when ONLY `compilerOptions.paths` changed.
+pub fn changed_aliases(base_text: str, head_text: str) -> Option<Vec<AliasPattern>> {
+    let .Some(base_val) = parse_jsonc(base_text) else { return .None }
+    let .Some(head_val) = parse_jsonc(head_text) else { return .None }
+    let .Some((base_rest, base_paths_opt)) = strip_paths_from_tsconfig(base_val) else { return .None }
+    let .Some((head_rest, head_paths_opt)) = strip_paths_from_tsconfig(head_val) else { return .None }
+
+    if !json_semantic_eq(base_rest, head_rest) { return .None }
+    if base_rest.get_view("extends").is_some() && (base_paths_opt.is_some() != head_paths_opt.is_some()) {
+        return .None
+    }
+
+    let base_paths: Map<str, std.json.Value> = match base_paths_opt {
+        .Some(m) => m
+        .None => Map.new()
+    }
+    let head_paths: Map<str, std.json.Value> = match head_paths_opt {
+        .Some(m) => m
+        .None => Map.new()
+    }
+
+    let all_keys: Vec<str> = []
+    let bk: [str] = base_paths.keys_view()
+    let i: u64 = 0u64
+    while i < bk.len() { all_keys.push(bk[i].clone()); i += 1u64 }
+    let hk: [str] = head_paths.keys_view()
+    let j: u64 = 0u64
+    while j < hk.len() { all_keys.push(hk[j].clone()); j += 1u64 }
+    sort_dedup_strings(mut all_keys)
+
+    let out: Vec<AliasPattern> = []
+    let k: u64 = 0u64
+    while k < all_keys.len() {
+        let key: str = all_keys[k].clone()
+        let bv: Option<std.json.Value> = base_paths.get_cloned(key)
+        let hv: Option<std.json.Value> = head_paths.get_cloned(key)
+        let same: bool = match bv {
+            .None => hv.is_none()
+            .Some(bval) => match hv {
+                .None => false
+                .Some(hval) => json_semantic_eq(bval, hval)
+            }
+        }
+        if !same {
+            let .Some(pat) = AliasPattern.new(key) else { return .None }
+            out.push(move pat)
+        }
+        k += 1u64
+    }
+    .Some(move out)
+}
+
+pub fn changed_aliases_between(cwd: str, merge_base: str, head: Option<str>) -> Option<Vec<AliasPattern>> needs { std.sys.Fs, std.sys.Process } {
+    let base_text: str = try {
+        match get_file_at_revision(cwd, merge_base, domino.oxc.ROOT_TSCONFIG_FILE)? {
+            .Some(t) => t
+            .None => return .None
+        }
+    } catch { DominoError { .. } => return .None }
+
+    let head_text: str = match head {
+        .Some(rev) => try {
+            match get_file_at_revision(cwd, rev, domino.oxc.ROOT_TSCONFIG_FILE)? {
+                .Some(t) => t
+                .None => return .None
+            }
+        } catch { DominoError { .. } => return .None }
+        .None => try { std.sys.Fs.read_text(path_join(cwd, domino.oxc.ROOT_TSCONFIG_FILE))? } catch {
+            std.sys.IoError { .. } => return .None
+            std.Malformed { .. } => return .None
+        }
+    }
+    changed_aliases(base_text, head_text)
+}
+
+priv fn is_workspace_root_str(p: str) -> bool {
+    p.is_empty() || p == "." || p == "./"
+}
+
+/// Check if first `min(len, 8192)` bytes are valid UTF-8 (allowing a char cut off at chunk boundary).
+priv fn valid_utf8_prefix(bytes: [u8], limit: u64) -> bool {
+    let n: u64 = if bytes.len() < limit { bytes.len() } else { limit }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b < 0x80u8 {
+            i += 1u64
+        } else if (b & 0xE0u8) == 0xC0u8 {
+            if b < 0xC2u8 { return false }
+            if i + 1u64 >= n { return true }
+            if (bytes[i + 1u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 2u64
+        } else if (b & 0xF0u8) == 0xE0u8 {
+            if i + 1u64 >= n { return true }
+            let b1: u8 = bytes[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 { return false }
+            if b == 0xE0u8 && b1 < 0xA0u8 { return false }
+            if b == 0xEDu8 && b1 >= 0xA0u8 { return false }
+            if i + 2u64 >= n { return true }
+            if (bytes[i + 2u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 3u64
+        } else if (b & 0xF8u8) == 0xF0u8 {
+            if b > 0xF4u8 { return false }
+            if i + 1u64 >= n { return true }
+            let b1: u8 = bytes[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 { return false }
+            if b == 0xF0u8 && b1 < 0x90u8 { return false }
+            if b == 0xF4u8 && b1 >= 0x90u8 { return false }
+            if i + 2u64 >= n { return true }
+            if (bytes[i + 2u64] & 0xC0u8) != 0x80u8 { return false }
+            if i + 3u64 >= n { return true }
+            if (bytes[i + 3u64] & 0xC0u8) != 0x80u8 { return false }
+            i += 4u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn decode_lossy_bytes(bytes: [u8]) -> str {
+    let valid_res: Option<str> = try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+    if valid_res is .Some(s) { return s }
+    // Replace invalid bytes with '?' so ASCII/UTF-8 alias mentions remain searchable
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(63u8)
+        }
+        i += 1u64
+    }
+    bytes_to_str_or(out, "")
+}
+
+/// Find non-analyzed project files mentioning any changed alias.
+pub fn files_mentioning_aliases(
+    cwd: str,
+    projects: [Project],
+    aliases: [AliasPattern],
+    analyzed_files: Set<str>,
+) -> Vec<(str, Vec<str>)> needs { std.sys.Fs } {
+    if aliases.is_empty() { return [] }
+    let roots: Vec<str> = []
+    let i: u64 = 0u64
+    while i < projects.len() {
+        let dir: str = if is_workspace_root_str(projects[i].root) {
+            projects[i].source_root.clone()
+        } else {
+            projects[i].root.clone()
+        }
+        if !is_workspace_root_str(dir) {
+            roots.push(move dir)
+        }
+        i += 1u64
+    }
+    sort_dedup_strings(mut roots)
+    if roots.is_empty() { return [] }
+
+    let seen: Set<str> = Set.new()
+    let found: Vec<(str, Vec<str>)> = []
+
+    let r: u64 = 0u64
+    while r < roots.len() {
+        let abs_root: str = path_join(cwd, roots[r])
+        if !path_exists(abs_root) { r += 1u64; continue }
+        let opts: walk.Options = walk.Options.new([abs_root])
+        opts.hidden = true
+        opts.enter_git = false
+        opts.gitignore = walk.GitIgnorePolicy.Always
+        opts.excludes.push(walk.Glob.parse("node_modules/"))
+        let walker = walk.Walk.new(opts)
+        loop {
+            let .Some(entry) = walker.next() else { break }
+            if !(entry.kind is .File) { continue }
+            let .Some(rel) = strip_prefix_path(entry.path, cwd) else { continue }
+            if analyzed_files.contains(rel) || !seen.insert(rel.clone()) { continue }
+
+            let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(entry.path)?) } catch { std.sys.IoError { .. } => .None }
+            let .Some(st) = st_opt else { continue }
+            if st.len > ALIAS_MAX_FILE_BYTES { continue }
+
+            let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(entry.path)?) } catch { std.sys.IoError { .. } => .None }
+            let .Some(raw) = raw_opt else { continue }
+            let slice: [u8] = raw.view_of()
+            if !valid_utf8_prefix(slice, ALIAS_CHUNK_BYTES) { continue }
+
+            let text: str = decode_lossy_bytes(slice)
+            let matched: Vec<str> = []
+            let a: u64 = 0u64
+            while a < aliases.len() {
+                if aliases[a].mentioned_in(text) {
+                    matched.push(aliases[a].alias.clone())
+                }
+                a += 1u64
+            }
+            if !matched.is_empty() {
+                found.push((move rel, move matched))
+            }
+        }
+        r += 1u64
+    }
+    found
+}

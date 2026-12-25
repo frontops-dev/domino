@@ -1,0 +1,363 @@
+namespace domino
+
+priv struct AffectedArgs {
+    pub base: str
+    pub head: Option<str>
+    pub cwd: Option<str>
+    pub json: bool
+    pub all: bool
+    pub profile: bool
+    pub report: Option<str>
+    pub lockfile_strategy: LockfileStrategy
+    pub root_tsconfig_strategy: RootTsconfigStrategy
+    pub debug: bool
+    pub ci: bool
+}
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${s}\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn print_root_help() needs { std.sys.Stdio } {
+    println_out("True Affected - Semantic change detection for monorepos")
+    println_out("")
+    println_out("Usage: domino [OPTIONS] <COMMAND>")
+    println_out("")
+    println_out("Commands:")
+    println_out("  affected  Find affected projects")
+    println_out("  help      Print this message or the help of the given subcommand(s)")
+    println_out("")
+    println_out("Options:")
+    println_out("  -d, --debug    Enable debug logging")
+    println_out("      --ci       CI mode: suppress all logs, only output results")
+    println_out("  -h, --help     Print help")
+    println_out("  -V, --version  Print version")
+}
+
+priv fn print_affected_help() needs { std.sys.Stdio } {
+    println_out("Find affected projects")
+    println_out("")
+    println_out("Usage: domino affected [OPTIONS]")
+    println_out("")
+    println_out("Options:")
+    println_out("  -b, --base <BASE>                                    Base branch to compare against [default: origin/main]")
+    println_out("      --cwd <CWD>                                      Current working directory")
+    println_out("      --json                                           Output as JSON")
+    println_out("      --all                                            Show all projects regardless of changes")
+    println_out("      --profile                                        Enable performance profiling (also: DOMINO_PROFILE=1)")
+    println_out("      --report <REPORT>                                Generate HTML dependency graph report")
+    println_out("      --head <HEAD>                                    Head commit to compare (defaults to working tree)")
+    println_out("      --lockfile-strategy <LOCKFILE_STRATEGY>          Lockfile change detection strategy: none, direct, full [default: direct]")
+    println_out("      --root-tsconfig-strategy <ROOT_TSCONFIG_STRATEGY> How a tsconfig.base.json change affects projects: all, aliases, none [default: aliases]")
+    println_out("  -d, --debug                                          Enable debug logging")
+    println_out("      --ci                                             CI mode: suppress all logs, only output results")
+    println_out("  -h, --help                                           Print help")
+}
+
+priv fn split_flag_eq(arg: str) -> Option<(str, str)> {
+    let n: u64 = arg.len()
+    let i: u64 = 0u64
+    while i < n {
+        if arg.byte(i) == 61u8 {
+            return .Some((arg[0u64..i].clone(), arg[i + 1u64..n].clone()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn encode_str_array_json(items: [str]) -> str {
+    let w = std.json.Writer.with_capacity(items.len() * 16u64 + 8u64)
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < items.len() {
+        w.str(items[i])
+        i += 1u64
+    }
+    w.end_array()
+    w.finish()
+}
+
+pub fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    // Collect CLI args
+    let argv: Vec<str> = []
+    let ai: u64 = 0u64
+    loop {
+        let .Some(a) = std.sys.Env.arg(ai) else { break }
+        argv.push(move a)
+        ai += 1u64
+    }
+
+    if argv.is_empty() {
+        print_root_help()
+        return 2u8
+    }
+
+    let debug_flag: bool = false
+    let ci_flag: bool = false
+    let subcommand: Option<str> = .None
+    let sub_start: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a: str = argv[i]
+        if a == "-V" || a == "--version" {
+            println_out("domino ${VERSION}")
+            return 0u8
+        }
+        if a == "-h" || a == "--help" {
+            print_root_help()
+            return 0u8
+        }
+        if a == "-d" || a == "--debug" {
+            debug_flag = true
+            i += 1u64
+            continue
+        }
+        if a == "--ci" {
+            ci_flag = true
+            i += 1u64
+            continue
+        }
+        if a == "help" {
+            if i + 1u64 < argv.len() && argv[i + 1u64] == "affected" {
+                print_affected_help()
+            } else {
+                print_root_help()
+            }
+            return 0u8
+        }
+        if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unexpected argument '${a}' found")
+            return 2u8
+        }
+        subcommand = .Some(a.clone())
+        sub_start = i + 1u64
+        break
+    }
+
+    let .Some(cmd_name) = subcommand else {
+        print_root_help()
+        return 2u8
+    }
+
+    if cmd_name != "affected" {
+        std.sys.Stdio.eprintln("error: unrecognized subcommand '${cmd_name}'")
+        return 2u8
+    }
+
+    let args = AffectedArgs {
+        base: "origin/main",
+        head: .None,
+        cwd: .None,
+        json: false,
+        all: false,
+        profile: false,
+        report: .None,
+        lockfile_strategy: LockfileStrategy.Direct,
+        root_tsconfig_strategy: RootTsconfigStrategy.Aliases,
+        debug: debug_flag,
+        ci: ci_flag,
+    }
+
+    let k: u64 = sub_start
+    while k < argv.len() {
+        let raw: str = argv[k]
+        if raw == "-h" || raw == "--help" {
+            print_affected_help()
+            return 0u8
+        }
+        if raw == "-V" || raw == "--version" {
+            println_out("domino ${VERSION}")
+            return 0u8
+        }
+        if raw == "--json" {
+            args.json = true
+            k += 1u64
+            continue
+        }
+        if raw == "--all" {
+            args.all = true
+            k += 1u64
+            continue
+        }
+        if raw == "--profile" {
+            args.profile = true
+            k += 1u64
+            continue
+        }
+        if raw == "-d" || raw == "--debug" {
+            args.debug = true
+            k += 1u64
+            continue
+        }
+        if raw == "--ci" {
+            args.ci = true
+            k += 1u64
+            continue
+        }
+
+        // Value-taking flags (support both `--flag value` and `--flag=value`)
+        let flag_name: str = raw.clone()
+        let inline_val: Option<str> = .None
+        if split_flag_eq(raw) is .Some((fname, fval)) {
+            flag_name = move fname
+            inline_val = .Some(move fval)
+        }
+
+        if flag_name == "-b" || flag_name == "--base"
+            || flag_name == "--cwd"
+            || flag_name == "--report"
+            || flag_name == "--head"
+            || flag_name == "--lockfile-strategy"
+            || flag_name == "--root-tsconfig-strategy"
+        {
+            let val: str = match inline_val {
+                .Some(v) => v
+                .None => {
+                    if k + 1u64 >= argv.len() {
+                        std.sys.Stdio.eprintln("error: a value is required for '${flag_name}' but none was supplied")
+                        return 2u8
+                    }
+                    k += 1u64
+                    argv[k].clone()
+                }
+            }
+            if flag_name == "-b" || flag_name == "--base" {
+                args.base = move val
+            } else if flag_name == "--cwd" {
+                args.cwd = .Some(move val)
+            } else if flag_name == "--report" {
+                args.report = .Some(move val)
+            } else if flag_name == "--head" {
+                args.head = .Some(move val)
+            } else if flag_name == "--lockfile-strategy" {
+                let parsed_opt: Option<LockfileStrategy> = try { .Some(LockfileStrategy.parse(val)?) } catch {
+                    DominoError { message } => {
+                        std.sys.Stdio.eprintln("error: ${message}")
+                        return 2u8
+                    }
+                }
+                if parsed_opt is .Some(ls) { args.lockfile_strategy = ls }
+            } else if flag_name == "--root-tsconfig-strategy" {
+                let parsed_opt: Option<RootTsconfigStrategy> = try { .Some(RootTsconfigStrategy.parse(val)?) } catch {
+                    DominoError { message } => {
+                        std.sys.Stdio.eprintln("error: ${message}")
+                        return 2u8
+                    }
+                }
+                if parsed_opt is .Some(rts) { args.root_tsconfig_strategy = rts }
+            }
+            k += 1u64
+            continue
+        }
+
+        std.sys.Stdio.eprintln("error: unexpected argument '${raw}' found")
+        return 2u8
+    }
+
+    try {
+        execute_affected(move args)?
+        0u8
+    } catch {
+        DominoError { message } => {
+            std.sys.Stdio.eprintln("Error: ${message}")
+            1u8
+        }
+    }
+}
+
+priv fn execute_affected(
+    move args: AffectedArgs,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { DominoError } {
+    let raw_cwd: str = match args.cwd {
+        .Some(c) => c
+        .None => "."
+    }
+    let cwd: str = canonical_workspace_root(raw_cwd)?
+
+    let enable_profiling: bool = args.profile || std.sys.Env.var("DOMINO_PROFILE").is_some()
+    if enable_profiling && !args.json {
+        std.sys.Stdio.eprintln("Performance profiling enabled")
+    }
+
+    let base: str = if args.base == "origin/main" {
+        detect_default_branch(cwd)
+    } else {
+        args.base
+    }
+
+    let projects: Vec<Project> = domino.workspace.discover_projects(cwd)?
+    if projects.is_empty() {
+        if !args.json {
+            std.sys.Stdio.eprintln("No projects found in workspace")
+        }
+        return
+    }
+
+    if args.all {
+        let all_names: Vec<str> = Vec.with_capacity(projects.len())
+        let i: u64 = 0u64
+        while i < projects.len() {
+            all_names.push(projects[i].name.clone())
+            i += 1u64
+        }
+        if args.json {
+            println_out(encode_str_array_json(all_names.view_of()))
+        } else {
+            println_out("All projects:")
+            let j: u64 = 0u64
+            while j < all_names.len() {
+                println_out("  • ${all_names[j]}")
+                j += 1u64
+            }
+            println_out("\nTotal: ${all_names.len()} projects")
+        }
+        return
+    }
+
+    let prof: Profiler = Profiler.new(enable_profiling)
+    let want_report: bool = args.report.is_some()
+
+    let config: TrueAffectedConfig = TrueAffectedConfig {
+        cwd: cwd.clone(),
+        base: move base,
+        head: move args.head,
+        projects: move projects,
+        lockfile_strategy: args.lockfile_strategy,
+        root_tsconfig_strategy: args.root_tsconfig_strategy,
+    }
+
+    let result: AffectedResult = if want_report {
+        find_affected_with_report(move config, mut prof)?
+    } else {
+        find_affected(move config, mut prof)?
+    }
+
+    if args.report is .Some(report_path) {
+        if result.report is .Some(report_data) {
+            generate_html_report(report_data, report_path)?
+            if !args.json {
+                std.sys.Stdio.eprintln("✓ HTML report generated: ${report_path}")
+            }
+        } else if !args.json {
+            std.sys.Stdio.eprintln("⚠ No report data available")
+        }
+    }
+
+    if args.json {
+        println_out(encode_str_array_json(result.affected_projects.view_of()))
+    } else if result.affected_projects.is_empty() {
+        println_out("No affected projects")
+    } else {
+        println_out("Affected projects:")
+        let i: u64 = 0u64
+        while i < result.affected_projects.len() {
+            println_out("  • ${result.affected_projects[i]}")
+            i += 1u64
+        }
+        let n: u64 = result.affected_projects.len()
+        let plural: str = if n == 1u64 { "" } else { "s" }
+        println_out("\nTotal: ${n} affected project${plural}")
+    }
+}

@@ -1,0 +1,102 @@
+namespace domino
+
+/// Performance profiler with zero overhead when disabled.
+pub struct Profiler {
+    pub enabled: bool
+    pub resolution_calls: u64
+    pub resolution_cache_hits: u64
+    pub resolution_time_ns: u64
+    pub reference_lookups: u64
+    pub local_reference_calls: u64
+    pub local_reference_time_ns: u64
+    pub reexport_checks: u64
+    pub reexport_time_ns: u64
+    pub symbol_extractions: u64
+    pub symbol_extraction_time_ns: u64
+}
+
+pub fn Profiler.new(enabled: bool) -> Profiler {
+    Profiler {
+        enabled: enabled,
+        resolution_calls: 0u64,
+        resolution_cache_hits: 0u64,
+        resolution_time_ns: 0u64,
+        reference_lookups: 0u64,
+        local_reference_calls: 0u64,
+        local_reference_time_ns: 0u64,
+        reexport_checks: 0u64,
+        reexport_time_ns: 0u64,
+        symbol_extractions: 0u64,
+        symbol_extraction_time_ns: 0u64,
+    }
+}
+
+pub fn Profiler.now_ns(p: Profiler) -> u64 needs { std.sys.Clock } {
+    if !p.enabled { return 0u64 }
+    std.sys.Clock.now()
+}
+
+pub fn Profiler.record_resolution(mut p: Profiler, cache_hit: bool, duration_ns: u64) {
+    if !p.enabled { return }
+    p.resolution_calls += 1u64
+    if cache_hit { p.resolution_cache_hits += 1u64 }
+    p.resolution_time_ns += duration_ns
+}
+
+pub fn Profiler.record_reference_lookup(mut p: Profiler) {
+    if !p.enabled { return }
+    p.reference_lookups += 1u64
+}
+
+pub fn Profiler.record_local_reference(mut p: Profiler, duration_ns: u64) {
+    if !p.enabled { return }
+    p.local_reference_calls += 1u64
+    p.local_reference_time_ns += duration_ns
+}
+
+pub fn Profiler.record_reexport_check(mut p: Profiler, duration_ns: u64) {
+    if !p.enabled { return }
+    p.reexport_checks += 1u64
+    p.reexport_time_ns += duration_ns
+}
+
+pub fn Profiler.record_symbol_extraction(mut p: Profiler, duration_ns: u64) {
+    if !p.enabled { return }
+    p.symbol_extractions += 1u64
+    p.symbol_extraction_time_ns += duration_ns
+}
+
+pub fn format_commas(n: u64) -> str {
+    let s: str = std.text.show(n)
+    let len: u64 = s.len()
+    if len <= 3u64 { return s }
+    let out = std.bytes.Bytes.with_capacity(len + len / 3u64)
+    let i: u64 = 0u64
+    while i < len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s }
+}
+
+pub fn Profiler.print_report(p: Profiler) needs { std.sys.Stdio } {
+    if !p.enabled { return }
+    let res_ms: u64 = p.resolution_time_ns / 1000000u64
+    let loc_ms: u64 = p.local_reference_time_ns / 1000000u64
+    let ree_ms: u64 = p.reexport_time_ns / 1000000u64
+    let sym_ms: u64 = p.symbol_extraction_time_ns / 1000000u64
+    let hit_pct: u64 = if p.resolution_calls > 0u64 {
+        (p.resolution_cache_hits * 100u64) / p.resolution_calls
+    } else {
+        0u64
+    }
+    std.sys.Stdio.eprintln("\n=== PERFORMANCE PROFILING REPORT ===")
+    std.sys.Stdio.eprintln("Module Resolution:  calls=${format_commas(p.resolution_calls)}, hits=${format_commas(p.resolution_cache_hits)} (${hit_pct}%), time=${format_commas(res_ms)} ms")
+    std.sys.Stdio.eprintln("Reference Finding:  lookups=${format_commas(p.reference_lookups)}, local=${format_commas(p.local_reference_calls)}, time=${format_commas(loc_ms)} ms")
+    std.sys.Stdio.eprintln("Re-export Checking: checks=${format_commas(p.reexport_checks)}, time=${format_commas(ree_ms)} ms")
+    std.sys.Stdio.eprintln("Symbol Extraction:  extractions=${format_commas(p.symbol_extractions)}, time=${format_commas(sym_ms)} ms")
+    std.sys.Stdio.eprintln("====================================\n")
+}

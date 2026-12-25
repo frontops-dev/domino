@@ -1,0 +1,390 @@
+namespace domino
+
+/// Drop a leading UTF-8 BOM (U+FEFF) if present.
+pub fn strip_bom(source: str) -> str {
+    if source.len() >= 3u64
+        && source.byte(0u64) == 0xEFu8
+        && source.byte(1u64) == 0xBBu8
+        && source.byte(2u64) == 0xBFu8
+    {
+        return source[3u64..source.len()].clone()
+    }
+    source.clone()
+}
+
+/// Check if a file path has a TypeScript/JavaScript source extension.
+pub fn is_source_file(path: str) -> bool {
+    let ext_opt: Option<view str> = path_extension(path)
+    let .Some(ext) = ext_opt else { return false }
+    ext == "ts"
+        || ext == "tsx"
+        || ext == "mts"
+        || ext == "cts"
+        || ext == "js"
+        || ext == "jsx"
+        || ext == "mjs"
+        || ext == "cjs"
+}
+
+/// Normalize Windows backslashes (`\`) to forward slashes (`/`) and strip
+/// Windows verbatim `\\?\` (`//?/`) prefixes. Fast-paths POSIX strings with
+/// no backslashes or verbatim prefix.
+pub fn to_slash(p: str) -> str {
+    let has_bs: bool = p.contains("\\")
+    if !has_bs {
+        if p.starts_with("//?/") {
+            return p[4u64..p.len()].clone()
+        }
+        return p.clone()
+    }
+    let out: Vec<u8> = Vec.with_capacity(p.len())
+    let i: u64 = 0u64
+    let n: u64 = p.len()
+    while i < n {
+        let b: u8 = p.byte(i)
+        if b == 92u8 {
+            out.push(47u8)
+        } else {
+            out.push(b)
+        }
+        i += 1u64
+    }
+    let s: str = str.from_utf8(out) ?? p.clone()
+    if s.starts_with("//?/") {
+        return s[4u64..s.len()].clone()
+    }
+    s
+}
+
+/// True if `p` is an absolute POSIX path (`/foo`) or Windows path (`C:/foo`, `C:\foo`, `\\server\share`).
+pub fn is_abs_path(p: str) -> bool {
+    let n: u64 = p.len()
+    if n == 0u64 { return false }
+    let b0: u8 = p.byte(0u64)
+    if b0 == 47u8 || b0 == 92u8 { return true }
+    if n >= 3u64 && p.byte(1u64) == 58u8 {
+        let b2: u8 = p.byte(2u64)
+        if b2 == 47u8 || b2 == 92u8 { return true }
+    }
+    false
+}
+
+/// Normalize a path using forward slashes (`/`) on all platforms.
+pub fn path_normalize(p: str) -> str {
+    to_slash(std.path.normalize(to_slash(p)))
+}
+
+pub fn path_file_name(p: str) -> Option<view str> {
+    let n: u64 = p.len()
+    let end: u64 = n
+    while end > 0u64 && (p.byte(end - 1u64) == 47u8 || p.byte(end - 1u64) == 92u8) {
+        end -= 1u64
+    }
+    if end == 0u64 { return .None }
+    let i: u64 = end
+    while i > 0u64 {
+        let b: u8 = p.byte(i - 1u64)
+        if b == 47u8 || b == 92u8 {
+            return .Some(p[i..end])
+        }
+        i -= 1u64
+    }
+    .Some(p[0u64..end])
+}
+
+pub fn path_extension(p: str) -> Option<view str> {
+    let .Some(name) = path_file_name(p) else { return .None }
+    let n: u64 = name.len()
+    if n == 0u64 { return .None }
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == 46u8 {
+            if i == 0u64 { return .None }
+            return .Some(name[i + 1u64..n])
+        }
+    }
+    .None
+}
+
+pub fn path_parent(p: str) -> Option<str> {
+    let s: str = to_slash(p)
+    let n: u64 = s.len()
+    let end: u64 = n
+    while end > 1u64 && s.byte(end - 1u64) == 47u8 {
+        // Keep Windows drive root `C:/` intact
+        if end == 3u64 && s.byte(1u64) == 58u8 {
+            break
+        }
+        end -= 1u64
+    }
+    if end == 0u64 { return .None }
+    if end == 1u64 && s.byte(0u64) == 47u8 { return .None }
+    if end == 3u64 && s.byte(1u64) == 58u8 && s.byte(2u64) == 47u8 { return .None }
+    let i: u64 = end
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == 47u8 {
+            if i == 0u64 { return .Some("/") }
+            if i == 2u64 && s.byte(1u64) == 58u8 {
+                return .Some(s[0u64..3u64].clone())
+            }
+            return .Some(s[0u64..i].clone())
+        }
+    }
+    .Some("")
+}
+
+pub fn path_join(base: str, child: str) -> str {
+    let c: str = to_slash(child)
+    if c.len() == 0u64 { return to_slash(base) }
+    if is_abs_path(c) { return c }
+    let b: str = to_slash(base)
+    if b.len() == 0u64 || b == "." { return c }
+    if b.byte(b.len() - 1u64) == 47u8 {
+        return "${b}${c}"
+    }
+    "${b}/${c}"
+}
+
+pub fn trim_trailing_slash(p: str) -> str {
+    let s: str = to_slash(p)
+    let end: u64 = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == 47u8 {
+        if end == 3u64 && s.byte(1u64) == 58u8 {
+            break
+        }
+        end -= 1u64
+    }
+    if end == s.len() { return s }
+    s[0u64..end].clone()
+}
+
+pub fn normalize_rel_path(p: str) -> str {
+    let norm: str = path_normalize(p)
+    if norm == "." { return "" }
+    if norm.starts_with("./") {
+        return norm[2u64..norm.len()].clone()
+    }
+    norm
+}
+
+/// Segment-aware path prefix check (matches Rust's `Path::starts_with`).
+pub fn path_starts_with(path: str, prefix: str) -> bool {
+    let p_len: u64 = prefix.len()
+    if p_len == 0u64 { return true }
+    let norm_path: str = to_slash(path)
+    let trimmed: str = trim_trailing_slash(prefix)
+    let t_len: u64 = trimmed.len()
+    if t_len == 0u64 { return true }
+    if trimmed == "/" { return norm_path.len() > 0u64 && norm_path.byte(0u64) == 47u8 }
+    if norm_path == trimmed { return true }
+    if trimmed.byte(t_len - 1u64) == 47u8 {
+        return norm_path.starts_with(trimmed)
+    }
+    norm_path.len() > t_len && norm_path.starts_with(trimmed) && norm_path.byte(t_len) == 47u8
+}
+
+/// Segment-aware path strip_prefix (matches Rust's `Path::strip_prefix`).
+pub fn strip_prefix_path(path: str, prefix: str) -> Option<str> {
+    let norm_path: str = to_slash(path)
+    if prefix.len() == 0u64 { return .Some(norm_path) }
+    let trimmed: str = trim_trailing_slash(prefix)
+    let t_len: u64 = trimmed.len()
+    if t_len == 0u64 { return .Some(norm_path) }
+    if trimmed == "/" {
+        if norm_path.len() > 0u64 && norm_path.byte(0u64) == 47u8 {
+            return .Some(norm_path[1u64..norm_path.len()].clone())
+        }
+        return .None
+    }
+    if norm_path == trimmed { return .Some("") }
+    if trimmed.byte(t_len - 1u64) == 47u8 {
+        if norm_path.starts_with(trimmed) {
+            return .Some(norm_path[t_len..norm_path.len()].clone())
+        }
+        return .None
+    }
+    if norm_path.len() > t_len && norm_path.starts_with(trimmed) && norm_path.byte(t_len) == 47u8 {
+        return .Some(norm_path[t_len + 1u64..norm_path.len()].clone())
+    }
+    .None
+}
+
+/// Resolve a workspace root to its absolute, canonical (symlink-free) form.
+pub fn canonical_workspace_root(cwd: str) -> str needs { std.sys.Fs } fails { DominoError } {
+    let target: str = if cwd.len() == 0u64 { "." } else { cwd }
+    let resolved: str = try { std.path.resolve(target)? } catch {
+        std.sys.IoError { .. } => fail DominoError { message: "cannot resolve workspace root ${cwd}" }
+    }
+    let ok: bool = try { std.sys.Fs.exists(resolved)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        fail DominoError { message: "cannot resolve workspace root ${cwd}: does not exist" }
+    }
+    trim_trailing_slash(to_slash(resolved))
+}
+
+/// Check if a path is an existing regular file (follows symlinks).
+pub fn is_existing_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    if st.kind is .File { return true }
+    if !(st.kind is .Symlink) { return false }
+    let resolved: str = try { std.path.resolve(path)? } catch { std.sys.IoError { .. } => return false }
+    let st2: std.sys.Stat = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return false }
+    st2.kind is .File
+}
+
+/// Check if a path is an existing directory (follows symlinks).
+pub fn is_existing_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    if st.kind is .Dir { return true }
+    if !(st.kind is .Symlink) { return false }
+    let resolved: str = try { std.path.resolve(path)? } catch { std.sys.IoError { .. } => return false }
+    let st2: std.sys.Stat = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return false }
+    st2.kind is .Dir
+}
+
+/// Check if anything exists at path.
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Glob match where `*`, `?`, `[...]` can cross `/` (matches Rust `glob::Pattern` with `require_literal_separator: false`).
+pub fn glob_match_cross_sep(pat: str, text: str) -> bool {
+    if !pat.contains("**/") {
+        let opts = walk.GlobOptions { case_insensitive: false, cross_separator: true }
+        return walk.glob_at_bytes_with(pat, text, opts)
+    }
+    let opts_cross = walk.GlobOptions { case_insensitive: false, cross_separator: true }
+    if walk.glob_at_bytes_with(pat, text, opts_cross) { return true }
+    let opts_seg = walk.GlobOptions { case_insensitive: false, cross_separator: false }
+    if walk.glob_at_bytes_with(pat, text, opts_seg) { return true }
+    if pat.starts_with("**/") {
+        return glob_match_cross_sep(pat[3u64..pat.len()], text)
+    }
+    false
+}
+
+/// Glob match where `*` stays within `/` segments, `**` spans segments, and `{a,b}` expands.
+pub fn glob_match_literal_sep(pat: str, text: str) -> bool {
+    let opts = walk.GlobOptions { case_insensitive: false, cross_separator: false }
+    walk.glob_at_bytes_with(pat, text, opts)
+}
+
+/// SIMD-accelerated newline offset table for O(log lines) line <-> byte offset conversion.
+pub struct LineIndex {
+    pub newlines: Vec<u32>
+}
+
+pub fn LineIndex.new(source: str) -> LineIndex {
+    let bytes: [u8] = source
+    let n: u64 = bytes.len()
+    let newlines: Vec<u32> = Vec.with_capacity(n / 32u64 + 8u64)
+    let nl_vec: simd<u8, 32> = std.simd.u8x32.splat(10u8)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let chunk: simd<u8, 32> = std.simd.u8x32.load(bytes, i)
+        let mask: u32 = std.simd.boolx32.bitmask(chunk == nl_vec)
+        let m: u32 = mask
+        while m != 0u32 {
+            let tz: u32 = std.u32.trailing_zeros(m)
+            newlines.push((i + tz.to_u64()).to_u32())
+            m = m & (m - 1u32)
+        }
+        i += 32u64
+    }
+    while i < n {
+        if bytes[i] == 10u8 {
+            newlines.push(i.to_u32())
+        }
+        i += 1u64
+    }
+    LineIndex { newlines: move newlines }
+}
+
+pub fn LineIndex.line_to_offset(idx: LineIndex, line: u64) -> Option<u64> {
+    if line <= 1u64 { return .Some(0u64) }
+    let slot: u64 = line - 2u64
+    if slot >= idx.newlines.len() { return .None }
+    .Some(idx.newlines[slot].to_u64() + 1u64)
+}
+
+pub fn LineIndex.offset_to_line_col(idx: LineIndex, source: str, offset: u64) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = idx.newlines.len()
+    let off32: u32 = offset.to_u32()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if idx.newlines[mid] < off32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let line_start: u64 = if lo == 0u64 { 0u64 } else { idx.newlines[lo - 1u64].to_u64() + 1u64 }
+    let limit: u64 = if offset < source.len() { offset } else { source.len() }
+    let col: u64 = 1u64
+    let p: u64 = line_start
+    while p < limit {
+        if (source.byte(p) & 0xC0u8) != 0x80u8 {
+            col += 1u64
+        }
+        p += 1u64
+    }
+    (lo + 1u64, col)
+}
+
+/// Convert (1-based line, 0-based char column probe) to (line_start, line_end, exact_offset).
+pub fn LineIndex.line_col_to_offset(idx: LineIndex, source: str, line: u64, column: u64) -> Option<(u64, u64, u64)> {
+    let .Some(line_start) = idx.line_to_offset(line) else { return .None }
+    let line_end: u64 = match idx.line_to_offset(line + 1u64) {
+        .Some(e) => e
+        .None => source.len()
+    }
+    let exact: u64 = line_end
+    let char_idx: u64 = 0u64
+    let p: u64 = line_start
+    while p < line_end {
+        if (source.byte(p) & 0xC0u8) != 0x80u8 {
+            if char_idx == column {
+                exact = p
+                break
+            }
+            char_idx += 1u64
+        }
+        p += 1u64
+    }
+    .Some((line_start, line_end, exact))
+}
+
+pub fn sort_strings(mut xs: Vec<str>) {
+    if xs.len() > 1u64 {
+        xs.sort()
+    }
+}
+
+pub fn bytes_to_str_or(b: std.bytes.Bytes, fallback: str) -> str {
+    try { b.to_str()? } catch { std.Malformed { .. } => fallback.clone() }
+}
+
+pub fn sort_dedup_strings(mut xs: Vec<str>) {
+    if xs.len() <= 1u64 { return }
+    xs.sort()
+    let write: u64 = 1u64
+    let read: u64 = 1u64
+    let n: u64 = xs.len()
+    while read < n {
+        if xs[read] != xs[write - 1u64] {
+            if write != read {
+                xs[write] = xs[read].clone()
+            }
+            write += 1u64
+        }
+        read += 1u64
+    }
+    while xs.len() > write {
+        let _ = try { xs.pop()?; true } catch { NotFound { .. } => break }
+    }
+}

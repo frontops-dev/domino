@@ -56,11 +56,31 @@ const isMusl = () => {
   }
 }
 
+const fs = require('fs')
+const path = require('path')
+
 let binPath = PLATFORMS[platform]?.[arch]?.[isMusl() ? 'musl' : 'gnu']
 
-if (binPath) {
+function resolveBinaryPath() {
+  if (binPath) {
+    try {
+      return require.resolve(binPath)
+    } catch {
+      // Fall through to local binary lookup in dev checkouts
+    }
+  }
+  const localBin = path.resolve(__dirname, '..', platform === 'win32' ? `${BIN_NAME}.exe` : BIN_NAME)
+  if (fs.existsSync(localBin)) {
+    return localBin
+  }
+  return null
+}
+
+const resolvedBin = resolveBinaryPath()
+
+if (resolvedBin) {
   try {
-    const result = spawnSync(require.resolve(binPath), process.argv.slice(2), {
+    const result = spawnSync(resolvedBin, process.argv.slice(2), {
       shell: false,
       stdio: 'inherit',
       env: process.env,

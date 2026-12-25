@@ -1,0 +1,248 @@
+namespace domino
+
+priv const TSCONFIG_MAX_EXTENDS_DEPTH: u64 = 64u64
+
+/// Compiled exclude patterns from a project's tsconfig.
+pub struct TsconfigExcludes {
+    pub patterns: Vec<str>
+    pub base_dir: str
+}
+
+pub fn TsconfigExcludes.parse(tsconfig_path: str, cwd: str) -> Option<TsconfigExcludes> from {} needs { std.sys.Fs } {
+    let .Some(base_dir) = path_parent(tsconfig_path) else { return .None }
+    let excludes: Vec<str> = collect_excludes(tsconfig_path)
+    if excludes.is_empty() { return .None }
+
+    let rel_base: str = match strip_prefix_path(base_dir, cwd) {
+        .Some(r) => r
+        .None => base_dir
+    }
+    .Some(TsconfigExcludes {
+        patterns: move excludes,
+        base_dir: move rel_base,
+    })
+}
+
+pub fn TsconfigExcludes.is_excluded(excl: TsconfigExcludes, file_rel_path: str) -> bool {
+    let .Some(relative) = strip_prefix_path(file_rel_path, excl.base_dir) else { return false }
+    let i: u64 = 0u64
+    let n: u64 = excl.patterns.len()
+    while i < n {
+        if glob_match_cross_sep(excl.patterns[i], relative) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn resolve_extends_path(parent_dir: str, specifier: str) -> Option<str> {
+    if !specifier.starts_with(".") && !specifier.starts_with("/") {
+        return .None
+    }
+    let joined: str = path_normalize(path_join(parent_dir, specifier))
+    if path_extension(joined).is_none() {
+        return .Some("${joined}.json")
+    }
+    .Some(move joined)
+}
+
+priv fn collect_excludes(start_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let visited: Set<str> = Set.new()
+    collect_excludes_recursive(start_path, mut visited, 0u64)
+}
+
+priv fn collect_excludes_recursive(config_path: str, mut visited: Set<str>, depth: u64) -> Vec<str> needs { std.sys.Fs } {
+    if depth >= TSCONFIG_MAX_EXTENDS_DEPTH { return [] }
+    let canonical: str = try { to_slash(std.path.resolve(config_path)?) } catch { std.sys.IoError { .. } => to_slash(config_path) }
+    if !visited.insert(move canonical) { return [] }
+
+    let content: str = try { std.sys.Fs.read_text(config_path)? } catch {
+        std.sys.IoError { .. } => return []
+        std.Malformed { .. } => return []
+    }
+    let .Some(val) = parse_jsonc(content) else { return [] }
+
+    if val.get_view("exclude") is .Some(excl_val) {
+        if json_str_list(excl_val) is .Some(list) {
+            return list
+        }
+    }
+
+    if val.get_view("extends") is .Some(ext_val) {
+        let specs: Vec<str> = []
+        if ext_val.as_str() is .Some(single) {
+            specs.push(move single)
+        } else if json_str_list(ext_val) is .Some(multi) {
+            let k: u64 = 0u64
+            while k < multi.len() {
+                specs.push(multi[k].clone())
+                k += 1u64
+            }
+        }
+        let parent_dir: str = path_parent(config_path) ?? "."
+        let i: u64 = 0u64
+        while i < specs.len() {
+            if resolve_extends_path(parent_dir, specs[i]) is .Some(p_path) {
+                let inherited: Vec<str> = collect_excludes_recursive(p_path, mut visited, depth + 1u64)
+                if !inherited.is_empty() { return inherited }
+            }
+            i += 1u64
+        }
+    }
+    []
+}
+
+/// Pre-built index from sourceRoot (and project root) to project names.
+pub struct ProjectIndexEntry {
+    pub root: str
+    pub names: Vec<str>
+}
+
+pub struct ProjectIndex {
+    pub entries: Vec<ProjectIndexEntry>
+    pub root_entries: Vec<ProjectIndexEntry>
+    pub excludes: Map<str, TsconfigExcludes>
+}
+
+pub fn ProjectIndex.new(projects: [Project], cwd: str) -> ProjectIndex needs { std.sys.Fs } {
+    let entries: Vec<ProjectIndexEntry> = []
+    let root_entries: Vec<ProjectIndexEntry> = []
+    let excludes: Map<str, TsconfigExcludes> = Map.new()
+
+    let i: u64 = 0u64
+    let n: u64 = projects.len()
+    while i < n {
+        let proj: view Project = projects[i]
+        // Primary: source_root
+        let found_sr: bool = false
+        let j: u64 = 0u64
+        while j < entries.len() {
+            if entries[j].root == proj.source_root {
+                entries[j].names.push(proj.name.clone())
+                found_sr = true
+                break
+            }
+            j += 1u64
+        }
+        if !found_sr {
+            entries.push(ProjectIndexEntry {
+                root: proj.source_root.clone(),
+                names: [proj.name.clone()],
+            })
+        }
+
+        // Fallback: project root (skip workspace-root projects "" or ".")
+        if proj.root != proj.source_root && proj.root.len() > 0u64 && proj.root != "." {
+            let found_r: bool = false
+            let k: u64 = 0u64
+            while k < root_entries.len() {
+                if root_entries[k].root == proj.root {
+                    root_entries[k].names.push(proj.name.clone())
+                    found_r = true
+                    break
+                }
+                k += 1u64
+            }
+            if !found_r {
+                root_entries.push(ProjectIndexEntry {
+                    root: proj.root.clone(),
+                    names: [proj.name.clone()],
+                })
+            }
+        }
+
+        if proj.ts_config is .Some(ts_path) {
+            let owned_ts: str = ts_path.clone()
+            if TsconfigExcludes.parse(owned_ts, cwd) is .Some(parsed) {
+                excludes.insert(proj.name.clone(), move parsed)
+            }
+        }
+        i += 1u64
+    }
+
+    ProjectIndex {
+        entries: move entries,
+        root_entries: move root_entries,
+        excludes: move excludes,
+    }
+}
+
+pub fn ProjectIndex.get_package_names_by_path(idx: ProjectIndex, file_path: str) -> Vec<str> {
+    resolve_packages(idx, file_path, false)
+}
+
+pub fn ProjectIndex.get_owning_packages_by_path(idx: ProjectIndex, file_path: str) -> Vec<str> {
+    resolve_packages(idx, file_path, true)
+}
+
+priv fn resolve_packages(idx: ProjectIndex, file_path: str, skip_excludes: bool) -> Vec<str> {
+    let result: Vec<str> = []
+    if idx.root_entries.is_empty() {
+        let i: u64 = 0u64
+        while i < idx.entries.len() {
+            if path_starts_with(file_path, idx.entries[i].root) {
+                let names: [str] = idx.entries[i].names.view_of()
+                let j: u64 = 0u64
+                while j < names.len() {
+                    let name: str = names[j].clone()
+                    let excluded: bool = if skip_excludes {
+                        false
+                    } else {
+                        match idx.excludes.get_view(name) {
+                            .Some(ex) => ex.is_excluded(file_path)
+                            .None => false
+                        }
+                    }
+                    if !excluded {
+                        result.push(move name)
+                    }
+                    j += 1u64
+                }
+            }
+            i += 1u64
+        }
+        return result
+    }
+
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0u64
+    while i < idx.entries.len() {
+        if path_starts_with(file_path, idx.entries[i].root) {
+            let names: [str] = idx.entries[i].names.view_of()
+            let j: u64 = 0u64
+            while j < names.len() {
+                let name: str = names[j].clone()
+                let _ = seen.insert(name.clone())
+                let excluded: bool = if skip_excludes {
+                    false
+                } else {
+                    match idx.excludes.get_view(name) {
+                        .Some(ex) => ex.is_excluded(file_path)
+                        .None => false
+                    }
+                }
+                if !excluded {
+                    result.push(move name)
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < idx.root_entries.len() {
+        if path_starts_with(file_path, idx.root_entries[k].root) {
+            let names: [str] = idx.root_entries[k].names.view_of()
+            let j: u64 = 0u64
+            while j < names.len() {
+                if !seen.contains(names[j]) {
+                    result.push(names[j].clone())
+                }
+                j += 1u64
+            }
+        }
+        k += 1u64
+    }
+    result
+}

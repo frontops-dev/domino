@@ -61,15 +61,19 @@ function findArtifact(target) {
   const files = fs.readdirSync(artifactDir)
   const nodeFile = files.find((file) => file.endsWith('.node'))
   const binaryFile = files.find((file) => file.startsWith(`${BIN_NAME}-${target}`))
+  const cdylibFile = files.find(
+    (file) => file === 'domino_core.dll' || file === 'libdomino_core.dylib' || file === 'libdomino_core.so',
+  )
 
   return {
     dir: artifactDir,
     node: nodeFile ? path.join(artifactDir, nodeFile) : null,
     binary: binaryFile ? path.join(artifactDir, binaryFile) : null,
+    cdylib: cdylibFile ? path.join(artifactDir, cdylibFile) : null,
   }
 }
 
-function generatePackageJson(target, targetInfo, rootManifest, nodeFileName) {
+function generatePackageJson(target, targetInfo, rootManifest, nodeFileName, cdylibFileName) {
   const packageName = `${PKG_NAME}-${targetInfo.name}`
   const triple = targetInfo.name.split('-')
   const platform = triple[0]
@@ -77,6 +81,10 @@ function generatePackageJson(target, targetInfo, rootManifest, nodeFileName) {
   const libc = triple[2] && { libc: [triple[2] === 'gnu' ? 'glibc' : 'musl'] }
 
   const { version, author, license, homepage, bugs, repository } = rootManifest
+  const files = [nodeFileName, targetInfo.binary]
+  if (cdylibFileName) {
+    files.push(cdylibFileName)
+  }
 
   const manifest = {
     name: packageName,
@@ -94,7 +102,7 @@ function generatePackageJson(target, targetInfo, rootManifest, nodeFileName) {
     publishConfig: {
       executableFiles: [targetInfo.binary],
     },
-    files: [nodeFileName, targetInfo.binary],
+    files,
   }
 
   return manifest
@@ -142,6 +150,15 @@ function main() {
     fs.copyFileSync(artifact.node, nodeDest)
     console.log(`✓ Copied ${nodeFileName} to ${targetInfo.name}`)
 
+    // Copy optional sibling cdylib (used on targets where Blood --emit staticlib is unsupported)
+    let cdylibFileName = null
+    if (artifact.cdylib) {
+      cdylibFileName = path.basename(artifact.cdylib)
+      const cdylibDest = path.join(packageRoot, cdylibFileName)
+      fs.copyFileSync(artifact.cdylib, cdylibDest)
+      console.log(`✓ Copied ${cdylibFileName} to ${targetInfo.name}`)
+    }
+
     // Copy the binary
     const binaryDest = path.join(packageRoot, targetInfo.binary)
     fs.copyFileSync(artifact.binary, binaryDest)
@@ -151,7 +168,7 @@ function main() {
     console.log(`✓ Copied ${targetInfo.binary} to ${targetInfo.name}`)
 
     // Generate package.json
-    const manifest = generatePackageJson(target, targetInfo, rootPkg, nodeFileName)
+    const manifest = generatePackageJson(target, targetInfo, rootPkg, nodeFileName, cdylibFileName)
     const manifestPath = path.join(packageRoot, 'package.json')
     fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n')
     console.log(`✓ Generated package.json for ${targetInfo.name}`)

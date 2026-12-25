@@ -1,0 +1,127 @@
+namespace domino.semantic
+
+priv struct AssetSearchQuery {
+    pub src_dir: str
+    pub src_rel: str
+    pub file_name: str
+    pub asset_norm_abs: str
+}
+
+/// Finds source-file references to changed non-source assets (HTML, CSS, JSON, images, etc.)
+/// using a single workspace walk across the whole batch of assets.
+pub fn find_asset_references_batch(
+    cwd: str,
+    asset_paths: [str],
+) -> Map<str, Vec<domino.AssetReference>> needs { std.sys.Fs } {
+    let results: Map<str, Vec<domino.AssetReference>> = Map.new()
+    let match_assets: Vec<str> = []
+    let match_names: Vec<str> = []
+    let match_norm_abs: Vec<str> = []
+
+    let i: u64 = 0u64
+    while i < asset_paths.len() {
+        let ap: str = asset_paths[i].clone()
+        results.insert(ap.clone(), [])
+        if domino.path_file_name(ap) is .Some(fname) {
+            match_assets.push(ap.clone())
+            match_names.push(fname.to_owned())
+            match_norm_abs.push(domino.path_normalize(domino.path_join(cwd, ap)))
+        }
+        i += 1u64
+    }
+    if match_assets.is_empty() { return results }
+
+    let opts: walk.Options = walk.Options.new([cwd.clone()])
+    opts.hidden = true
+    opts.enter_git = false
+    opts.gitignore = walk.GitIgnorePolicy.RepoOnly
+    opts.excludes.push(walk.Glob.parse("node_modules/"))
+    let walker = walk.Walk.new(opts)
+
+    loop {
+        let .Some(entry) = walker.next() else { break }
+        if !(entry.kind is .File) || !domino.is_source_file(entry.path) { continue }
+        let content_opt: Option<str> = try { .Some(std.sys.Fs.read_text(entry.path)?) } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        let .Some(content) = content_opt else { continue }
+        let .Some(src_dir) = domino.path_parent(entry.path) else { continue }
+        let src_rel: str = domino.strip_prefix_path(entry.path, cwd) ?? entry.path.clone()
+
+        let a: u64 = 0u64
+        while a < match_assets.len() {
+            let fname: str = match_names[a]
+            if content.contains(fname) {
+                let q = AssetSearchQuery {
+                    src_dir: src_dir.clone(),
+                    src_rel: src_rel.clone(),
+                    file_name: fname.clone(),
+                    asset_norm_abs: match_norm_abs[a].clone(),
+                }
+                let refs: Vec<domino.AssetReference> = search_asset_in_content(q, content)
+                if !refs.is_empty() {
+                    let key: str = match_assets[a].clone()
+                    let existing: Vec<domino.AssetReference> = results.get_cloned(key) ?? []
+                    let r: u64 = 0u64
+                    while r < refs.len() {
+                        existing.push(refs[r].clone())
+                        r += 1u64
+                    }
+                    results.insert(move key, move existing)
+                }
+            }
+            a += 1u64
+        }
+    }
+
+    results
+}
+
+priv fn is_asset_quote(b: u8) -> bool {
+    b == 39u8 || b == 34u8 || b == 96u8
+}
+
+/// Scan lines of `content` for quoted strings ending in `q.file_name` whose resolved path equals `q.asset_norm_abs`.
+priv fn search_asset_in_content(q: AssetSearchQuery, content: str) -> Vec<domino.AssetReference> {
+    let out: Vec<domino.AssetReference> = []
+    let lines: Vec<str> = content.lines()
+    let ln: u64 = 0u64
+    let fname_len: u64 = q.file_name.len()
+
+    while ln < lines.len() {
+        let line: str = lines[ln]
+        if line.contains(q.file_name) {
+            let n: u64 = line.len()
+            let p: u64 = 0u64
+            while p < n {
+                if is_asset_quote(line.byte(p)) {
+                    let q_start: u64 = p + 1u64
+                    let k: u64 = q_start
+                    while k < n && !is_asset_quote(line.byte(k)) {
+                        k += 1u64
+                    }
+                    if k < n && k >= q_start + fname_len {
+                        let inner: str = line[q_start..k].clone()
+                        if inner.ends_with(q.file_name) {
+                            let resolved: str = domino.path_normalize(domino.path_join(q.src_dir, inner))
+                            if resolved == q.asset_norm_abs {
+                                out.push(domino.AssetReference {
+                                    source_file: q.src_rel.clone(),
+                                    line: ln + 1u64,
+                                    column: q_start,
+                                    matched_path: move inner,
+                                })
+                            }
+                        }
+                    }
+                    p = if k < n { k + 1u64 } else { n }
+                } else {
+                    p += 1u64
+                }
+            }
+        }
+        ln += 1u64
+    }
+    out
+}

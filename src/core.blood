@@ -1,0 +1,1360 @@
+namespace domino
+
+/// Most files an `AffectCause.TsconfigPathAlias` lists; the rest are only counted.
+pub const MAX_PATH_ALIAS_FILES_LISTED: u64 = 5u64
+
+priv struct AffectedState {
+    pub affected_packages: Set<str>
+    pub project_causes: Map<str, Vec<AffectCause>>
+    pub track_causes: bool
+    pub visited: Set<str>
+}
+
+priv fn clone_project(p: Project) -> Project {
+    Project {
+        name: p.name.clone(),
+        root: p.root.clone(),
+        source_root: p.source_root.clone(),
+        ts_config: match p.ts_config { .Some(s) => .Some(s.clone()), .None => .None },
+        implicit_dependencies: p.implicit_dependencies.clone(),
+        config_dependencies: p.config_dependencies.clone(),
+        targets: p.targets.clone(),
+    }
+}
+
+priv fn clone_projects(projects: [Project]) -> Vec<Project> {
+    let out: Vec<Project> = Vec.with_capacity(projects.len())
+    let i: u64 = 0u64
+    while i < projects.len() {
+        out.push(clone_project(projects[i]))
+        i += 1u64
+    }
+    out
+}
+
+priv fn push_cause(mut causes_map: Map<str, Vec<AffectCause>>, pkg: str, move cause: AffectCause) {
+    causes_map.push_entry(pkg.clone(), move cause)
+}
+
+priv fn record_direct_change_causes(
+    mut project_causes: Map<str, Vec<AffectCause>>,
+    pkg: str,
+    file: str,
+    changed_lines: [u64],
+) {
+    if changed_lines.is_empty() {
+        push_cause(mut project_causes, pkg, AffectCause.DirectChange {
+            file: file.clone(),
+            symbol: .None,
+            line: 0u64,
+        })
+    } else {
+        let i: u64 = 0u64
+        while i < changed_lines.len() {
+            push_cause(mut project_causes, pkg, AffectCause.DirectChange {
+                file: file.clone(),
+                symbol: .None,
+                line: changed_lines[i],
+            })
+            i += 1u64
+        }
+    }
+}
+
+/// Main true-affected algorithm implementation.
+pub fn find_affected(
+    move config: TrueAffectedConfig,
+    mut prof: Profiler,
+) -> AffectedResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { DominoError } {
+    find_affected_internal(move config, mut prof, false)?
+}
+
+/// Main true-affected algorithm implementation with HTML report data collection.
+pub fn find_affected_with_report(
+    move config: TrueAffectedConfig,
+    mut prof: Profiler,
+) -> AffectedResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { DominoError } {
+    find_affected_internal(move config, mut prof, true)?
+}
+
+priv fn find_affected_internal(
+    move config: TrueAffectedConfig,
+    mut prof: Profiler,
+    generate_report: bool,
+) -> AffectedResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { DominoError } {
+    let cwd: str = canonical_workspace_root(config.cwd)?
+    let run_started_at_unix_secs: i64 = std.sys.Clock.wall().ns / 1000000000i64
+
+    // Step 1: Get changed files from git (also returns the merge-base SHA)
+    let (raw_changed_files, merge_base) = get_changed_files(cwd, config.base, config.head)?
+    let total_changed_files: u64 = raw_changed_files.len()
+
+    if raw_changed_files.is_empty() {
+        return AffectedResult {
+            affected_projects: [],
+            report: .None,
+        }
+    }
+
+    // Step 1b: Global invalidation config (Nx namedInputs / Turborepo globalDependencies)
+    let resolved_inputs: Option<ResolvedNamedInputs> = resolve_global_inputs(cwd)
+
+    let detected_pm: Option<PackageManager> = detect_package_manager(cwd)
+    let lockfile_filename: Option<str> = match detected_pm {
+        .Some(pm) => .Some(lockfile_name(pm))
+        .None => .None
+    }
+    let lockfile_changed: bool = match detected_pm {
+        .Some(pm) => has_lockfile_changed(raw_changed_files, pm)
+        .None => false
+    }
+
+    let lockfile_analysis_enabled: bool = !(config.lockfile_strategy is .None)
+    let global_triggers: Vec<GlobalTrigger> = []
+    if resolved_inputs is .Some(inputs) {
+        let raw_triggers: Vec<GlobalTrigger> = check_global_invalidation(inputs, raw_changed_files.view_of())
+        let ti: u64 = 0u64
+        while ti < raw_triggers.len() {
+            let t: view GlobalTrigger = raw_triggers[ti]
+            let exempt: bool = lockfile_analysis_enabled
+                && is_dependency_manifest(t.file, detected_pm, lockfile_changed)
+            if !exempt {
+                global_triggers.push(GlobalTrigger {
+                    file: t.file.clone(),
+                    named_input: t.named_input.clone(),
+                    raw_pattern: t.raw_pattern.clone(),
+                })
+            }
+            ti += 1u64
+        }
+    }
+
+    // Root tsconfig.base.json trigger / narrowed alias strategy
+    let root_ts_triggers: Vec<GlobalTrigger> = root_tsconfig_triggers(
+        raw_changed_files.view_of(),
+        global_triggers.view_of(),
+    )
+    let changed_aliases: Vec<AliasPattern> = []
+    match config.root_tsconfig_strategy {
+        .None => ()
+        .Aliases => {
+            if !root_ts_triggers.is_empty() {
+                match changed_aliases_between(cwd, merge_base, config.head) {
+                    .Some(aliases) => {
+                        changed_aliases = move aliases
+                    }
+                    .None => {
+                        let k: u64 = 0u64
+                        while k < root_ts_triggers.len() {
+                            global_triggers.push(GlobalTrigger {
+                                file: root_ts_triggers[k].file.clone(),
+                                named_input: root_ts_triggers[k].named_input.clone(),
+                                raw_pattern: root_ts_triggers[k].raw_pattern.clone(),
+                            })
+                            k += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        .All => {
+            let k: u64 = 0u64
+            while k < root_ts_triggers.len() {
+                global_triggers.push(GlobalTrigger {
+                    file: root_ts_triggers[k].file.clone(),
+                    named_input: root_ts_triggers[k].named_input.clone(),
+                    raw_pattern: root_ts_triggers[k].raw_pattern.clone(),
+                })
+                k += 1u64
+            }
+        }
+    }
+
+    if !global_triggers.is_empty() && !generate_report {
+        let all_projects: Vec<str> = Vec.with_capacity(config.projects.len())
+        let pi: u64 = 0u64
+        while pi < config.projects.len() {
+            all_projects.push(config.projects[pi].name.clone())
+            pi += 1u64
+        }
+        sort_strings(mut all_projects)
+        prof.print_report()
+        return AffectedResult {
+            affected_projects: move all_projects,
+            report: .None,
+        }
+    }
+
+    let changed_files: Vec<ChangedFile> = match resolved_inputs {
+        .Some(inputs) => filter_negated_files(inputs, move raw_changed_files, config.projects.view_of())
+        .None => move raw_changed_files
+    }
+
+    // Step 2: Build project index (with tsconfig excludes)
+    let project_index: ProjectIndex = ProjectIndex.new(config.projects.view_of(), cwd)
+
+    // Step 3: Build workspace analyzer (parallel AST parsing + fast zero-syscall import indexing)
+    let analyzer: domino.semantic.WorkspaceAnalyzer = domino.semantic.WorkspaceAnalyzer.new(
+        clone_projects(config.projects.view_of()),
+        cwd,
+        mut prof,
+    )
+
+    // Step 4: Initialize reference finder
+    let reference_finder: domino.semantic.ReferenceFinder = domino.semantic.ReferenceFinder.new(cwd)
+
+    // Step 5: Track affected packages and their causes
+    let state: AffectedState = AffectedState {
+        affected_packages: Set.new(),
+        project_causes: Map.new(),
+        track_causes: generate_report,
+        visited: Set.new(),
+    }
+
+    // Step 6: Partition changed files into source and non-source (excluding the lockfile)
+    let source_files: Vec<ChangedFile> = []
+    let asset_files: Vec<ChangedFile> = []
+    let ci: u64 = 0u64
+    while ci < changed_files.len() {
+        let cf: view ChangedFile = changed_files[ci]
+        let is_lf: bool = match lockfile_filename {
+            .Some(lfn) => cf.file_path == lfn
+            .None => false
+        }
+        if !is_lf {
+            let owned_cf: ChangedFile = ChangedFile {
+                file_path: cf.file_path.clone(),
+                changed_lines: cf.changed_lines.clone(),
+                deleted_lines: cf.deleted_lines.clone(),
+            }
+            if is_source_file(owned_cf.file_path) {
+                source_files.push(move owned_cf)
+            } else {
+                asset_files.push(move owned_cf)
+            }
+        }
+        ci += 1u64
+    }
+
+    let shared_visited: Set<str> = Set.new()
+
+    // Step 6a: Process source files
+    let si: u64 = 0u64
+    while si < source_files.len() {
+        let cf: view ChangedFile = source_files[si]
+        let file_path: str = cf.file_path.clone()
+
+        if !analyzer.files.contains(file_path) {
+            let owners: Vec<str> = project_index.get_owning_packages_by_path(file_path)
+            let oi: u64 = 0u64
+            while oi < owners.len() {
+                let pkg: str = owners[oi].clone()
+                let _ = state.affected_packages.insert(pkg.clone())
+                if generate_report {
+                    record_direct_change_causes(mut state.project_causes, pkg, file_path, cf.changed_lines.view_of())
+                }
+                oi += 1u64
+            }
+            si += 1u64
+            continue
+        }
+
+        // Resolve symbols for each changed line once
+        let symbols_by_line: Vec<(u64, Vec<str>)> = Vec.with_capacity(cf.changed_lines.len())
+        let li: u64 = 0u64
+        while li < cf.changed_lines.len() {
+            let ln: u64 = cf.changed_lines[li]
+            let syms: Vec<str> = try {
+                analyzer.find_node_at_line(file_path, ln, 0u64, mut prof)?
+            } catch {
+                DominoError { .. } => []
+            }
+            symbols_by_line.push((ln, move syms))
+            li += 1u64
+        }
+
+        // Recover symbols removed by pure-deletion hunks from base revision
+        let deleted_symbols: Vec<str> = if cf.deleted_lines.is_empty() {
+            []
+        } else {
+            let base_opt: Option<str> = try {
+                get_file_at_revision(cwd, merge_base, file_path)?
+            } catch {
+                DominoError { .. } => .None
+            }
+            match base_opt {
+                .Some(base_src) => domino.semantic.find_deleted_symbols(file_path, base_src, cf.deleted_lines.view_of())
+                .None => []
+            }
+        }
+
+        // Mark all owning packages as directly affected (unfiltered lookup)
+        let owners: Vec<str> = project_index.get_owning_packages_by_path(file_path)
+        let oi: u64 = 0u64
+        while oi < owners.len() {
+            let pkg: str = owners[oi].clone()
+            let _ = state.affected_packages.insert(pkg.clone())
+            if generate_report {
+                let sbi: u64 = 0u64
+                while sbi < symbols_by_line.len() {
+                    let ln: u64 = symbols_by_line[sbi].0
+                    let syms: view Vec<str> = symbols_by_line[sbi].1
+                    if syms.is_empty() {
+                        push_cause(mut state.project_causes, pkg, AffectCause.DirectChange {
+                            file: file_path.clone(),
+                            symbol: .None,
+                            line: ln,
+                        })
+                    } else {
+                        let sym_i: u64 = 0u64
+                        while sym_i < syms.len() {
+                            push_cause(mut state.project_causes, pkg, AffectCause.DirectChange {
+                                file: file_path.clone(),
+                                symbol: .Some(syms[sym_i].clone()),
+                                line: ln,
+                            })
+                            sym_i += 1u64
+                        }
+                    }
+                    sbi += 1u64
+                }
+                let di: u64 = 0u64
+                while di < deleted_symbols.len() {
+                    push_cause(mut state.project_causes, pkg, AffectCause.DirectChange {
+                        file: file_path.clone(),
+                        symbol: .Some(deleted_symbols[di].clone()),
+                        line: 0u64,
+                    })
+                    di += 1u64
+                }
+            }
+            oi += 1u64
+        }
+
+        // Deduplicate unique symbols across changed & deleted lines
+        let unique_symbols: Set<str> = Set.new()
+        let sbi: u64 = 0u64
+        while sbi < symbols_by_line.len() {
+            let syms: view Vec<str> = symbols_by_line[sbi].1
+            let sym_i: u64 = 0u64
+            while sym_i < syms.len() {
+                let _ = unique_symbols.insert(syms[sym_i].clone())
+                sym_i += 1u64
+            }
+            sbi += 1u64
+        }
+        let di: u64 = 0u64
+        while di < deleted_symbols.len() {
+            let _ = unique_symbols.insert(deleted_symbols[di].clone())
+            di += 1u64
+        }
+
+        if !unique_symbols.is_empty() {
+            state.visited = Set.new()
+            let file_had_error: bool = false
+            let sym_items: [str] = unique_symbols.items_view()
+            let ui: u64 = 0u64
+            while ui < sym_items.len() {
+                let ok: bool = try {
+                    process_changed_symbol(
+                        analyzer,
+                        mut reference_finder,
+                        file_path,
+                        sym_items[ui],
+                        project_index,
+                        mut state,
+                        shared_visited,
+                        !generate_report,
+                        mut prof,
+                    )?
+                    true
+                } catch {
+                    DominoError { .. } => false
+                }
+                if !ok {
+                    file_had_error = true
+                }
+                ui += 1u64
+            }
+            if !generate_report && !file_had_error {
+                let v_items: [str] = state.visited.items_view()
+                let vi: u64 = 0u64
+                while vi < v_items.len() {
+                    let _ = shared_visited.insert(v_items[vi].clone())
+                    vi += 1u64
+                }
+            }
+        }
+
+        si += 1u64
+    }
+
+    // Step 6b: Process non-source asset files (single batched workspace scan)
+    if !asset_files.is_empty() {
+        let asset_paths: Vec<str> = Vec.with_capacity(asset_files.len())
+        let ai: u64 = 0u64
+        while ai < asset_files.len() {
+            asset_paths.push(asset_files[ai].file_path.clone())
+            ai += 1u64
+        }
+        let refs_by_asset: Map<str, Vec<AssetReference>> = domino.semantic.find_asset_references_batch(
+            cwd,
+            asset_paths.view_of(),
+        )
+
+        let empty_completed: Set<str> = Set.new()
+        let bi: u64 = 0u64
+        while bi < asset_files.len() {
+            let af: view ChangedFile = asset_files[bi]
+            let asset_path: str = af.file_path.clone()
+
+            // Mark owning projects
+            let owners: Vec<str> = project_index.get_owning_packages_by_path(asset_path)
+            let oi: u64 = 0u64
+            while oi < owners.len() {
+                let pkg: str = owners[oi].clone()
+                let _ = state.affected_packages.insert(pkg.clone())
+                if generate_report {
+                    record_direct_change_causes(mut state.project_causes, pkg, asset_path, af.changed_lines.view_of())
+                }
+                oi += 1u64
+            }
+
+            if refs_by_asset.get_view(asset_path) is .Some(asset_refs) {
+                let asset_filename: str = match path_file_name(asset_path) {
+                    .Some(fn_view) => fn_view.to_owned()
+                    .None => ""
+                }
+
+                let ri: u64 = 0u64
+                while ri < asset_refs.len() {
+                    let aref: view AssetReference = asset_refs[ri]
+                    let source_file_rel: str = aref.source_file.clone()
+
+                    let ref_pkgs: Vec<str> = project_index.get_package_names_by_path(source_file_rel)
+                    let rpi: u64 = 0u64
+                    while rpi < ref_pkgs.len() {
+                        let pkg: str = ref_pkgs[rpi].clone()
+                        let _ = state.affected_packages.insert(pkg.clone())
+                        if generate_report {
+                            push_cause(mut state.project_causes, pkg, AffectCause.AssetChange {
+                                asset_file: asset_path.clone(),
+                                referenced_in: source_file_rel.clone(),
+                                line: aref.line,
+                            })
+                        }
+                        rpi += 1u64
+                    }
+
+                    // Look for an import binding matching the asset filename
+                    let import_local: Option<str> = .None
+                    if !asset_filename.is_empty() {
+                        if analyzer.imports.get_view(source_file_rel) is .Some(file_imps) {
+                            let ii: u64 = 0u64
+                            while ii < file_imps.len() {
+                                if file_imps[ii].from_module.contains(asset_filename) {
+                                    import_local = .Some(file_imps[ii].local_name.clone())
+                                    break
+                                }
+                                ii += 1u64
+                            }
+                        }
+                    }
+
+                    if import_local is .Some(local_name) {
+                        let exp_opt: Option<Vec<str>> = try {
+                            .Some(analyzer.find_exported_symbols_using(source_file_rel, local_name, mut prof)?)
+                        } catch {
+                            DominoError { .. } => .None
+                        }
+                        if exp_opt is .Some(exported_syms) {
+                            let to_trace: Vec<str> = if !exported_syms.is_empty() {
+                                exported_syms
+                            } else {
+                                [local_name.clone()]
+                            }
+                            let ti: u64 = 0u64
+                            while ti < to_trace.len() {
+                                state.visited = Set.new()
+                                let _ = try {
+                                    process_changed_symbol(
+                                        analyzer,
+                                        mut reference_finder,
+                                        source_file_rel,
+                                        to_trace[ti],
+                                        project_index,
+                                        mut state,
+                                        empty_completed,
+                                        false,
+                                        mut prof,
+                                    )?
+                                    true
+                                } catch { DominoError { .. } => false }
+                                ti += 1u64
+                            }
+                        }
+                    }
+
+                    ri += 1u64
+                }
+            }
+            bi += 1u64
+        }
+    }
+
+    // Step 5c: Process lockfile changes
+    if lockfile_analysis_enabled {
+        if detected_pm is .Some(pm) {
+            if lockfile_changed {
+                let deps_opt: Option<Set<str>> = try {
+                    .Some(find_affected_dependencies(cwd, merge_base, pm)?)
+                } catch {
+                    DominoError { .. } => .None
+                }
+                if deps_opt is .Some(affected_deps) {
+                    if !affected_deps.is_empty() {
+                        state.visited = Set.new()
+                        let empty_completed: Set<str> = Set.new()
+                        let iks: [str] = analyzer.imports.keys_view()
+                        let ivs: [Vec<Import>] = analyzer.imports.values_view()
+                        let fi: u64 = 0u64
+                        while fi < iks.len() {
+                            let fp: str = iks[fi]
+                            let file_imps: view Vec<Import> = ivs[fi]
+                            let matching_locals: Vec<str> = []
+                            let matching_deps: Vec<str> = []
+
+                            let ii: u64 = 0u64
+                            while ii < file_imps.len() {
+                                if match_affected_dependency(file_imps[ii].from_module, affected_deps) is .Some(dep_name) {
+                                    matching_locals.push(file_imps[ii].local_name.clone())
+                                    matching_deps.push(move dep_name)
+                                }
+                                ii += 1u64
+                            }
+
+                            if !matching_deps.is_empty() {
+                                let owners: Vec<str> = project_index.get_package_names_by_path(fp)
+                                let oi: u64 = 0u64
+                                while oi < owners.len() {
+                                    let pkg: str = owners[oi].clone()
+                                    let _ = state.affected_packages.insert(pkg.clone())
+                                    if generate_report {
+                                        let di: u64 = 0u64
+                                        while di < matching_deps.len() {
+                                            push_cause(mut state.project_causes, pkg, AffectCause.LockfileChange {
+                                                dependency: matching_deps[di].clone(),
+                                                importing_file: fp.clone(),
+                                            })
+                                            di += 1u64
+                                        }
+                                    }
+                                    oi += 1u64
+                                }
+
+                                if config.lockfile_strategy is .Full {
+                                    let li: u64 = 0u64
+                                    while li < matching_locals.len() {
+                                        let loc: str = matching_locals[li]
+                                        let exp_opt: Option<Vec<str>> = try {
+                                            .Some(analyzer.find_exported_symbols_using(fp, loc, mut prof)?)
+                                        } catch {
+                                            DominoError { .. } => .None
+                                        }
+                                        if exp_opt is .Some(exps) {
+                                            let syms: Vec<str> = if !exps.is_empty() { exps } else { [loc.clone()] }
+                                            let ti: u64 = 0u64
+                                            while ti < syms.len() {
+                                                let _ = try {
+                                                    process_changed_symbol(
+                                                        analyzer,
+                                                        mut reference_finder,
+                                                        fp,
+                                                        syms[ti],
+                                                        project_index,
+                                                        mut state,
+                                                        empty_completed,
+                                                        false,
+                                                        mut prof,
+                                                    )?
+                                                    true
+                                                } catch { DominoError { .. } => false }
+                                                ti += 1u64
+                                            }
+                                        }
+                                        li += 1u64
+                                    }
+                                }
+                            }
+                            fi += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 5d: Trace root tsconfig.base.json narrowed path alias changes
+    if !changed_aliases.is_empty() {
+        // Key: `"${pkg}\x00${alias}"` -> set of importing file paths (only used for report)
+        let alias_users: Map<str, Set<str>> = Map.new()
+
+        // 1. Non-analyzed files mentioning changed aliases
+        let analyzed_set: Set<str> = Set.with_capacity(analyzer.files.len())
+        let aks: [str] = analyzer.files.keys_view()
+        let ai: u64 = 0u64
+        while ai < aks.len() {
+            let _ = analyzed_set.insert(aks[ai].clone())
+            ai += 1u64
+        }
+
+        let non_analyzed_hits: Vec<(str, Vec<str>)> = files_mentioning_aliases(
+            cwd,
+            config.projects.view_of(),
+            changed_aliases.view_of(),
+            analyzed_set,
+        )
+        let nhi: u64 = 0u64
+        while nhi < non_analyzed_hits.len() {
+            let hit_path: str = non_analyzed_hits[nhi].0
+            let hit_aliases: view Vec<str> = non_analyzed_hits[nhi].1
+            mark_path_alias_user(
+                project_index,
+                hit_path,
+                hit_aliases.view_of(),
+                mut state.affected_packages,
+                mut alias_users,
+                generate_report,
+            )
+            nhi += 1u64
+        }
+
+        // 2. Analyzed source files mentioning changed aliases
+        state.visited = Set.new()
+        let empty_completed: Set<str> = Set.new()
+        let names_imported_built: bool = false
+        let names_imported_by_source: Map<str, Vec<str>> = Map.new()
+
+        let fks: [str] = analyzer.files.keys_view()
+        let fvs: [domino.oxc.ParsedFile] = analyzer.files.values_view()
+        let fi: u64 = 0u64
+        while fi < fks.len() {
+            let fp: str = fks[fi]
+            let parsed: view domino.oxc.ParsedFile = fvs[fi]
+
+            let mentioned_idxs: Vec<u64> = []
+            let mentioned_names: Vec<str> = []
+            let ali: u64 = 0u64
+            while ali < changed_aliases.len() {
+                if changed_aliases[ali].mentioned_in(parsed.source) {
+                    mentioned_idxs.push(ali)
+                    mentioned_names.push(changed_aliases[ali].alias.clone())
+                }
+                ali += 1u64
+            }
+
+            if mentioned_idxs.is_empty() {
+                fi += 1u64
+                continue
+            }
+
+            mark_path_alias_user(
+                project_index,
+                fp,
+                mentioned_names.view_of(),
+                mut state.affected_packages,
+                mut alias_users,
+                generate_report,
+            )
+
+            // Check whether any mention is unstructured (require(), import(), side-effect, export {} from)
+            let structured: Set<u32> = Set.with_capacity(parsed.structured_specifier_offsets.len())
+            let sti: u64 = 0u64
+            while sti < parsed.structured_specifier_offsets.len() {
+                let _ = structured.insert(parsed.structured_specifier_offsets[sti])
+                sti += 1u64
+            }
+
+            let has_unstructured: bool = false
+            let mi: u64 = 0u64
+            while mi < mentioned_idxs.len() && !has_unstructured {
+                let offs: Vec<u64> = changed_aliases[mentioned_idxs[mi]].mention_offsets(parsed.source)
+                let oi: u64 = 0u64
+                while oi < offs.len() {
+                    if !structured.contains(offs[oi].to_u32()) {
+                        has_unstructured = true
+                        break
+                    }
+                    oi += 1u64
+                }
+                mi += 1u64
+            }
+
+            let syms_to_trace: Vec<str> = []
+            if has_unstructured {
+                if analyzer.exports.get_view(fp) is .Some(file_exps) {
+                    let ei: u64 = 0u64
+                    while ei < file_exps.len() {
+                        if file_exps[ei].exported_name != "*" {
+                            syms_to_trace.push(file_exps[ei].exported_name.clone())
+                        }
+                        ei += 1u64
+                    }
+                }
+                if !names_imported_built {
+                    build_names_imported_by_source(analyzer.import_index, mut names_imported_by_source)
+                    names_imported_built = true
+                }
+                if names_imported_by_source.get_view(fp) is .Some(imp_names) {
+                    let ini: u64 = 0u64
+                    while ini < imp_names.len() {
+                        syms_to_trace.push(imp_names[ini].clone())
+                        ini += 1u64
+                    }
+                }
+            }
+
+            // Structured imports using a changed alias
+            if analyzer.imports.get_view(fp) is .Some(file_imps) {
+                let ii: u64 = 0u64
+                while ii < file_imps.len() {
+                    if specifier_matches_any_alias(file_imps[ii].from_module, changed_aliases.view_of(), mentioned_idxs.view_of()) {
+                        syms_to_trace.push(file_imps[ii].local_name.clone())
+                    }
+                    ii += 1u64
+                }
+            }
+
+            // Structured re-exports using a changed alias
+            if analyzer.exports.get_view(fp) is .Some(file_exps) {
+                let ei: u64 = 0u64
+                while ei < file_exps.len() {
+                    if file_exps[ei].re_export_from is .Some(from_mod) {
+                        if specifier_matches_any_alias(from_mod, changed_aliases.view_of(), mentioned_idxs.view_of()) {
+                            if file_exps[ei].exported_name == "*" {
+                                let explicit: Set<str> = Set.new()
+                                let e2: u64 = 0u64
+                                while e2 < file_exps.len() {
+                                    if file_exps[e2].exported_name != "*" {
+                                        let _ = explicit.insert(file_exps[e2].exported_name.clone())
+                                    }
+                                    e2 += 1u64
+                                }
+                                if !names_imported_built {
+                                    build_names_imported_by_source(analyzer.import_index, mut names_imported_by_source)
+                                    names_imported_built = true
+                                }
+                                if names_imported_by_source.get_view(fp) is .Some(imp_names) {
+                                    let ini: u64 = 0u64
+                                    while ini < imp_names.len() {
+                                        if !explicit.contains(imp_names[ini]) {
+                                            syms_to_trace.push(imp_names[ini].clone())
+                                        }
+                                        ini += 1u64
+                                    }
+                                }
+                            } else {
+                                syms_to_trace.push(file_exps[ei].exported_name.clone())
+                            }
+                        }
+                    }
+                    ei += 1u64
+                }
+            }
+
+            sort_dedup_strings(mut syms_to_trace)
+            let ti: u64 = 0u64
+            while ti < syms_to_trace.len() {
+                let _ = try {
+                    process_changed_symbol(
+                        analyzer,
+                        mut reference_finder,
+                        fp,
+                        syms_to_trace[ti],
+                        project_index,
+                        mut state,
+                        empty_completed,
+                        false,
+                        mut prof,
+                    )?
+                    true
+                } catch { DominoError { .. } => false }
+                ti += 1u64
+            }
+
+            fi += 1u64
+        }
+
+        // Emit consolidated TsconfigPathAlias causes sorted by (project, alias)
+        if generate_report {
+            let au_keys: Vec<str> = alias_users.keys()
+            sort_strings(mut au_keys)
+            let aui: u64 = 0u64
+            while aui < au_keys.len() {
+                let composite: str = au_keys[aui]
+                if split_nul_pair(composite) is .Some((proj_name, alias_name)) {
+                    if alias_users.get_view(composite) is .Some(file_set) {
+                        let all_files: Vec<str> = file_set.items()
+                        sort_strings(mut all_files)
+                        let file_count: u64 = all_files.len()
+                        let listed: Vec<str> = []
+                        let lim: u64 = if file_count < MAX_PATH_ALIAS_FILES_LISTED { file_count } else { MAX_PATH_ALIAS_FILES_LISTED }
+                        let li: u64 = 0u64
+                        while li < lim {
+                            listed.push(all_files[li].clone())
+                            li += 1u64
+                        }
+                        push_cause(mut state.project_causes, proj_name, AffectCause.TsconfigPathAlias {
+                            alias: move alias_name,
+                            importing_files: move listed,
+                            file_count: file_count,
+                        })
+                    }
+                }
+                aui += 1u64
+            }
+        }
+    }
+
+    // Step 6: Add implicit & target-config dependencies (1-hop)
+    add_implicit_dependencies(
+        config.projects.view_of(),
+        mut state.affected_packages,
+        mut state.project_causes,
+        generate_report,
+    )
+
+    // Step 8: Union semantic and global-invalidation results
+    let semantically_affected_names: Set<str> = Set.with_capacity(state.affected_packages.len())
+    let sem_items: [str] = state.affected_packages.items_view()
+    let smi: u64 = 0u64
+    while smi < sem_items.len() {
+        let _ = semantically_affected_names.insert(sem_items[smi].clone())
+        smi += 1u64
+    }
+
+    if !global_triggers.is_empty() {
+        let pi: u64 = 0u64
+        while pi < config.projects.len() {
+            let _ = state.affected_packages.insert(config.projects[pi].name.clone())
+            pi += 1u64
+        }
+    }
+
+    let affected_projects: Vec<str> = state.affected_packages.items()
+    sort_strings(mut affected_projects)
+
+    // Step 9: Build report if requested
+    let report: Option<AffectedReport> = if generate_report {
+        if !global_triggers.is_empty() {
+            let pi: u64 = 0u64
+            while pi < config.projects.len() {
+                let pname: str = config.projects[pi].name
+                let ti: u64 = 0u64
+                while ti < global_triggers.len() {
+                    push_cause(mut state.project_causes, pname, AffectCause.GlobalInvalidation {
+                        file: global_triggers[ti].file.clone(),
+                        named_input: global_triggers[ti].named_input.clone(),
+                    })
+                    ti += 1u64
+                }
+                pi += 1u64
+            }
+        }
+
+        let proj_names_sorted: Vec<str> = state.project_causes.keys()
+        sort_strings(mut proj_names_sorted)
+        let projects_info: Vec<AffectedProjectInfo> = Vec.with_capacity(proj_names_sorted.len())
+        let pni: u64 = 0u64
+        while pni < proj_names_sorted.len() {
+            let pname: str = proj_names_sorted[pni].clone()
+            let causes: Vec<AffectCause> = match state.project_causes.remove(pname) {
+                .Some(c) => c
+                .None => []
+            }
+            sort_dedup_causes(mut causes)
+            projects_info.push(AffectedProjectInfo {
+                name: move pname,
+                causes: move causes,
+            })
+            pni += 1u64
+        }
+
+        let globally_invalidated_count: u64 = if global_triggers.is_empty() { 0u64 } else { config.projects.len() }
+        let overlap: u64 = if global_triggers.is_empty() {
+            0u64
+        } else {
+            let cnt: u64 = 0u64
+            let pi: u64 = 0u64
+            while pi < config.projects.len() {
+                if semantically_affected_names.contains(config.projects[pi].name) {
+                    cnt += 1u64
+                }
+                pi += 1u64
+            }
+            cnt
+        }
+        let global_only_count: u64 = if globally_invalidated_count > overlap {
+            globally_invalidated_count - overlap
+        } else {
+            0u64
+        }
+
+        let totals: ReportTotals = ReportTotals {
+            globally_invalidated: global_only_count,
+            semantically_affected: semantically_affected_names.len(),
+            overlap: overlap,
+            changed_files: total_changed_files,
+        }
+
+        .Some(AffectedReport {
+            projects: move projects_info,
+            global_triggers: move global_triggers,
+            totals: totals,
+            version: VERSION,
+            run_started_at_unix_secs: run_started_at_unix_secs,
+        })
+    } else {
+        .None
+    }
+
+    prof.print_report()
+
+    AffectedResult {
+        affected_projects: move affected_projects,
+        report: move report,
+    }
+}
+
+priv fn split_nul_pair(s: str) -> Option<(str, str)> {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 0u8 {
+            return .Some((s[0u64..i].clone(), s[i + 1u64..n].clone()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn build_names_imported_by_source(
+    import_index: Map<str, Vec<domino.semantic.ImportIndexEntry>>,
+    mut out: Map<str, Vec<str>>,
+) {
+    let ks: [str] = import_index.keys_view()
+    let i: u64 = 0u64
+    while i < ks.len() {
+        if split_nul_pair(ks[i]) is .Some((source, sym_name)) {
+            out.push_entry(move source, move sym_name)
+        }
+        i += 1u64
+    }
+}
+
+priv fn specifier_matches_any_alias(spec: str, aliases: [AliasPattern], idxs: [u64]) -> bool {
+    let i: u64 = 0u64
+    while i < idxs.len() {
+        if aliases[idxs[i]].matches(spec) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mark_path_alias_user(
+    project_index: ProjectIndex,
+    file_path: str,
+    mentioned_aliases: [str],
+    mut affected_packages: Set<str>,
+    mut alias_users: Map<str, Set<str>>,
+    track_causes: bool,
+) {
+    let owners: Vec<str> = project_index.get_owning_packages_by_path(file_path)
+    let i: u64 = 0u64
+    while i < owners.len() {
+        let pkg: str = owners[i].clone()
+        let _ = affected_packages.insert(pkg.clone())
+        if track_causes {
+            let j: u64 = 0u64
+            while j < mentioned_aliases.len() {
+                let composite: str = "${pkg}\x00${mentioned_aliases[j]}"
+                let slot: u64 = alias_users.ensure(move composite, Set.new())
+                let vals: [Set<str>] = alias_users.values_view_mut()
+                let _ = vals[slot].insert(file_path.clone())
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn process_changed_symbol(
+    analyzer: domino.semantic.WorkspaceAnalyzer,
+    mut reference_finder: domino.semantic.ReferenceFinder,
+    file_path: str,
+    symbol_name: str,
+    project_index: ProjectIndex,
+    mut state: AffectedState,
+    completed: Set<str>,
+    use_completed: bool,
+    mut prof: Profiler,
+) needs { std.sys.Fs, std.sys.Clock } fails { DominoError } {
+    let key: str = domino.semantic.make_index_key(file_path, symbol_name)
+    if use_completed && completed.contains(key) { return }
+    if !state.visited.insert(move key) { return }
+
+    trace_changed_symbol(
+        analyzer,
+        mut reference_finder,
+        file_path,
+        symbol_name,
+        project_index,
+        mut state,
+        completed,
+        use_completed,
+        mut prof,
+    )?
+}
+
+priv fn trace_changed_symbol(
+    analyzer: domino.semantic.WorkspaceAnalyzer,
+    mut reference_finder: domino.semantic.ReferenceFinder,
+    file_path: str,
+    symbol_name: str,
+    project_index: ProjectIndex,
+    mut state: AffectedState,
+    completed: Set<str>,
+    use_completed: bool,
+    mut prof: Profiler,
+) needs { std.sys.Fs, std.sys.Clock } fails { DominoError } {
+    let source_projects: Vec<str> = project_index.get_package_names_by_path(file_path)
+
+    // 1. Find local references in the same file
+    let local_refs: Vec<Reference> = analyzer.find_local_references(file_path, symbol_name)?
+    let li: u64 = 0u64
+    while li < local_refs.len() {
+        let container_syms: Vec<str> = analyzer.find_node_at_line(
+            file_path,
+            local_refs[li].line,
+            local_refs[li].column,
+            mut prof,
+        )?
+        let ci: u64 = 0u64
+        while ci < container_syms.len() {
+            if container_syms[ci] != symbol_name {
+                process_changed_symbol(
+                    analyzer,
+                    mut reference_finder,
+                    file_path,
+                    container_syms[ci],
+                    project_index,
+                    mut state,
+                    completed,
+                    use_completed,
+                    mut prof,
+                )?
+            }
+            ci += 1u64
+        }
+        li += 1u64
+    }
+
+    // 2. Find cross-file references
+    let cross_file_refs: Vec<Reference> = reference_finder.find_cross_file_references(
+        analyzer,
+        symbol_name,
+        file_path,
+        mut prof,
+    )?
+
+    // 3. Handle internal (non-exported) symbols with no cross-file references
+    if cross_file_refs.is_empty() && !analyzer.is_symbol_exported(file_path, symbol_name) {
+        let exported_using: Vec<str> = analyzer.find_exported_symbols_using(file_path, symbol_name, mut prof)?
+        let ei: u64 = 0u64
+        while ei < exported_using.len() {
+            process_changed_symbol(
+                analyzer,
+                mut reference_finder,
+                file_path,
+                exported_using[ei],
+                project_index,
+                mut state,
+                completed,
+                use_completed,
+                mut prof,
+            )?
+            ei += 1u64
+        }
+    }
+
+    // 4. For each cross-file reference, mark packages and recursively process enclosing symbols
+    let ri: u64 = 0u64
+    while ri < cross_file_refs.len() {
+        let rfile: str = cross_file_refs[ri].file_path
+        let rline: u64 = cross_file_refs[ri].line
+        let rcol: u64 = cross_file_refs[ri].column
+
+        let ref_pkgs: Vec<str> = project_index.get_package_names_by_path(rfile)
+        let rpi: u64 = 0u64
+        while rpi < ref_pkgs.len() {
+            let pkg: str = ref_pkgs[rpi].clone()
+            let _ = state.affected_packages.insert(pkg.clone())
+            if state.track_causes {
+                let spi: u64 = 0u64
+                while spi < source_projects.len() {
+                    push_cause(mut state.project_causes, pkg, AffectCause.ImportedSymbol {
+                        source_project: source_projects[spi].clone(),
+                        symbol: symbol_name.clone(),
+                        via_file: rfile.clone(),
+                        source_file: file_path.clone(),
+                    })
+                    spi += 1u64
+                }
+            }
+            rpi += 1u64
+        }
+
+        if rline == 0u64 && rcol == 0u64 {
+            // Entire-file sentinel: trace all non-re-export exports of that file
+            if analyzer.exports.get_view(rfile) is .Some(file_exps) {
+                let ei: u64 = 0u64
+                while ei < file_exps.len() {
+                    if file_exps[ei].re_export_from.is_none() {
+                        let loc_name: str = match file_exps[ei].local_name {
+                            .Some(l) => l.clone()
+                            .None => file_exps[ei].exported_name.clone()
+                        }
+                        process_changed_symbol(
+                            analyzer,
+                            mut reference_finder,
+                            rfile,
+                            loc_name,
+                            project_index,
+                            mut state,
+                            completed,
+                            use_completed,
+                            mut prof,
+                        )?
+                    }
+                    ei += 1u64
+                }
+            }
+        } else {
+            let c_opt: Option<Vec<str>> = try {
+                .Some(analyzer.find_node_at_line(rfile, rline, rcol, mut prof)?)
+            } catch {
+                DominoError { .. } => .None
+            }
+            if c_opt is .Some(container_syms) {
+                let ci: u64 = 0u64
+                while ci < container_syms.len() {
+                    process_changed_symbol(
+                        analyzer,
+                        mut reference_finder,
+                        rfile,
+                        container_syms[ci],
+                        project_index,
+                        mut state,
+                        completed,
+                        use_completed,
+                        mut prof,
+                    )?
+                    ci += 1u64
+                }
+            }
+        }
+
+        ri += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Implicit & Target-Config Dependencies
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum DeclaredLink {
+    Implicit,
+    TargetConfig,
+}
+
+priv struct DependentEdge {
+    pub dependent: str
+    pub link: DeclaredLink
+}
+
+priv fn is_implicit_dep_glob(pattern: str) -> bool {
+    let pat: str = if pattern.starts_with("!") { pattern[1u64..pattern.len()].clone() } else { pattern.clone() }
+    pat.contains("*") || pat.contains("?") || pat.contains("[")
+}
+
+pub fn expand_implicit_dependencies(patterns: [str], project_names: [str]) -> Vec<str> {
+    let includes: Vec<str> = []
+    let exclude_globs: Vec<str> = []
+    let exclude_literals: Set<str> = Set.new()
+
+    let i: u64 = 0u64
+    while i < patterns.len() {
+        let pat: str = patterns[i]
+        if pat.starts_with("!") {
+            let neg: str = pat[1u64..pat.len()].clone()
+            if !neg.is_empty() {
+                if is_implicit_dep_glob(neg) {
+                    exclude_globs.push(move neg)
+                } else {
+                    let _ = exclude_literals.insert(move neg)
+                }
+            }
+        } else if is_implicit_dep_glob(pat) {
+            let j: u64 = 0u64
+            while j < project_names.len() {
+                if glob_match_cross_sep(pat, project_names[j]) {
+                    includes.push(project_names[j].clone())
+                }
+                j += 1u64
+            }
+        } else {
+            includes.push(pat.clone())
+        }
+        i += 1u64
+    }
+
+    let result: Vec<str> = []
+    let k: u64 = 0u64
+    while k < includes.len() {
+        let name: str = includes[k]
+        if !exclude_literals.contains(name) {
+            let excluded: bool = false
+            let g: u64 = 0u64
+            while g < exclude_globs.len() {
+                if glob_match_cross_sep(exclude_globs[g], name) {
+                    excluded = true
+                    break
+                }
+                g += 1u64
+            }
+            if !excluded {
+                result.push(name.clone())
+            }
+        }
+        k += 1u64
+    }
+    sort_dedup_strings(mut result)
+    result
+}
+
+priv fn expand_config_dependencies(patterns: [str], project_names: [str]) -> Vec<str> {
+    let filtered: Vec<str> = []
+    let i: u64 = 0u64
+    while i < patterns.len() {
+        if patterns[i] != "self" && patterns[i] != "dependencies" {
+            filtered.push(patterns[i].clone())
+        }
+        i += 1u64
+    }
+    expand_implicit_dependencies(filtered.view_of(), project_names)
+}
+
+priv fn add_implicit_dependencies(
+    projects: [Project],
+    mut affected_packages: Set<str>,
+    mut project_causes: Map<str, Vec<AffectCause>>,
+    track_causes: bool,
+) {
+    let project_names: Vec<str> = Vec.with_capacity(projects.len())
+    let i: u64 = 0u64
+    while i < projects.len() {
+        project_names.push(projects[i].name.clone())
+        i += 1u64
+    }
+
+    let dep_map: Map<str, Vec<DependentEdge>> = Map.new()
+    let p: u64 = 0u64
+    while p < projects.len() {
+        let proj: view Project = projects[p]
+        let imp_deps: Vec<str> = expand_implicit_dependencies(proj.implicit_dependencies.view_of(), project_names.view_of())
+        let ii: u64 = 0u64
+        while ii < imp_deps.len() {
+            if imp_deps[ii] != proj.name {
+                dep_map.push_entry(imp_deps[ii].clone(), DependentEdge {
+                    dependent: proj.name.clone(),
+                    link: DeclaredLink.Implicit,
+                })
+            }
+            ii += 1u64
+        }
+
+        let cfg_deps: Vec<str> = expand_config_dependencies(proj.config_dependencies.view_of(), project_names.view_of())
+        let ci: u64 = 0u64
+        while ci < cfg_deps.len() {
+            if cfg_deps[ci] != proj.name {
+                dep_map.push_entry(cfg_deps[ci].clone(), DependentEdge {
+                    dependent: proj.name.clone(),
+                    link: DeclaredLink.TargetConfig,
+                })
+            }
+            ci += 1u64
+        }
+        p += 1u64
+    }
+
+    // Snapshot affected_packages before adding 1-hop declared dependents
+    let snapshot: Vec<str> = affected_packages.items()
+    let si: u64 = 0u64
+    while si < snapshot.len() {
+        let pkg: str = snapshot[si]
+        if dep_map.get_view(pkg) is .Some(dependents) {
+            let di: u64 = 0u64
+            while di < dependents.len() {
+                let dep_name: str = dependents[di].dependent.clone()
+                let _ = affected_packages.insert(dep_name.clone())
+                if track_causes {
+                    let cause: AffectCause = match dependents[di].link {
+                        .Implicit => AffectCause.ImplicitDependency { depends_on: pkg.clone() }
+                        .TargetConfig => AffectCause.TargetConfigDependency { depends_on: pkg.clone() }
+                    }
+                    push_cause(mut project_causes, dep_name, move cause)
+                }
+                di += 1u64
+            }
+        }
+        si += 1u64
+    }
+}
+
+priv fn sort_dedup_causes(mut arr: Vec<AffectCause>) {
+    let n: u64 = arr.len()
+    if n <= 1u64 { return }
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let i: u64 = gap
+        while i < n {
+            let j: u64 = i
+            while j >= gap {
+                if cmp_affect_cause(arr[j - gap], arr[j]) == Ordering.Greater {
+                    arr.swap(j - gap, j)
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+            i += 1u64
+        }
+        gap /= 2u64
+    }
+    // Deduplicate adjacent equal causes
+    let write: u64 = 1u64
+    let read: u64 = 1u64
+    while read < n {
+        if arr[read] != arr[write - 1u64] {
+            if write != read {
+                arr.swap(write, read)
+            }
+            write += 1u64
+        }
+        read += 1u64
+    }
+    while arr.len() > write {
+        let _ = try { arr.pop()?; true } catch { NotFound { .. } => false }
+    }
+}

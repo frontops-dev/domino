@@ -279,19 +279,20 @@ async function main() {
         } else if (targetInfo.os === 'win32') {
           const nodeLib = await ensureWindowsNodeLib(targetInfo.arch)
           const winOpt = opts.release ? '/O2' : '/Od'
-          const winObj = path.join(tmpDir, 'domino_napi.obj')
           run(cc, [
             winOpt,
             '/MD',
             '/LD',
             '/DDOMINO_USE_CDYLIB',
-            `/Fo${winObj}`,
+            `/Fo${tmpDir}${path.sep}`,
             `/I${nodeIncludeDir}`,
             `/I${napiInc}`,
             napiSrc,
+            `/Fe${nodeOut}`,
+            '/link',
+            `/IMPLIB:${path.join(tmpDir, 'domino_napi.lib')}`,
             nodeLib,
             'kernel32.lib',
-            `/Fe${nodeOut}`,
           ])
         } else {
           run(cc, [

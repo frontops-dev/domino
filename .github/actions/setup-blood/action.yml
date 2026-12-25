@@ -1,0 +1,92 @@
+name: Setup Blood toolchain
+description: Downloads and caches a released Blood compiler toolchain from anomalyco/blood
+
+inputs:
+  version:
+    description: Blood toolchain version (without leading v)
+    required: false
+    default: '0.0.23'
+
+runs:
+  using: composite
+  steps:
+    - name: Determine Blood archive
+      id: archive
+      shell: bash
+      run: |
+        set -euo pipefail
+        VER="${{ inputs.version }}"
+        OS="${RUNNER_OS}"
+        ARCH="${RUNNER_ARCH}"
+        case "${OS}-${ARCH}" in
+          Linux-X64)
+            ASSET="blood-${VER}-linux-x86_64.tar.gz"
+            EXT="tar.gz"
+            ;;
+          Linux-ARM64)
+            ASSET="blood-${VER}-linux-arm64.tar.gz"
+            EXT="tar.gz"
+            ;;
+          macOS-ARM64)
+            ASSET="blood-${VER}-macos-arm64.tar.gz"
+            EXT="tar.gz"
+            ;;
+          Windows-X64)
+            ASSET="blood-${VER}-windows-x86_64.zip"
+            EXT="zip"
+            ;;
+          *)
+            echo "::error::Unsupported runner for Blood toolchain: ${OS}-${ARCH}"
+            exit 1
+            ;;
+        esac
+        INSTALL_DIR="${RUNNER_TEMP}/blood-${VER}"
+        echo "asset=${ASSET}" >> "$GITHUB_OUTPUT"
+        echo "ext=${EXT}" >> "$GITHUB_OUTPUT"
+        echo "install_dir=${INSTALL_DIR}" >> "$GITHUB_OUTPUT"
+        echo "url=https://github.com/anomalyco/blood/releases/download/v${VER}/${ASSET}" >> "$GITHUB_OUTPUT"
+
+    - name: Cache Blood toolchain
+      id: cache-blood
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.archive.outputs.install_dir }}
+        key: blood-${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Download and extract Blood
+      if: steps.cache-blood.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        DIR="${{ steps.archive.outputs.install_dir }}"
+        URL="${{ steps.archive.outputs.url }}"
+        ARCHIVE="${RUNNER_TEMP}/${{ steps.archive.outputs.asset }}"
+        mkdir -p "$DIR"
+        echo "Downloading ${URL}"
+        curl -fsSL --retry 3 --retry-delay 2 "$URL" -o "$ARCHIVE"
+        if [ "${{ steps.archive.outputs.ext }}" = "zip" ]; then
+          unzip -q "$ARCHIVE" -d "$DIR"
+        else
+          tar -xzf "$ARCHIVE" -C "$DIR"
+        fi
+        rm -f "$ARCHIVE"
+
+    - name: Add Blood to PATH
+      shell: bash
+      run: |
+        set -euo pipefail
+        DIR="${{ steps.archive.outputs.install_dir }}"
+        if [ "${RUNNER_OS}" = "Windows" ]; then
+          BIN_PATH=$(find "$DIR" -maxdepth 3 -type f -name "blood.exe" | head -n 1)
+        else
+          BIN_PATH=$(find "$DIR" -maxdepth 3 -type f -name "blood" | head -n 1)
+        fi
+        if [ -z "$BIN_PATH" ]; then
+          echo "::error::Could not find blood binary inside ${DIR}"
+          ls -laR "$DIR"
+          exit 1
+        fi
+        BIN_DIR=$(dirname "$BIN_PATH")
+        chmod +x "$BIN_PATH" || true
+        echo "$BIN_DIR" >> "$GITHUB_PATH"
+        "$BIN_PATH" --version

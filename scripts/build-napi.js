@@ -3,10 +3,22 @@
 
 const { execFileSync, execSync } = require('node:child_process')
 const fs = require('node:fs')
+const https = require('node:https')
 const os = require('node:os')
 const path = require('node:path')
 
 const REPO_ROOT = path.resolve(__dirname, '..')
+
+const TARGETS = {
+  'x86_64-unknown-linux-gnu': { slug: 'linux-x64-gnu', bloodTarget: 'linux-x64', os: 'linux', arch: 'x64', musl: false, ext: '' },
+  'aarch64-unknown-linux-gnu': { slug: 'linux-arm64-gnu', bloodTarget: 'linux-arm64', os: 'linux', arch: 'arm64', musl: false, ext: '' },
+  'x86_64-unknown-linux-musl': { slug: 'linux-x64-musl', bloodTarget: 'x86_64-unknown-linux-musl', os: 'linux', arch: 'x64', musl: true, ext: '' },
+  'aarch64-unknown-linux-musl': { slug: 'linux-arm64-musl', bloodTarget: 'aarch64-unknown-linux-musl', os: 'linux', arch: 'arm64', musl: true, ext: '' },
+  'aarch64-apple-darwin': { slug: 'darwin-arm64', bloodTarget: 'macos-arm64', os: 'darwin', arch: 'arm64', musl: false, ext: '' },
+  'x86_64-apple-darwin': { slug: 'darwin-x64', bloodTarget: 'macos-x64', os: 'darwin', arch: 'x64', musl: false, ext: '' },
+  'x86_64-pc-windows-msvc': { slug: 'win32-x64-msvc', bloodTarget: 'windows-x64', os: 'win32', arch: 'x64', musl: false, ext: '.exe' },
+  'aarch64-pc-windows-msvc': { slug: 'win32-arm64-msvc', bloodTarget: 'windows-arm64', os: 'win32', arch: 'arm64', musl: false, ext: '.exe' },
+}
 
 function isMusl() {
   if (process.platform !== 'linux') return false
@@ -21,20 +33,20 @@ function isMusl() {
   }
 }
 
-function detectPlatformSlug() {
+function detectHostTarget() {
   const { platform, arch } = process
   if (platform === 'linux') {
     const libc = isMusl() ? 'musl' : 'gnu'
-    if (arch === 'x64') return `linux-x64-${libc}`
-    if (arch === 'arm64') return `linux-arm64-${libc}`
+    if (arch === 'x64') return `x86_64-unknown-linux-${libc}`
+    if (arch === 'arm64') return `aarch64-unknown-linux-${libc}`
   } else if (platform === 'darwin') {
-    if (arch === 'arm64') return 'darwin-arm64'
-    if (arch === 'x64') return 'darwin-x64'
+    if (arch === 'arm64') return 'aarch64-apple-darwin'
+    if (arch === 'x64') return 'x86_64-apple-darwin'
   } else if (platform === 'win32') {
-    if (arch === 'x64') return 'win32-x64-msvc'
-    if (arch === 'arm64') return 'win32-arm64-msvc'
+    if (arch === 'x64') return 'x86_64-pc-windows-msvc'
+    if (arch === 'arm64') return 'aarch64-pc-windows-msvc'
   }
-  throw new Error(`Unsupported platform/arch: ${platform}-${arch}`)
+  throw new Error(`Unsupported host platform/arch: ${platform}-${arch}`)
 }
 
 function findBloodBinary() {
@@ -48,7 +60,31 @@ function findBloodBinary() {
   return 'blood'
 }
 
-function findNodeIncludeDir() {
+function downloadFile(url, dest) {
+  return new Promise((resolve, reject) => {
+    const get = (u) => {
+      https
+        .get(u, (res) => {
+          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+            res.resume()
+            return get(res.headers.location)
+          }
+          if (res.statusCode !== 200) {
+            res.resume()
+            return reject(new Error(`HTTP ${res.statusCode} downloading ${u}`))
+          }
+          const out = fs.createWriteStream(dest)
+          res.pipe(out)
+          out.on('finish', () => out.close(resolve))
+          out.on('error', reject)
+        })
+        .on('error', reject)
+    }
+    get(url)
+  })
+}
+
+async function ensureNodeHeaders() {
   const candidates = [
     process.env.NODE_INCLUDE_DIR,
     path.join(path.dirname(path.dirname(process.execPath)), 'include', 'node'),
@@ -63,14 +99,70 @@ function findNodeIncludeDir() {
       return dir
     }
   }
-  throw new Error(
-    `Could not find node_api.h (checked: ${candidates.join(', ')}). Set NODE_INCLUDE_DIR to your Node.js header directory.`,
-  )
+
+  // Fallback (primarily Windows): fetch official headers for the running Node.js version
+  const ver = process.versions.node
+  const cacheDir = path.join(os.tmpdir(), `domino-node-headers-v${ver}`)
+  const includeDir = path.join(cacheDir, `node-v${ver}`, 'include', 'node')
+  if (!fs.existsSync(path.join(includeDir, 'node_api.h'))) {
+    fs.mkdirSync(cacheDir, { recursive: true })
+    const tgz = path.join(cacheDir, `node-v${ver}-headers.tar.gz`)
+    const url = `https://nodejs.org/dist/v${ver}/node-v${ver}-headers.tar.gz`
+    console.log(`Downloading Node headers from ${url}`)
+    await downloadFile(url, tgz)
+    execFileSync('tar', ['-xzf', tgz, '-C', cacheDir], { stdio: 'inherit' })
+  }
+  if (!fs.existsSync(path.join(includeDir, 'node_api.h'))) {
+    throw new Error(`node_api.h not found after downloading headers (checked ${includeDir})`)
+  }
+  return includeDir
 }
 
-function findCCompiler() {
+async function ensureWindowsNodeLib(arch) {
+  if (process.env.NODE_LIB_PATH && fs.existsSync(process.env.NODE_LIB_PATH)) {
+    return process.env.NODE_LIB_PATH
+  }
+  const ver = process.versions.node
+  const cacheDir = path.join(os.tmpdir(), `domino-node-lib-v${ver}-${arch}`)
+  const libPath = path.join(cacheDir, 'node.lib')
+  if (!fs.existsSync(libPath)) {
+    fs.mkdirSync(cacheDir, { recursive: true })
+    const url = `https://nodejs.org/dist/v${ver}/win-${arch}/node.lib`
+    console.log(`Downloading Windows node.lib from ${url}`)
+    await downloadFile(url, libPath)
+  }
+  return libPath
+}
+
+function findCCompiler(targetInfo) {
   if (process.env.CC) return process.env.CC
-  if (process.platform === 'win32') return 'clang-cl'
+  if (targetInfo.os === 'win32') {
+    for (const cc of ['clang-cl', 'cl']) {
+      try {
+        execFileSync(cc, ['/?'], { stdio: 'ignore' })
+        return cc
+      } catch {
+        // cl /? may return non-zero even when present; check where
+        try {
+          execFileSync('where', [cc], { stdio: 'ignore' })
+          return cc
+        } catch {
+          // try next
+        }
+      }
+    }
+    throw new Error('Could not find clang-cl or cl on PATH for Windows build')
+  }
+  if (targetInfo.musl) {
+    for (const cc of ['musl-gcc', 'clang', 'cc', 'gcc']) {
+      try {
+        execFileSync(cc, ['--version'], { stdio: 'ignore' })
+        return cc
+      } catch {
+        // try next
+      }
+    }
+  }
   for (const cc of ['cc', 'clang', 'gcc']) {
     try {
       execFileSync(cc, ['--version'], { stdio: 'ignore' })
@@ -88,6 +180,8 @@ function parseArgs(argv) {
     buildNapi: true,
     buildCli: true,
     outDir: REPO_ROOT,
+    target: null,
+    cliName: null,
   }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
@@ -101,8 +195,14 @@ function parseArgs(argv) {
       opts.buildCli = true
     } else if (a === '--out-dir' && argv[i + 1]) {
       opts.outDir = path.resolve(argv[++i])
+    } else if (a === '--target' && argv[i + 1]) {
+      opts.target = argv[++i]
+    } else if (a === '--cli-name' && argv[i + 1]) {
+      opts.cliName = argv[++i]
     } else if (a === '--help' || a === '-h') {
-      console.log('Usage: node scripts/build-napi.js [--release|--dev] [--napi-only|--cli-only] [--out-dir DIR]')
+      console.log(
+        'Usage: node scripts/build-napi.js [--release|--dev] [--target TRIPLE] [--napi-only|--cli-only] [--out-dir DIR] [--cli-name NAME]',
+      )
       process.exit(0)
     } else {
       throw new Error(`Unknown argument: ${a}`)
@@ -116,32 +216,53 @@ function run(cmd, args, cwd = REPO_ROOT) {
   execFileSync(cmd, args, { cwd, stdio: 'inherit' })
 }
 
-function main() {
+async function main() {
   const opts = parseArgs(process.argv.slice(2))
+  const hostTarget = detectHostTarget()
+  const target = opts.target || hostTarget
+  const targetInfo = TARGETS[target]
+  if (!targetInfo) {
+    throw new Error(`Unsupported target '${target}'. Supported: ${Object.keys(TARGETS).join(', ')}`)
+  }
+
   const blood = findBloodBinary()
-  const slug = detectPlatformSlug()
   const profileArgs = opts.release ? ['--release', '--opt=3', '--lto=full'] : ['--dev']
+  const targetArgs = target !== hostTarget ? ['--target', targetInfo.bloodTarget] : []
 
   fs.mkdirSync(opts.outDir, { recursive: true })
 
   if (opts.buildNapi) {
-    const nodeIncludeDir = findNodeIncludeDir()
-    const cc = findCCompiler()
+    const nodeIncludeDir = await ensureNodeHeaders()
+    const cc = findCCompiler(targetInfo)
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'domino-napi-build-'))
-    const staticLib = path.join(tmpDir, process.platform === 'win32' ? 'domino.lib' : 'libdomino.a')
+    const staticLib = path.join(tmpDir, targetInfo.os === 'win32' ? 'domino.lib' : 'libdomino.a')
     const headerPath = path.join(REPO_ROOT, 'napi', 'domino_ffi.h')
-    const nodeOut = path.join(opts.outDir, `domino.${slug}.node`)
+    const nodeOut = path.join(opts.outDir, `domino.${targetInfo.slug}.node`)
 
     try {
-      run(blood, ['build', 'domino', ...profileArgs, '--emit', 'staticlib', '--emit-header', headerPath, '-o', staticLib])
+      run(blood, [
+        'build',
+        'domino',
+        ...profileArgs,
+        ...targetArgs,
+        '--emit',
+        'staticlib',
+        '--emit-header',
+        headerPath,
+        '-o',
+        staticLib,
+      ])
 
       const napiSrc = path.join(REPO_ROOT, 'napi', 'domino_napi.c')
       const napiInc = path.join(REPO_ROOT, 'napi')
       const optFlag = opts.release ? '-O3' : '-O0'
 
-      if (process.platform === 'darwin') {
+      if (targetInfo.os === 'darwin') {
+        const darwinArch = targetInfo.arch === 'arm64' ? 'arm64' : 'x86_64'
         run(cc, [
           optFlag,
+          '-arch',
+          darwinArch,
           '-fPIC',
           '-bundle',
           '-undefined',
@@ -156,8 +277,13 @@ function main() {
           '-o',
           nodeOut,
         ])
-      } else if (process.platform === 'linux') {
+      } else if (targetInfo.os === 'linux') {
+        const extra = []
+        if (targetInfo.musl && cc === 'clang') {
+          extra.push(`--target=${target}`)
+        }
         run(cc, [
+          ...extra,
           optFlag,
           '-fPIC',
           '-shared',
@@ -179,8 +305,28 @@ function main() {
             // optional
           }
         }
-      } else {
-        throw new Error(`Automated C linking for ${process.platform} is not wired yet; link ${napiSrc} + ${staticLib} with node.lib`)
+      } else if (targetInfo.os === 'win32') {
+        const nodeLib = await ensureWindowsNodeLib(targetInfo.arch)
+        const winOpt = opts.release ? '/O2' : '/Od'
+        const winObj = path.join(tmpDir, 'domino_napi.obj')
+        run(cc, [
+          winOpt,
+          '/MD',
+          '/LD',
+          `/Fo${winObj}`,
+          `/I${nodeIncludeDir}`,
+          `/I${napiInc}`,
+          napiSrc,
+          staticLib,
+          nodeLib,
+          'ws2_32.lib',
+          'bcrypt.lib',
+          'advapi32.lib',
+          'userenv.lib',
+          'ntdll.lib',
+          'shell32.lib',
+          `/Fe${nodeOut}`,
+        ])
       }
 
       const sizeMb = (fs.statSync(nodeOut).size / (1024 * 1024)).toFixed(2)
@@ -191,12 +337,15 @@ function main() {
   }
 
   if (opts.buildCli) {
-    const cliName = process.platform === 'win32' ? 'domino.exe' : 'domino'
+    const cliName = opts.cliName || `domino${targetInfo.ext}`
     const cliOut = path.join(opts.outDir, cliName)
-    run(blood, ['build', 'domino.main', ...profileArgs, '-o', cliOut])
+    run(blood, ['build', 'domino.main', ...profileArgs, ...targetArgs, '-o', cliOut])
     const sizeMb = (fs.statSync(cliOut).size / (1024 * 1024)).toFixed(2)
     console.log(`Built CLI binary: ${cliOut} (${sizeMb} MB)`)
   }
 }
 
-main()
+main().catch((err) => {
+  console.error(err.message || err)
+  process.exit(1)
+})

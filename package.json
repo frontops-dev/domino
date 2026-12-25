@@ -1,0 +1,56 @@
+{
+  "name": "@front-ops/domino",
+  "version": "2.2.2",
+  "description": "True Affected - Semantic change detection for monorepos",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "repository": {
+    "type": "git",
+    "url": "git+ssh://git@github.com/frontops-dev/domino.git"
+  },
+  "license": "MIT",
+  "keywords": [
+    "monorepo",
+    "affected",
+    "semantic",
+    "change-detection",
+    "nx",
+    "turborepo",
+    "typescript",
+    "javascript",
+    "blood",
+    "oxc",
+    "ci",
+    "build-system"
+  ],
+  "bin": "./bin/domino.js",
+  "files": [
+    "bin",
+    "domino*",
+    "index.d.ts",
+    "index.js"
+  ],
+  "engines": {
+    "node": ">= 16.0.0"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node scripts/build-napi.js --release",
+    "build:debug": "node scripts/build-napi.js --dev",
+    "build:napi": "node scripts/build-napi.js --release --napi-only",
+    "build:cli": "node scripts/build-napi.js --release --cli-only",
+    "test": "node --test __test__/napi.test.mjs"
+  },
+  "optionalDependencies": {
+    "@front-ops/domino-darwin-arm64": "2.2.2",
+    "@front-ops/domino-darwin-x64": "2.2.2",
+    "@front-ops/domino-linux-arm64-gnu": "2.2.2",
+    "@front-ops/domino-linux-arm64-musl": "2.2.2",
+    "@front-ops/domino-linux-x64-gnu": "2.2.2",
+    "@front-ops/domino-linux-x64-musl": "2.2.2",
+    "@front-ops/domino-win32-x64-msvc": "2.2.2"
+  }
+}

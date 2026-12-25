@@ -1,0 +1,236 @@
+namespace domino
+
+extern service DominoFfiBufWriter {
+    fn write(ctx: u64, data: [u8]) -> i32 = "domino_ffi_write"
+}
+
+priv fn ffi_emit_str(ctx: u64, s: str) -> i32 needs { DominoFfiBufWriter } {
+    DominoFfiBufWriter.write(ctx, s)
+}
+
+priv fn write_str_array(mut w: std.json.Writer, items: [str]) {
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < items.len() {
+        w.str(items[i])
+        i += 1u64
+    }
+    w.end_array()
+}
+
+priv fn serialize_projects_napi_json(projects: [Project]) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < projects.len() {
+        let p: view Project = projects[i]
+        w.begin_object()
+        w.field_str("name", p.name)
+        w.field_str("root", p.root)
+        w.field_str("sourceRoot", p.source_root)
+        if p.ts_config is .Some(tc) {
+            w.field_str("tsConfig", tc)
+        }
+        w.key("implicitDependencies")
+        write_str_array(mut w, p.implicit_dependencies.view_of())
+        w.key("configDependencies")
+        write_str_array(mut w, p.config_dependencies.view_of())
+        w.key("targets")
+        write_str_array(mut w, p.targets.view_of())
+        w.end_object()
+        i += 1u64
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn serialize_affected_napi_json(affected: [str]) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("affectedProjects")
+    write_str_array(mut w, affected)
+    w.end_object()
+    w.finish()
+}
+
+priv fn parse_opt_str_field(obj: std.json.Value, key: str) -> Option<str> {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_str_array_field(obj: std.json.Value, key: str, default_empty: bool) -> Vec<str> fails { DominoError } {
+    let .Some(v) = obj.get_view(key) else {
+        if default_empty { return [] }
+        fail DominoError { message: "Missing required array field '${key}'" }
+    }
+    match v {
+        .Null => if default_empty { [] } else { fail DominoError { message: "Missing required array field '${key}'" } }
+        .List { items } => {
+            let out: Vec<str> = Vec.with_capacity(std.buf.len(items))
+            let i: u64 = 0u64
+            while i < std.buf.len(items) {
+                if items[i].as_str() is .Some(s) {
+                    out.push(s.clone())
+                } else {
+                    fail DominoError { message: "Expected string element in '${key}'" }
+                }
+                i += 1u64
+            }
+            out
+        }
+        _ => fail DominoError { message: "Expected array for field '${key}'" }
+    }
+}
+
+priv fn parse_napi_project(v: std.json.Value) -> Project fails { DominoError } {
+    let .Some(name) = parse_opt_str_field(v, "name") else {
+        fail DominoError { message: "Missing required project field 'name'" }
+    }
+    let .Some(source_root) = parse_opt_str_field(v, "sourceRoot") else {
+        fail DominoError { message: "Missing required project field 'sourceRoot'" }
+    }
+    let root: str = parse_opt_str_field(v, "root") ?? source_root.clone()
+    let ts_config: Option<str> = parse_opt_str_field(v, "tsConfig")
+    let implicit_dependencies: Vec<str> = parse_str_array_field(v, "implicitDependencies", true)?
+    let config_dependencies: Vec<str> = parse_str_array_field(v, "configDependencies", true)?
+    let targets: Vec<str> = parse_str_array_field(v, "targets", true)?
+    Project {
+        name: move name,
+        root: move root,
+        source_root: move source_root,
+        ts_config: move ts_config,
+        implicit_dependencies: move implicit_dependencies,
+        config_dependencies: move config_dependencies,
+        targets: move targets,
+    }
+}
+
+priv fn parse_find_affected_options_json(raw: str) -> (TrueAffectedConfig, bool) fails { DominoError } {
+    let .Some(root_val) = parse_json(raw) else {
+        fail DominoError { message: "Invalid JSON options payload" }
+    }
+    let .Some(cwd) = parse_opt_str_field(root_val, "cwd") else {
+        fail DominoError { message: "Missing required option 'cwd'" }
+    }
+    let .Some(base) = parse_opt_str_field(root_val, "base") else {
+        fail DominoError { message: "Missing required option 'base'" }
+    }
+    let head: Option<str> = parse_opt_str_field(root_val, "head")
+
+    let projects: Vec<Project> = []
+    let .Some(projs_v) = root_val.get_view("projects") else {
+        fail DominoError { message: "Missing required option 'projects'" }
+    }
+    match projs_v {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < std.buf.len(items) {
+                projects.push(parse_napi_project(items[i])?)
+                i += 1u64
+            }
+        }
+        _ => fail DominoError { message: "Option 'projects' must be an array" }
+    }
+
+    let enable_profiling: bool = match root_val.get_view("enableProfiling") {
+        .Some(bv) => bv.as_bool() ?? false
+        .None => false
+    }
+
+    let lockfile_strategy: LockfileStrategy = match parse_opt_str_field(root_val, "lockfileStrategy") {
+        .Some(ls) => LockfileStrategy.parse(ls)?
+        .None => LockfileStrategy.Direct
+    }
+
+    let root_tsconfig_strategy: RootTsconfigStrategy = match parse_opt_str_field(root_val, "rootTsconfigStrategy") {
+        .Some(rs) => RootTsconfigStrategy.parse(rs)?
+        .None => RootTsconfigStrategy.Aliases
+    }
+
+    let cfg = TrueAffectedConfig {
+        cwd: move cwd,
+        base: move base,
+        head: move head,
+        projects: move projects,
+        lockfile_strategy: lockfile_strategy,
+        root_tsconfig_strategy: root_tsconfig_strategy,
+    }
+    (move cfg, enable_profiling)
+}
+
+priv fn discover_projects_ffi_inner(cwd: str) -> str needs { std.sys.Fs } fails { DominoError } {
+    let canonical: str = canonical_workspace_root(cwd)?
+    let projects: Vec<Project> = domino.workspace.discover_projects(canonical)?
+    serialize_projects_napi_json(projects.view_of())
+}
+
+priv fn find_affected_ffi_inner(
+    opts_json: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { DominoError } {
+    let (config, enable_profiling) = parse_find_affected_options_json(opts_json)?
+    let prof: Profiler = Profiler.new(enable_profiling)
+    let result: AffectedResult = find_affected(move config, mut prof)?
+    serialize_affected_napi_json(result.affected_projects.view_of())
+}
+
+/// C-ABI entrypoint for `discoverProjects(cwd: string): NapiProject[]`.
+/// Writes JSON result (rc == 0) or error message (rc != 0) into `out_ctx` via `domino_ffi_write`.
+@export("domino_discover_projects_json")
+pub fn ffi_discover_projects_json(cwd_bytes: [u8], out_ctx: u64) -> i32 {
+    provide { std.sys.Host, DominoFfiBufWriter } {
+        let cwd_opt: Option<str> = try {
+            .Some(std.bytes.to_str(cwd_bytes)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        let .Some(cwd) = cwd_opt else {
+            let _ = ffi_emit_str(out_ctx, "Invalid UTF-8 in cwd")
+            return 1i32
+        }
+        try {
+            let json_out: str = discover_projects_ffi_inner(cwd)?
+            if ffi_emit_str(out_ctx, json_out) != 0i32 {
+                return 2i32
+            }
+            0i32
+        } catch {
+            DominoError { message } => {
+                let _ = ffi_emit_str(out_ctx, message)
+                1i32
+            }
+        }
+    }
+}
+
+/// C-ABI entrypoint for `findAffected(options: FindAffectedOptions): AffectedResultResponse`.
+/// Writes JSON result (rc == 0) or error message (rc != 0) into `out_ctx` via `domino_ffi_write`.
+@export("domino_find_affected_json")
+pub fn ffi_find_affected_json(opts_bytes: [u8], out_ctx: u64) -> i32 {
+    provide { std.sys.Host, std.tasks.PoolTasks, DominoFfiBufWriter } {
+        let opts_opt: Option<str> = try {
+            .Some(std.bytes.to_str(opts_bytes)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        let .Some(opts_json) = opts_opt else {
+            let _ = ffi_emit_str(out_ctx, "Invalid UTF-8 in options")
+            return 1i32
+        }
+        try {
+            let json_out: str = find_affected_ffi_inner(opts_json)?
+            if ffi_emit_str(out_ctx, json_out) != 0i32 {
+                return 2i32
+            }
+            0i32
+        } catch {
+            DominoError { message } => {
+                let _ = ffi_emit_str(out_ctx, message)
+                1i32
+            }
+        }
+    }
+}

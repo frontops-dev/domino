@@ -141,4 +141,5 @@ tests/fixtures/monorepo/
 .blood/
 /domino
 /domino.exe
+*.a
 

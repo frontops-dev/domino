@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Lint & Script Tests
+    name: Lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6

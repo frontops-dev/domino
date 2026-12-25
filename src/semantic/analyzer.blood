@@ -114,6 +114,7 @@ priv fn collect_all_project_files(
     opts.hidden = false
     opts.enter_git = false
     opts.gitignore = walk.GitIgnorePolicy.Never
+    opts.no_ignore = true
     opts.excludes.push(walk.Glob.parse("node_modules/"))
     opts.excludes.push(walk.Glob.parse("dist/"))
     opts.excludes.push(walk.Glob.parse("build/"))

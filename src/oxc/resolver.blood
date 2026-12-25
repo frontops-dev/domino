@@ -393,6 +393,7 @@ priv fn collect_tsconfig_recursive(
         if co.get_view("paths") is .Some(paths_val) {
             match paths_val {
                 .Object { keys, values } => {
+                    merged.clear()
                     let n: u64 = std.buf.len(keys)
                     let k: u64 = 0u64
                     while k < n {
@@ -875,6 +876,24 @@ priv fn resolve_condition_target(v: std.json.Value) -> Option<str> {
 }
 
 priv fn WorkspaceResolver.resolve_file_or_ext(r: WorkspaceResolver, candidate: str) -> Option<str> needs { std.sys.Fs } {
+    if candidate.ends_with(".mjs") {
+        let stem: str = candidate[0u64..candidate.len() - 4u64].clone()
+        if r.check_file("${stem}.mts") is .Some(p) { return .Some(move p) }
+        if r.check_file("${stem}.mjs") is .Some(p) { return .Some(move p) }
+    } else if candidate.ends_with(".cjs") {
+        let stem: str = candidate[0u64..candidate.len() - 4u64].clone()
+        if r.check_file("${stem}.cts") is .Some(p) { return .Some(move p) }
+        if r.check_file("${stem}.cjs") is .Some(p) { return .Some(move p) }
+    } else if candidate.ends_with(".js") {
+        let stem: str = candidate[0u64..candidate.len() - 3u64].clone()
+        if r.check_file("${stem}.ts") is .Some(p) { return .Some(move p) }
+        if r.check_file("${stem}.tsx") is .Some(p) { return .Some(move p) }
+        if r.check_file("${stem}.js") is .Some(p) { return .Some(move p) }
+    } else if candidate.ends_with(".jsx") {
+        let stem: str = candidate[0u64..candidate.len() - 4u64].clone()
+        if r.check_file("${stem}.tsx") is .Some(p) { return .Some(move p) }
+        if r.check_file("${stem}.jsx") is .Some(p) { return .Some(move p) }
+    }
     if r.check_file(candidate) is .Some(p) { return .Some(move p) }
     let exts: [str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
     let i: u64 = 0u64

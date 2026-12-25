@@ -49,6 +49,7 @@ priv struct Parser {
     priv cur_scope: u32
     priv dynamic_count: u64
     priv last_end: u32
+    priv failed_arrow_starts: Set<u32>
 }
 
 /// Parse a TypeScript/TSX/JavaScript/JSX source file (strips leading UTF-8 BOM).
@@ -95,6 +96,7 @@ priv fn parse_source_detached(source: str, is_ts: bool, is_jsx: bool) -> ParsedF
         cur_scope: 0u32,
         dynamic_count: 0u64,
         last_end: 0u32,
+        failed_arrow_starts: Set.new(),
     }
     p.parse_program()
     ParsedFile {
@@ -2506,10 +2508,15 @@ priv fn Parser.parse_single_param_arrow(mut p: Parser, param_tok: Token, depth: 
 }
 
 priv fn Parser.try_parse_arrow_fn(mut p: Parser, depth: u64) -> bool {
+    let start_off: u32 = p.lex.cur.start
+    if p.failed_arrow_starts.contains(start_off) {
+        return false
+    }
     let cp = p.checkpoint()
     let prev_sc: u32 = p.push_scope(true)
     if !p.try_parse_params_strict(depth + 1u64) {
         p.rollback(cp)
+        let _ = p.failed_arrow_starts.insert(start_off)
         return false
     }
     if p.is_ts && (p.lex.cur.kind is .Colon) {
@@ -2527,6 +2534,7 @@ priv fn Parser.try_parse_arrow_fn(mut p: Parser, depth: u64) -> bool {
         return true
     }
     p.rollback(cp)
+    let _ = p.failed_arrow_starts.insert(start_off)
     false
 }
 

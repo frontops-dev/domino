@@ -26,7 +26,6 @@
   "bin": "./bin/domino.js",
   "files": [
     "bin",
-    "domino*",
     "index.d.ts",
     "index.js"
   ],

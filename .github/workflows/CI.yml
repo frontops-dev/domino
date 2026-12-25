@@ -89,12 +89,13 @@ jobs:
           fi
 
           COMMIT_MSG=$(git log -1 --pretty=%B)
-          if echo "$COMMIT_MSG" | grep -q "\[skip release\]"; then
+          if grep -q "\[skip release\]" <<< "$COMMIT_MSG"; then
             echo "Commit message contains [skip release], skipping release"
             echo "release=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git log -1 --pretty=%s | grep -qE "^[0-9]+\.[0-9]+\.[0-9]+"; then
+          COMMIT_SUBJ=$(git log -1 --pretty=%s)
+          if grep -qE "^[0-9]+\.[0-9]+\.[0-9]+" <<< "$COMMIT_SUBJ"; then
             echo "Version bump commit, skipping release"
             echo "release=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -131,11 +132,11 @@ jobs:
           fi
 
           BUMP=""
-          if echo "$COMMITS" | grep -qE "BREAKING CHANGE:|^[a-z]+(\([^)]+\))?!:"; then
+          if grep -qE "BREAKING[ -]CHANGE:|^[a-z]+(\([^)]+\))?!:" <<< "$COMMITS"; then
             BUMP="major"
-          elif echo "$COMMITS" | grep -qE "^feat(\([^)]+\))?:"; then
+          elif grep -qE "^feat(\([^)]+\))?:" <<< "$COMMITS"; then
             BUMP="minor"
-          elif echo "$COMMITS" | grep -qE "^(fix|perf)(\([^)]+\))?:"; then
+          elif grep -qE "^(fix|perf)(\([^)]+\))?:" <<< "$COMMITS"; then
             BUMP="patch"
           fi
 
@@ -412,10 +413,35 @@ jobs:
       - name: Push version commit
         if: steps.claim.outputs.claimed == 'true'
         run: |
+          set -euo pipefail
           VERSION="${{ steps.bump.outputs.new_version }}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          node scripts/wait-for-npm.js
-          git add package.json package.blood src/types.blood index.js
-          git commit -m "$VERSION"
-          git push origin HEAD:refs/heads/main
+          commit_version() {
+            git add package.json package.blood src/types.blood index.js
+            git commit -m "$VERSION"
+          }
+          if ! node scripts/wait-for-npm.js; then
+            echo "::error::The release is published and tagged; re-run this job to push the version commit"
+            exit 1
+          fi
+          commit_version
+          for i in 1 2 3; do
+            if git push origin HEAD:refs/heads/main; then
+              exit 0
+            fi
+            echo "push attempt $i was rejected — rebasing onto origin/main"
+            git fetch origin main
+            if git rebase origin/main; then
+              continue
+            fi
+            git rebase --abort
+            echo "the version commit conflicts with main — remaking it on origin/main"
+            git checkout -q --detach origin/main
+            npm version "$VERSION" --no-git-tag-version --ignore-scripts --allow-same-version
+            node scripts/sync-version.js
+            node scripts/generate-packages.js
+            commit_version
+          done
+          echo "::error::v${VERSION} is published and tagged, but the version commit was rejected 3 times; re-run this job"
+          exit 1

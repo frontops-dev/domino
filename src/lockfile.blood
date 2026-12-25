@@ -686,7 +686,11 @@ priv fn parse_yarn_classic_header(line: str) -> Option<str> {
         }
 
         // Optional leading `"`
-        if pos < n && line.byte(pos) == 34u8 { pos += 1u64 }
+        let quoted: bool = false
+        if pos < n && line.byte(pos) == 34u8 {
+            quoted = true
+            pos += 1u64
+        }
         // Optional leading `@` (scoped package)
         if pos < n && line.byte(pos) == 64u8 { pos += 1u64 }
 
@@ -703,11 +707,11 @@ priv fn parse_yarn_classic_header(line: str) -> Option<str> {
         if pos >= n || line.byte(pos) != 64u8 { return .None }
         pos += 1u64
 
-        // [^":\s]+
+        // [^":\s]+ (and stop at `,` when unquoted so multi-selector headers like `a@^1, b@^2:` parse)
         let ver_start: u64 = pos
         while pos < n {
             let c: u8 = line.byte(pos)
-            if c == 34u8 || c == 58u8 || is_ascii_ws(c) { break }
+            if c == 34u8 || c == 58u8 || is_ascii_ws(c) || (!quoted && c == 44u8) { break }
             pos += 1u64
         }
         if pos == ver_start { return .None }

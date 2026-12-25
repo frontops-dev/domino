@@ -155,4 +155,12 @@ export const Comp = (groups: any[]) => {
     assert parsed.find_top_level_symbols(lines, ln, col) == ["Comp"]
 }
 
-
+test "windows path normalization and prefix stripping" {
+    assert domino.to_slash("\\\\?\\C:\\Users\\runner\\repo\\apps\\web") == "C:/Users/runner/repo/apps/web"
+    assert domino.path_parent("C:\\Users\\runner\\repo\\apps\\web\\project.json") == .Some("C:/Users/runner/repo/apps/web")
+    assert domino.path_parent("C:/") == .None
+    assert domino.path_parent("C:/foo") == .Some("C:/")
+    assert domino.path_join("C:\\Users\\runner\\repo", "apps\\web") == "C:/Users/runner/repo/apps/web"
+    assert domino.strip_prefix_path("C:\\Users\\runner\\repo\\apps\\web\\src\\index.ts", "C:/Users/runner/repo") == .Some("apps/web/src/index.ts")
+    assert domino.path_starts_with("C:\\Users\\runner\\repo\\apps\\web", "C:/Users/runner/repo")
+}

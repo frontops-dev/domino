@@ -26,16 +26,65 @@ pub fn is_source_file(path: str) -> bool {
         || ext == "cjs"
 }
 
+/// Normalize Windows backslashes (`\`) to forward slashes (`/`) and strip
+/// Windows verbatim `\\?\` (`//?/`) prefixes. Fast-paths POSIX strings with
+/// no backslashes or verbatim prefix.
+pub fn to_slash(p: str) -> str {
+    let has_bs: bool = p.contains("\\")
+    if !has_bs {
+        if p.starts_with("//?/") {
+            return p[4u64..p.len()].clone()
+        }
+        return p.clone()
+    }
+    let out: Vec<u8> = Vec.with_capacity(p.len())
+    let i: u64 = 0u64
+    let n: u64 = p.len()
+    while i < n {
+        let b: u8 = p.byte(i)
+        if b == 92u8 {
+            out.push(47u8)
+        } else {
+            out.push(b)
+        }
+        i += 1u64
+    }
+    let s: str = str.from_utf8(out) ?? p.clone()
+    if s.starts_with("//?/") {
+        return s[4u64..s.len()].clone()
+    }
+    s
+}
+
+/// True if `p` is an absolute POSIX path (`/foo`) or Windows path (`C:/foo`, `C:\foo`, `\\server\share`).
+pub fn is_abs_path(p: str) -> bool {
+    let n: u64 = p.len()
+    if n == 0u64 { return false }
+    let b0: u8 = p.byte(0u64)
+    if b0 == 47u8 || b0 == 92u8 { return true }
+    if n >= 3u64 && p.byte(1u64) == 58u8 {
+        let b2: u8 = p.byte(2u64)
+        if b2 == 47u8 || b2 == 92u8 { return true }
+    }
+    false
+}
+
+/// Normalize a path using forward slashes (`/`) on all platforms.
+pub fn path_normalize(p: str) -> str {
+    to_slash(std.path.normalize(to_slash(p)))
+}
+
 pub fn path_file_name(p: str) -> Option<view str> {
     let n: u64 = p.len()
     let end: u64 = n
-    while end > 0u64 && p.byte(end - 1u64) == 47u8 {
+    while end > 0u64 && (p.byte(end - 1u64) == 47u8 || p.byte(end - 1u64) == 92u8) {
         end -= 1u64
     }
     if end == 0u64 { return .None }
     let i: u64 = end
     while i > 0u64 {
-        if p.byte(i - 1u64) == 47u8 {
+        let b: u8 = p.byte(i - 1u64)
+        if b == 47u8 || b == 92u8 {
             return .Some(p[i..end])
         }
         i -= 1u64
@@ -59,42 +108,60 @@ pub fn path_extension(p: str) -> Option<view str> {
 }
 
 pub fn path_parent(p: str) -> Option<str> {
-    let n: u64 = p.len()
+    let s: str = to_slash(p)
+    let n: u64 = s.len()
     let end: u64 = n
-    while end > 1u64 && p.byte(end - 1u64) == 47u8 {
+    while end > 1u64 && s.byte(end - 1u64) == 47u8 {
+        // Keep Windows drive root `C:/` intact
+        if end == 3u64 && s.byte(1u64) == 58u8 {
+            break
+        }
         end -= 1u64
     }
     if end == 0u64 { return .None }
-    if end == 1u64 && p.byte(0u64) == 47u8 { return .None }
+    if end == 1u64 && s.byte(0u64) == 47u8 { return .None }
+    if end == 3u64 && s.byte(1u64) == 58u8 && s.byte(2u64) == 47u8 { return .None }
     let i: u64 = end
     while i > 0u64 {
         i -= 1u64
-        if p.byte(i) == 47u8 {
+        if s.byte(i) == 47u8 {
             if i == 0u64 { return .Some("/") }
-            return .Some(p[0u64..i].clone())
+            if i == 2u64 && s.byte(1u64) == 58u8 {
+                return .Some(s[0u64..3u64].clone())
+            }
+            return .Some(s[0u64..i].clone())
         }
     }
     .Some("")
 }
 
 pub fn path_join(base: str, child: str) -> str {
-    if child.len() == 0u64 { return base.clone() }
-    if child.byte(0u64) == 47u8 { return child.clone() }
-    if base.len() == 0u64 || base == "." { return child.clone() }
-    std.path.join(base, child)
+    let c: str = to_slash(child)
+    if c.len() == 0u64 { return to_slash(base) }
+    if is_abs_path(c) { return c }
+    let b: str = to_slash(base)
+    if b.len() == 0u64 || b == "." { return c }
+    if b.byte(b.len() - 1u64) == 47u8 {
+        return "${b}${c}"
+    }
+    "${b}/${c}"
 }
 
 pub fn trim_trailing_slash(p: str) -> str {
-    let end: u64 = p.len()
-    while end > 1u64 && p.byte(end - 1u64) == 47u8 {
+    let s: str = to_slash(p)
+    let end: u64 = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == 47u8 {
+        if end == 3u64 && s.byte(1u64) == 58u8 {
+            break
+        }
         end -= 1u64
     }
-    if end == p.len() { return p.clone() }
-    p[0u64..end].clone()
+    if end == s.len() { return s }
+    s[0u64..end].clone()
 }
 
 pub fn normalize_rel_path(p: str) -> str {
-    let norm: str = std.path.normalize(p)
+    let norm: str = path_normalize(p)
     if norm == "." { return "" }
     if norm.starts_with("./") {
         return norm[2u64..norm.len()].clone()
@@ -106,29 +173,40 @@ pub fn normalize_rel_path(p: str) -> str {
 pub fn path_starts_with(path: str, prefix: str) -> bool {
     let p_len: u64 = prefix.len()
     if p_len == 0u64 { return true }
+    let norm_path: str = to_slash(path)
     let trimmed: str = trim_trailing_slash(prefix)
     let t_len: u64 = trimmed.len()
     if t_len == 0u64 { return true }
-    if trimmed == "/" { return path.len() > 0u64 && path.byte(0u64) == 47u8 }
-    if path == trimmed { return true }
-    path.len() > t_len && path.starts_with(trimmed) && path.byte(t_len) == 47u8
+    if trimmed == "/" { return norm_path.len() > 0u64 && norm_path.byte(0u64) == 47u8 }
+    if norm_path == trimmed { return true }
+    if trimmed.byte(t_len - 1u64) == 47u8 {
+        return norm_path.starts_with(trimmed)
+    }
+    norm_path.len() > t_len && norm_path.starts_with(trimmed) && norm_path.byte(t_len) == 47u8
 }
 
 /// Segment-aware path strip_prefix (matches Rust's `Path::strip_prefix`).
 pub fn strip_prefix_path(path: str, prefix: str) -> Option<str> {
-    if prefix.len() == 0u64 { return .Some(path.clone()) }
+    let norm_path: str = to_slash(path)
+    if prefix.len() == 0u64 { return .Some(norm_path) }
     let trimmed: str = trim_trailing_slash(prefix)
     let t_len: u64 = trimmed.len()
-    if t_len == 0u64 { return .Some(path.clone()) }
+    if t_len == 0u64 { return .Some(norm_path) }
     if trimmed == "/" {
-        if path.len() > 0u64 && path.byte(0u64) == 47u8 {
-            return .Some(path[1u64..path.len()].clone())
+        if norm_path.len() > 0u64 && norm_path.byte(0u64) == 47u8 {
+            return .Some(norm_path[1u64..norm_path.len()].clone())
         }
         return .None
     }
-    if path == trimmed { return .Some("") }
-    if path.len() > t_len && path.starts_with(trimmed) && path.byte(t_len) == 47u8 {
-        return .Some(path[t_len + 1u64..path.len()].clone())
+    if norm_path == trimmed { return .Some("") }
+    if trimmed.byte(t_len - 1u64) == 47u8 {
+        if norm_path.starts_with(trimmed) {
+            return .Some(norm_path[t_len..norm_path.len()].clone())
+        }
+        return .None
+    }
+    if norm_path.len() > t_len && norm_path.starts_with(trimmed) && norm_path.byte(t_len) == 47u8 {
+        return .Some(norm_path[t_len + 1u64..norm_path.len()].clone())
     }
     .None
 }
@@ -145,7 +223,7 @@ pub fn canonical_workspace_root(cwd: str) -> str needs { std.sys.Fs } fails { Do
     if !ok {
         fail DominoError { message: "cannot resolve workspace root ${cwd}: does not exist" }
     }
-    trim_trailing_slash(resolved)
+    trim_trailing_slash(to_slash(resolved))
 }
 
 /// Check if a path is an existing regular file (follows symlinks).

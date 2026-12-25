@@ -40,7 +40,7 @@ priv fn resolve_extends_path(parent_dir: str, specifier: str) -> Option<str> {
     if !specifier.starts_with(".") && !specifier.starts_with("/") {
         return .None
     }
-    let joined: str = std.path.normalize(path_join(parent_dir, specifier))
+    let joined: str = path_normalize(path_join(parent_dir, specifier))
     if path_extension(joined).is_none() {
         return .Some("${joined}.json")
     }
@@ -54,7 +54,7 @@ priv fn collect_excludes(start_path: str) -> Vec<str> needs { std.sys.Fs } {
 
 priv fn collect_excludes_recursive(config_path: str, mut visited: Set<str>, depth: u64) -> Vec<str> needs { std.sys.Fs } {
     if depth >= TSCONFIG_MAX_EXTENDS_DEPTH { return [] }
-    let canonical: str = try { std.path.resolve(config_path)? } catch { std.sys.IoError { .. } => config_path.clone() }
+    let canonical: str = try { to_slash(std.path.resolve(config_path)?) } catch { std.sys.IoError { .. } => to_slash(config_path) }
     if !visited.insert(move canonical) { return [] }
 
     let content: str = try { std.sys.Fs.read_text(config_path)? } catch {

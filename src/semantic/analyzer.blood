@@ -123,17 +123,18 @@ priv fn collect_all_project_files(
     loop {
         let .Some(entry) = walker.next() else { break }
         if !(entry.kind is .File) { continue }
+        let entry_path: str = domino.to_slash(entry.path)
         if entry.name == "package.json" {
-            if domino.path_parent(entry.path) is .Some(pdir) {
+            if domino.path_parent(entry_path) is .Some(pdir) {
                 let _ = pkg_json_dirs.insert(domino.trim_trailing_slash(pdir))
             }
             continue
         }
-        if !domino.is_source_file(entry.path) { continue }
-        if !seen_abs.insert(entry.path.clone()) { continue }
-        let rel: str = domino.strip_prefix_path(entry.path, cwd) ?? entry.path.clone()
+        if !domino.is_source_file(entry_path) { continue }
+        if !seen_abs.insert(entry_path.clone()) { continue }
+        let rel: str = domino.strip_prefix_path(entry_path, cwd) ?? entry_path.clone()
         let _ = known_files.insert(rel.clone())
-        out_files.push((entry.path.clone(), move rel))
+        out_files.push((move entry_path, move rel))
     }
 }
 

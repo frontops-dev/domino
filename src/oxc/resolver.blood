@@ -280,7 +280,7 @@ pub fn is_workspace_specifier(specifier: str, projects: [domino.Project], tsconf
 
 priv fn resolve_ts_extends(parent_dir: str, specifier: str) -> Option<str> {
     if !specifier.starts_with(".") && !specifier.starts_with("/") { return .None }
-    let joined: str = std.path.normalize(domino.path_join(parent_dir, specifier))
+    let joined: str = domino.path_normalize(domino.path_join(parent_dir, specifier))
     if domino.path_extension(joined).is_none() {
         return .Some("${joined}.json")
     }
@@ -353,7 +353,7 @@ priv fn collect_tsconfig_recursive(
     depth: u64,
 ) needs { std.sys.Fs } {
     if depth >= RESOLVER_MAX_EXTENDS_DEPTH { return }
-    let canonical: str = try { std.path.resolve(config_path)? } catch { std.sys.IoError { .. } => config_path.clone() }
+    let canonical: str = try { domino.to_slash(std.path.resolve(config_path)?) } catch { std.sys.IoError { .. } => domino.to_slash(config_path) }
     if !visited.insert(move canonical) { return }
 
     let content: str = try { std.sys.Fs.read_text(config_path)? } catch {
@@ -387,7 +387,7 @@ priv fn collect_tsconfig_recursive(
     if val.get_view("compilerOptions") is .Some(co) {
         if co.get_view("baseUrl") is .Some(bu_val) {
             if bu_val.as_str() is .Some(bu_str) {
-                base_url_out = .Some(std.path.normalize(domino.path_join(config_dir, bu_str)))
+                base_url_out = .Some(domino.path_normalize(domino.path_join(config_dir, bu_str)))
             }
         }
         if co.get_view("paths") is .Some(paths_val) {
@@ -481,9 +481,9 @@ pub fn WorkspaceResolver.resolve_in_dir_fast(
     // 1. Relative or absolute specifier
     if b0 == 46u8 || b0 == 47u8 {
         let joined: str = if b0 == 47u8 {
-            std.path.normalize(specifier)
+            domino.path_normalize(specifier)
         } else {
-            std.path.normalize(domino.path_join(context_dir, specifier))
+            domino.path_normalize(domino.path_join(context_dir, specifier))
         }
         return r.resolve_path_candidate_fast(joined)
     }
@@ -493,7 +493,7 @@ pub fn WorkspaceResolver.resolve_in_dir_fast(
         let pm: view PathMapping = r.ts_paths[idx]
         let t: u64 = 0u64
         while t < pm.targets.len() {
-            let cand: str = std.path.normalize(domino.path_join(pm.base_dir, pm.targets[t]))
+            let cand: str = domino.path_normalize(domino.path_join(pm.base_dir, pm.targets[t]))
             if r.resolve_path_candidate_fast(cand) is .Some(found) {
                 return .Some(move found)
             }
@@ -515,7 +515,7 @@ pub fn WorkspaceResolver.resolve_in_dir_fast(
             let t: u64 = 0u64
             while t < pm.targets.len() {
                 let subst: str = substitute_star(pm.targets[t], star_val)
-                let cand: str = std.path.normalize(domino.path_join(pm.base_dir, subst))
+                let cand: str = domino.path_normalize(domino.path_join(pm.base_dir, subst))
                 if r.resolve_path_candidate_fast(cand) is .Some(found) {
                     return .Some(move found)
                 }
@@ -535,7 +535,7 @@ pub fn WorkspaceResolver.resolve_in_dir_fast(
     if head.len() < specifier.len() {
         if r.aliases_map.get_cloned(head) is .Some(ai) {
             let sub: str = specifier[head.len() + 1u64..specifier.len()].clone()
-            let cand: str = std.path.normalize(domino.path_join(r.aliases[ai].target_dir, sub))
+            let cand: str = domino.path_normalize(domino.path_join(r.aliases[ai].target_dir, sub))
             if r.resolve_path_candidate_fast(cand) is .Some(found) {
                 return .Some(move found)
             }
@@ -544,7 +544,7 @@ pub fn WorkspaceResolver.resolve_in_dir_fast(
 
     // 4. tsconfig `baseUrl` fallback
     if r.ts_base_url is .Some(bu) {
-        let cand: str = std.path.normalize(domino.path_join(bu, specifier))
+        let cand: str = domino.path_normalize(domino.path_join(bu, specifier))
         if r.resolve_path_candidate_fast(cand) is .Some(found) {
             return .Some(move found)
         }
@@ -644,9 +644,9 @@ pub fn WorkspaceResolver.resolve_in_dir(
     // 1. Relative or absolute specifier
     if b0 == 46u8 || b0 == 47u8 {
         let joined: str = if b0 == 47u8 {
-            std.path.normalize(specifier)
+            domino.path_normalize(specifier)
         } else {
-            std.path.normalize(domino.path_join(context_dir, specifier))
+            domino.path_normalize(domino.path_join(context_dir, specifier))
         }
         return r.resolve_path_candidate(joined)
     }
@@ -656,7 +656,7 @@ pub fn WorkspaceResolver.resolve_in_dir(
         let pm: view PathMapping = r.ts_paths[idx]
         let t: u64 = 0u64
         while t < pm.targets.len() {
-            let cand: str = std.path.normalize(domino.path_join(pm.base_dir, pm.targets[t]))
+            let cand: str = domino.path_normalize(domino.path_join(pm.base_dir, pm.targets[t]))
             if r.resolve_path_candidate(cand) is .Some(found) {
                 return .Some(move found)
             }
@@ -678,7 +678,7 @@ pub fn WorkspaceResolver.resolve_in_dir(
             let t: u64 = 0u64
             while t < pm.targets.len() {
                 let subst: str = substitute_star(pm.targets[t], star_val)
-                let cand: str = std.path.normalize(domino.path_join(pm.base_dir, subst))
+                let cand: str = domino.path_normalize(domino.path_join(pm.base_dir, subst))
                 if r.resolve_path_candidate(cand) is .Some(found) {
                     return .Some(move found)
                 }
@@ -698,7 +698,7 @@ pub fn WorkspaceResolver.resolve_in_dir(
     if head.len() < specifier.len() {
         if r.aliases_map.get_cloned(head) is .Some(ai) {
             let sub: str = specifier[head.len() + 1u64..specifier.len()].clone()
-            let cand: str = std.path.normalize(domino.path_join(r.aliases[ai].target_dir, sub))
+            let cand: str = domino.path_normalize(domino.path_join(r.aliases[ai].target_dir, sub))
             if r.resolve_path_candidate(cand) is .Some(found) {
                 return .Some(move found)
             }
@@ -707,7 +707,7 @@ pub fn WorkspaceResolver.resolve_in_dir(
 
     // 4. tsconfig `baseUrl` fallback
     if r.ts_base_url is .Some(bu) {
-        let cand: str = std.path.normalize(domino.path_join(bu, specifier))
+        let cand: str = domino.path_normalize(domino.path_join(bu, specifier))
         if r.resolve_path_candidate(cand) is .Some(found) {
             return .Some(move found)
         }
@@ -810,7 +810,7 @@ priv fn WorkspaceResolver.resolve_dir_package_json(r: WorkspaceResolver, dir: st
     // Check `exports` "." target first
     if val.get_view("exports") is .Some(exp) {
         if resolve_exports_dot(exp) is .Some(rel_target) {
-            let target_abs: str = std.path.normalize(domino.path_join(dir, rel_target))
+            let target_abs: str = domino.path_normalize(domino.path_join(dir, rel_target))
             if r.resolve_file_or_ext(target_abs) is .Some(p) { return .Some(move p) }
         }
     }
@@ -821,7 +821,7 @@ priv fn WorkspaceResolver.resolve_dir_package_json(r: WorkspaceResolver, dir: st
         if val.get_view(fields[i]) is .Some(fv) {
             if fv.as_str() is .Some(entry_rel) {
                 if !entry_rel.is_empty() {
-                    let target_abs: str = std.path.normalize(domino.path_join(dir, entry_rel))
+                    let target_abs: str = domino.path_normalize(domino.path_join(dir, entry_rel))
                     if r.resolve_file_or_ext(target_abs) is .Some(p) { return .Some(move p) }
                 }
             }
@@ -895,11 +895,11 @@ priv fn WorkspaceResolver.check_file(r: WorkspaceResolver, abs_path: str) -> Opt
     // Fallback to disk for non-indexed files (e.g. .d.ts, root files, symlink targets)
     let st: std.sys.Stat = try { std.sys.Fs.stat(abs_path)? } catch { std.sys.IoError { .. } => return .None }
     if st.kind is .File {
-        let canonical: str = try { std.path.resolve(abs_path)? } catch { std.sys.IoError { .. } => abs_path.clone() }
+        let canonical: str = try { domino.to_slash(std.path.resolve(abs_path)?) } catch { std.sys.IoError { .. } => domino.to_slash(abs_path) }
         return domino.strip_prefix_path(canonical, r.cwd)
     }
     if st.kind is .Symlink {
-        let canonical: str = try { std.path.resolve(abs_path)? } catch { std.sys.IoError { .. } => return .None }
+        let canonical: str = try { domino.to_slash(std.path.resolve(abs_path)?) } catch { std.sys.IoError { .. } => return .None }
         let st2: std.sys.Stat = try { std.sys.Fs.stat(canonical)? } catch { std.sys.IoError { .. } => return .None }
         if st2.kind is .File {
             return domino.strip_prefix_path(canonical, r.cwd)

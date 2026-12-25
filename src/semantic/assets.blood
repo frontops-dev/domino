@@ -25,7 +25,7 @@ pub fn find_asset_references_batch(
         if domino.path_file_name(ap) is .Some(fname) {
             match_assets.push(ap.clone())
             match_names.push(fname.to_owned())
-            match_norm_abs.push(std.path.normalize(domino.path_join(cwd, ap)))
+            match_norm_abs.push(domino.path_normalize(domino.path_join(cwd, ap)))
         }
         i += 1u64
     }
@@ -104,7 +104,7 @@ priv fn search_asset_in_content(q: AssetSearchQuery, content: str) -> Vec<domino
                     if k < n && k >= q_start + fname_len {
                         let inner: str = line[q_start..k].clone()
                         if inner.ends_with(q.file_name) {
-                            let resolved: str = std.path.normalize(domino.path_join(q.src_dir, inner))
+                            let resolved: str = domino.path_normalize(domino.path_join(q.src_dir, inner))
                             if resolved == q.asset_norm_abs {
                                 out.push(domino.AssetReference {
                                     source_file: q.src_rel.clone(),

@@ -207,3 +207,26 @@ test "HTML report escapes closing script tags in metadata JSON" {
     assert(!html.contains("bad</script>"))
     assert(html.contains("bad<\\/script>"))
 }
+
+test "validate_git_ref rejects flag injection and control characters" {
+    let valid_refs: Vec<str> = ["main", "origin/main", "HEAD~5", "refs/heads/feat/foo", "0123456789abcdef"]
+    let ok_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < valid_refs.len() {
+        let ok: bool = try { validate_git_ref(valid_refs[i])?; true } catch { DominoError { .. } => false }
+        if ok { ok_count += 1u64 }
+        i += 1u64
+    }
+    assert(ok_count == valid_refs.len())
+
+    let bad_refs: Vec<str> = ["", "-", "--output=/tmp/pwned", "-c", "--ext-diff", "main\n--output=/tmp/x", "main\rhead"]
+    let rejected_count: u64 = 0u64
+    let j: u64 = 0u64
+    while j < bad_refs.len() {
+        let rejected: bool = try { validate_git_ref(bad_refs[j])?; false } catch { DominoError { .. } => true }
+        if rejected { rejected_count += 1u64 }
+        j += 1u64
+    }
+    assert(rejected_count == bad_refs.len())
+}
+

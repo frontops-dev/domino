@@ -18,31 +18,36 @@ runs:
         VER="${{ inputs.version }}"
         OS="${RUNNER_OS}"
         ARCH="${RUNNER_ARCH}"
-        case "${OS}-${ARCH}" in
-          Linux-X64)
+        case "${VER}:${OS}-${ARCH}" in
+          0.0.23:Linux-X64)
             ASSET="blood-${VER}-linux-x86_64.tar.gz"
             EXT="tar.gz"
+            SHA256="22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
             ;;
-          Linux-ARM64)
+          0.0.23:Linux-ARM64)
             ASSET="blood-${VER}-linux-arm64.tar.gz"
             EXT="tar.gz"
+            SHA256="d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e"
             ;;
-          macOS-ARM64)
+          0.0.23:macOS-ARM64)
             ASSET="blood-${VER}-macos-arm64.tar.gz"
             EXT="tar.gz"
+            SHA256="f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355"
             ;;
-          Windows-X64)
+          0.0.23:Windows-X64)
             ASSET="blood-${VER}-windows-x86_64.zip"
             EXT="zip"
+            SHA256="5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc"
             ;;
           *)
-            echo "::error::Unsupported runner for Blood toolchain: ${OS}-${ARCH}"
+            echo "::error::Unsupported runner or unpinned Blood toolchain version: ${VER} (${OS}-${ARCH})"
             exit 1
             ;;
         esac
         INSTALL_DIR="${RUNNER_TEMP}/blood-${VER}"
         echo "asset=${ASSET}" >> "$GITHUB_OUTPUT"
         echo "ext=${EXT}" >> "$GITHUB_OUTPUT"
+        echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
         echo "install_dir=${INSTALL_DIR}" >> "$GITHUB_OUTPUT"
         echo "url=https://github.com/anomalyco/blood/releases/download/v${VER}/${ASSET}" >> "$GITHUB_OUTPUT"
 
@@ -51,19 +56,34 @@ runs:
       uses: actions/cache@v4
       with:
         path: ${{ steps.archive.outputs.install_dir }}
-        key: blood-${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}
+        key: blood-${{ inputs.version }}-${{ steps.archive.outputs.sha256 }}-${{ runner.os }}-${{ runner.arch }}
 
-    - name: Download and extract Blood
+    - name: Download, verify, and extract Blood
       if: steps.cache-blood.outputs.cache-hit != 'true'
       shell: bash
       run: |
         set -euo pipefail
         DIR="${{ steps.archive.outputs.install_dir }}"
         URL="${{ steps.archive.outputs.url }}"
+        EXPECTED_SHA="${{ steps.archive.outputs.sha256 }}"
         ARCHIVE="${RUNNER_TEMP}/${{ steps.archive.outputs.asset }}"
         mkdir -p "$DIR"
         echo "Downloading ${URL}"
         curl -fsSL --retry 3 --retry-delay 2 "$URL" -o "$ARCHIVE"
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL_SHA=$(sha256sum "$ARCHIVE" | awk '{print $1}')
+        elif command -v shasum >/dev/null 2>&1; then
+          ACTUAL_SHA=$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')
+        else
+          WIN_ARCHIVE=$(cygpath -w "$ARCHIVE" 2>/dev/null || echo "$ARCHIVE")
+          ACTUAL_SHA=$(powershell.exe -NoProfile -Command "(Get-FileHash -Algorithm SHA256 -LiteralPath '${WIN_ARCHIVE}').Hash.ToLowerInvariant()" | tr -d '\r\n')
+        fi
+        if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+          echo "::error::SHA-256 mismatch for ${URL}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}"
+          rm -f "$ARCHIVE"
+          exit 1
+        fi
+        echo "Verified SHA-256: ${ACTUAL_SHA}"
         if [ "${{ steps.archive.outputs.ext }}" = "zip" ]; then
           if command -v unzip >/dev/null 2>&1; then
             unzip -q "$ARCHIVE" -d "$DIR"

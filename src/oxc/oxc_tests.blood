@@ -204,3 +204,18 @@ interface PageProperties<
     assert parsed.find_top_level_symbols(lines, 21u64, 0u64) == ["PageProperties"]
 }
 
+test "deeply nested adversarial input is bounded by MAX_PARSE_DEPTH" {
+    let opens: str = ""
+    let closes: str = ""
+    let i: u64 = 0u64
+    while i < 400u64 {
+        opens = "${opens}("
+        closes = "${closes})"
+        i += 1u64
+    }
+    let src: str = "export const deep = ${opens}1${closes};\nexport const after = 2;\n"
+    let parsed = parse_file("deep.ts", src)
+    assert parsed.exports.len() >= 1u64
+}
+
+

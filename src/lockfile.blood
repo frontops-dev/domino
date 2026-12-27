@@ -97,6 +97,7 @@ priv fn parse_u64_strict(s: str) -> Option<u64> {
 /// Read a file at `file_path` from a git revision with MAX_LOCKFILE_BYTES guard.
 /// Returns `.None` when the object does not exist at that revision.
 pub fn get_file_from_revision(repo_path: str, revision: str, file_path: str) -> Option<str> needs { std.sys.Process } fails { DominoError } {
+    validate_git_ref(revision)?
     let revision_path: str = "${revision}:${file_path}"
 
     // Phase 1: check size via `git cat-file -s` without materializing content.
@@ -1116,6 +1117,7 @@ priv fn collect_workspace_pkg_jsons(cwd: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 priv fn list_package_jsons_at_revision(cwd: str, revision: str) -> Vec<str> needs { std.sys.Process } fails { DominoError } {
+    validate_git_ref(revision)?
     let out = run_git(cwd, ["ls-tree", "-r", "--name-only", revision.clone()])?
     if !git_succeeded(out) {
         fail DominoError { message: "git ls-tree failed for '${revision}'" }

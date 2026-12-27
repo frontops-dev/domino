@@ -34,8 +34,29 @@ pub fn detect_default_branch(repo_path: str) -> str needs { std.sys.Process } {
     "origin/main"
 }
 
+/// Reject git ref strings that could be interpreted as git CLI flags (leading `-`)
+/// or contain NUL / newline control characters.
+pub fn validate_git_ref(reference: str) fails { DominoError } {
+    if reference.is_empty() {
+        fail DominoError { message: "Invalid git ref: ref cannot be empty" }
+    }
+    if reference.byte(0u64) == 45u8 {
+        fail DominoError { message: "Invalid git ref '${reference}': refs starting with '-' are not allowed" }
+    }
+    let n: u64 = reference.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = reference.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            fail DominoError { message: "Invalid git ref: control characters are not allowed" }
+        }
+        i += 1u64
+    }
+}
+
 priv fn resolve_ref(repo_path: str, reference: str) -> str needs { std.sys.Process } fails { DominoError } {
-    let out = run_git(repo_path, ["rev-parse", reference.clone()])?
+    validate_git_ref(reference)?
+    let out = run_git(repo_path, ["rev-parse", "--verify", "--end-of-options", reference.clone()])?
     if !git_succeeded(out) {
         fail DominoError { message: "Git rev-parse failed for '${reference}': ${out.stderr}" }
     }
@@ -43,7 +64,9 @@ priv fn resolve_ref(repo_path: str, reference: str) -> str needs { std.sys.Proce
 }
 
 pub fn get_merge_base(repo_path: str, base: str, head: str) -> str needs { std.sys.Process } fails { DominoError } {
-    let out = run_git(repo_path, ["merge-base", base.clone(), head.clone()])?
+    validate_git_ref(base)?
+    validate_git_ref(head)?
+    let out = run_git(repo_path, ["merge-base", "--", base.clone(), head.clone()])?
     if git_succeeded(out) {
         let oid: str = out.stdout.trim()
         if !oid.is_empty() { return oid }
@@ -52,13 +75,16 @@ pub fn get_merge_base(repo_path: str, base: str, head: str) -> str needs { std.s
 }
 
 pub fn get_diff(repo_path: str, base: str, head: Option<str>) -> str needs { std.sys.Process } fails { DominoError } {
-    let args: Vec<str> = ["diff"]
+    validate_git_ref(base)?
+    let args: Vec<str> = ["diff", "--unified=0", "--relative", "--end-of-options"]
     match head {
-        .Some(h) => args.push("${base}..${h}")
+        .Some(h) => {
+            validate_git_ref(h)?
+            args.push("${base}..${h}")
+        }
         .None => args.push(base.clone())
     }
-    args.push("--unified=0")
-    args.push("--relative")
+    args.push("--")
     let out = run_git(repo_path, move args)?
     if !git_succeeded(out) {
         fail DominoError { message: "Git diff failed for base '${base}': ${out.stderr}" }
@@ -69,8 +95,9 @@ pub fn get_diff(repo_path: str, base: str, head: Option<str>) -> str needs { std
 /// Read file contents at a given git revision (relative to `repo_path`).
 /// Returns `.None` when the file did not exist at that revision.
 pub fn get_file_at_revision(repo_path: str, revision: str, path: str) -> Option<str> needs { std.sys.Process } fails { DominoError } {
+    validate_git_ref(revision)?
     let spec: str = "${revision}:./${path}"
-    let out = run_git(repo_path, ["show", spec])?
+    let out = run_git(repo_path, ["show", "--end-of-options", spec])?
     if !git_succeeded(out) {
         return .None
     }

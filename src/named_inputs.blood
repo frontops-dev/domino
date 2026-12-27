@@ -53,7 +53,7 @@ priv fn compile_global_pattern(named_input: str, raw_pattern: str, path: str) ->
 }
 
 /// Resolve workspace global-invalidation rules: Nx before Turborepo.
-pub fn resolve_global_inputs(cwd: str) -> Option<ResolvedNamedInputs> needs { std.sys.Fs } {
+pub fn resolve_global_inputs(cwd: str) -> Option<ResolvedNamedInputs> needs { std.sys.Fs, std.Log } {
     if domino.workspace.is_nx_workspace(cwd) {
         return resolve_from_nx_json(cwd)
     }
@@ -63,12 +63,19 @@ pub fn resolve_global_inputs(cwd: str) -> Option<ResolvedNamedInputs> needs { st
     .None
 }
 
-pub fn resolve_from_nx_json(cwd: str) -> Option<ResolvedNamedInputs> needs { std.sys.Fs } {
-    let content: str = try { std.sys.Fs.read_text(path_join(cwd, "nx.json"))? } catch {
-        std.sys.IoError { .. } => return .None
-        std.Malformed { .. } => return .None
+pub fn resolve_from_nx_json(cwd: str) -> Option<ResolvedNamedInputs> needs { std.sys.Fs, std.Log } {
+    let content_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path_join(cwd, "nx.json"))?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
     }
-    let .Some(val) = parse_jsonc(content) else { return .None }
+    let .Some(content) = content_opt else {
+        std.Log.warn("Failed to read nx.json, ignoring its namedInputs")
+        return .None
+    }
+    let .Some(val) = parse_jsonc(content) else {
+        std.Log.warn("Failed to parse nx.json, ignoring its namedInputs")
+        return .None
+    }
     let .Some(ni_val) = val.get_view("namedInputs") else { return .None }
 
     let all_inputs: Map<str, Vec<str>> = Map.new()
@@ -153,7 +160,7 @@ priv fn resolve_named_input_rec(
     }
 }
 
-pub fn resolve_from_turbo_json(cwd: str) -> Option<ResolvedNamedInputs> needs { std.sys.Fs } {
+pub fn resolve_from_turbo_json(cwd: str) -> Option<ResolvedNamedInputs> needs { std.sys.Fs, std.Log } {
     let .Some(global_deps) = domino.workspace.parse_turbo_global_dependencies(cwd) else { return .None }
     if global_deps.is_empty() { return .None }
 

@@ -70,9 +70,11 @@ pub struct MemberAccess {
 }
 
 /// Self-contained parsed and semantically indexed TypeScript/JavaScript file.
+/// `lines` indexes `source` and is built once per file, so position lookups never rescan it.
 /// Uses flat Copy arrays of byte offsets into `source` — zero lifetimes, zero arenas, zero unsafe.
 pub struct ParsedFile {
     pub source: str
+    pub lines: domino.LineIndex
     pub imports: Vec<domino.Import>
     pub exports: Vec<domino.Export>
     pub symbol_nodes: Vec<SymbolNode>

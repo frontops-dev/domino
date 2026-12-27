@@ -218,4 +218,158 @@ test "deeply nested adversarial input is bounded by MAX_PARSE_DEPTH" {
     assert parsed.exports.len() >= 1u64
 }
 
+priv fn nest(head: str, core: str, tail: str, levels: u64) -> str {
+    let out: str = core.clone()
+    let i: u64 = 0u64
+    while i < levels {
+        out = "${head}${out}${tail}"
+        i += 1u64
+    }
+    out
+}
 
+test "JSX attribute strings span lines and take backslashes literally" {
+    let src: str = "import { helper, Widget } from './lib';\nexport const A = () => <Widget title=\"first\nsecond\" path='C:\\' on={helper} />;\nexport const B = () => helper();\n"
+    let parsed = parse_file("attrs.tsx", src)
+    assert parsed.exports.len() == 2u64
+    assert parsed.find_local_ref_offsets("Widget").len() == 1u64
+    assert parsed.find_local_ref_offsets("helper").len() == 2u64
+}
+
+test "JSX tags closed by '>' directly before '=' or '>' keep their children" {
+    let src: str = """
+import { Widget } from './lib';
+export const A = () => <p>= <Widget /></p>;
+export const B = () => <p><b>a</b>= <Widget /></p>;
+export const C = () => <>= <i />>= <Widget /></>;
+"""
+    let parsed = parse_file("gt.tsx", src)
+    assert parsed.exports.len() == 3u64
+    assert parsed.find_local_ref_offsets("Widget").len() == 3u64
+}
+
+test "computed type members reference their key, mapped and index keys declare it" {
+    let src: str = """
+import { Events, BRAND } from './keys';
+export interface Handlers {
+  [Events.Login]: string;
+  [BRAND]?: true;
+}
+export type Mapped<T> = { [BRAND in keyof T]: T[BRAND] };
+export type Index = { [BRAND: string]: number };
+"""
+    let parsed = parse_file("keys.ts", src)
+    assert parsed.exports.len() == 3u64
+    assert parsed.find_local_ref_offsets("Events").len() == 1u64
+    assert parsed.find_member_access_offsets("Events", "Login").len() == 1u64
+    assert parsed.find_local_ref_offsets("BRAND").len() == 1u64
+}
+
+test "abstract constructor types keep the enclosing declaration intact" {
+    let src: str = """
+import { Base } from './base';
+export function mixin<T extends abstract new (...args: any[]) => Base>(ctor: T) {
+  return Base;
+}
+export type Ctor = abstract new () => Base;
+"""
+    let parsed = parse_file("mixin.ts", src)
+    let offs = parsed.find_local_ref_offsets("Base")
+    assert offs.len() == 3u64
+    let (ln, col) = parsed.lines.offset_to_line_col(parsed.source, offs[1u64].to_u64())
+    assert ln == 3u64
+    assert parsed.find_top_level_symbols(parsed.lines, ln, col) == ["mixin"]
+    assert parsed.exports.len() == 2u64
+}
+
+test "Unicode whitespace separates tokens and U+2028 or U+2029 ends a line" {
+    let src: str = "import {\u{a0}helper\u{a0}} from './lib';\u{2028}export const a =\u{3000}helper();\u{2029}// note\u{2028}export const b =\u{feff}helper();\n"
+    let parsed = parse_file("spaces.ts", src)
+    assert parsed.imports.len() == 1u64
+    assert parsed.imports[0u64].imported_name == "helper"
+    assert parsed.exports.len() == 2u64
+    assert parsed.find_local_ref_offsets("helper").len() == 2u64
+}
+
+test "conditional branches tell a parenthesized value from an arrow return type" {
+    let src: str = """
+import { helper } from './lib';
+export const a = (c: boolean) => c ? ({ helper }) : x => x;
+export const b = (c: boolean) => c ? (x): number => helper(x) : null;
+export const d = (c: boolean) => c ? async (x): Promise<number> => helper(x) : null;
+export const e = helper;
+"""
+    let parsed = parse_file("cond.ts", src)
+    assert parsed.exports.len() == 4u64
+    assert parsed.find_local_ref_offsets("helper").len() == 4u64
+}
+
+test "using declarations bind their name in blocks, for heads, and at top level" {
+    let src: str = """
+import { open } from './lib';
+export async function run() {
+  using a = open('a');
+  await using b = open('b');
+  for (using c of open('c')) { a.use(c); }
+  return b;
+}
+using top = open('top');
+const using = 1;
+export const plain = using;
+"""
+    let parsed = parse_file("using.ts", src)
+    assert parsed.find_local_ref_offsets("open").len() == 4u64
+    assert parsed.find_local_ref_offsets("using").len() == 1u64
+    assert parsed.find_top_level_symbols(parsed.lines, 3u64, 2u64) == ["run"]
+    assert parsed.find_top_level_symbols(parsed.lines, 8u64, 0u64) == ["top"]
+    assert parsed.exports.len() == 2u64
+}
+
+test "module specifier escapes are decoded" {
+    let src: str = "import { a } from './\\u{6c}ib';\nimport { b } from './\\x6c\\u0069b';\nimport { c } from './li\\\nb';\nimport { d } from './\\uD83D\\uDE00';\n"
+    let parsed = parse_file("escapes.ts", src)
+    assert parsed.imports.len() == 4u64
+    assert parsed.imports[0u64].from_module == "./lib"
+    assert parsed.imports[1u64].from_module == "./lib"
+    assert parsed.imports[2u64].from_module == "./lib"
+    assert parsed.imports[3u64].from_module == "./\u{1f600}"
+}
+
+test "a newline after a block comment does not count as inside it" {
+    let src: str = "export type /* c */ Options = X;\nexport const after = 1;\nconst padding = 'long enough for SIMD';\n"
+    let parsed = parse_file("comment.ts", src)
+    assert parsed.exports.len() == 2u64
+    assert parsed.exports[0u64].exported_name == "Options"
+}
+
+test "nested speculation stays linear in JSX attributes, type arguments, and infer constraints" {
+    let jsx: str = nest("<A x={[", "<B />", "]} />", 28u64)
+    let jsx_parsed = parse_file("nested.tsx", "import { A, B, helper } from './lib';\nexport const tree = () => ${jsx};\nexport const after = helper;\n")
+    assert jsx_parsed.find_local_ref_offsets("A").len() == 28u64
+    assert jsx_parsed.find_local_ref_offsets("B").len() == 1u64
+    assert jsx_parsed.find_local_ref_offsets("helper").len() == 1u64
+
+    let less: str = nest("a < {[", "1", "]: 1} > 0", 20u64)
+    let less_parsed = parse_file("nested.ts", "import { a, helper } from './lib';\nexport const n = ${less};\nexport const after = helper;\n")
+    assert less_parsed.find_local_ref_offsets("a").len() == 20u64
+    assert less_parsed.find_local_ref_offsets("helper").len() == 1u64
+
+    let infer: str = nest("X extends infer U extends (", "X", ") ? 1 : 2", 20u64)
+    let infer_parsed = parse_file("infer.ts", "import { X, helper } from './lib';\nexport type N = ${infer};\nexport const after = helper;\n")
+    assert infer_parsed.find_local_ref_offsets("X").len() == 21u64
+    assert infer_parsed.find_local_ref_offsets("helper").len() == 1u64
+}
+
+test "long else-if and conditional chains do not count as nesting" {
+    let ifs: str = nest("if (a) {} else ", "{ return helper(a); }", "", 300u64)
+    let conds: str = nest("a ? 1 : ", "helper", "", 300u64)
+    let parsed = parse_file("chains.ts", "import { helper } from './lib';\nexport function f(a: number) { ${ifs} }\nexport const t = (a: number) => ${conds};\n")
+    assert parsed.exports.len() == 2u64
+    assert parsed.find_local_ref_offsets("helper").len() == 2u64
+}
+
+test "failed arrows below the depth limit terminate quickly" {
+    let deep: str = nest("(a = ", "1", ")", 100u64)
+    let parsed = parse_file("deep-arrow.ts", "export const deep = ${deep};\n")
+    assert parsed.exports.len() == 1u64
+}

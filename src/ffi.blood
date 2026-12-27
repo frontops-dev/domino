@@ -53,13 +53,15 @@ priv fn serialize_affected_napi_json(affected: [str]) -> str {
     w.finish()
 }
 
-priv fn parse_opt_str_field(obj: std.json.Value, key: str) -> Option<str> {
-    if obj.get_view(key) is .Some(v) {
-        if v.as_str() is .Some(s) {
-            return .Some(s.clone())
-        }
+/// A string field, `.None` when absent or null. Any other type is an error, never "absent":
+/// dropping a mistyped `head` would silently compare something else.
+pub fn parse_opt_str_field(obj: std.json.Value, key: str) -> Option<str> fails { DominoError } {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    match v {
+        .Null => .None
+        .Str { value } => .Some(value.clone())
+        _ => fail DominoError { message: "Expected string for field '${key}'" }
     }
-    .None
 }
 
 priv fn parse_str_array_field(obj: std.json.Value, key: str, default_empty: bool) -> Vec<str> fails { DominoError } {
@@ -87,17 +89,17 @@ priv fn parse_str_array_field(obj: std.json.Value, key: str, default_empty: bool
 }
 
 priv fn parse_napi_project(v: std.json.Value) -> Project fails { DominoError } {
-    let .Some(name) = parse_opt_str_field(v, "name") else {
+    let .Some(name) = parse_opt_str_field(v, "name")? else {
         fail DominoError { message: "Missing required project field 'name'" }
     }
-    let .Some(source_root) = parse_opt_str_field(v, "sourceRoot") else {
+    let .Some(source_root) = parse_opt_str_field(v, "sourceRoot")? else {
         fail DominoError { message: "Missing required project field 'sourceRoot'" }
     }
-    let root: str = parse_opt_str_field(v, "root") ?? source_root.clone()
-    let ts_config: Option<str> = parse_opt_str_field(v, "tsConfig")
-    let implicit_dependencies: Vec<str> = parse_str_array_field(v, "implicitDependencies", true)?
+    let root: str = parse_opt_str_field(v, "root")? ?? source_root.clone()
+    let ts_config: Option<str> = parse_opt_str_field(v, "tsConfig")?
+    let implicit_dependencies: Vec<str> = parse_str_array_field(v, "implicitDependencies", false)?
     let config_dependencies: Vec<str> = parse_str_array_field(v, "configDependencies", true)?
-    let targets: Vec<str> = parse_str_array_field(v, "targets", true)?
+    let targets: Vec<str> = parse_str_array_field(v, "targets", false)?
     Project {
         name: move name,
         root: move root,
@@ -113,13 +115,13 @@ priv fn parse_find_affected_options_json(raw: str) -> (TrueAffectedConfig, bool)
     let .Some(root_val) = parse_json(raw) else {
         fail DominoError { message: "Invalid JSON options payload" }
     }
-    let .Some(cwd) = parse_opt_str_field(root_val, "cwd") else {
+    let .Some(cwd) = parse_opt_str_field(root_val, "cwd")? else {
         fail DominoError { message: "Missing required option 'cwd'" }
     }
-    let .Some(base) = parse_opt_str_field(root_val, "base") else {
+    let .Some(base) = parse_opt_str_field(root_val, "base")? else {
         fail DominoError { message: "Missing required option 'base'" }
     }
-    let head: Option<str> = parse_opt_str_field(root_val, "head")
+    let head: Option<str> = parse_opt_str_field(root_val, "head")?
 
     let projects: Vec<Project> = []
     let .Some(projs_v) = root_val.get_view("projects") else {
@@ -137,16 +139,20 @@ priv fn parse_find_affected_options_json(raw: str) -> (TrueAffectedConfig, bool)
     }
 
     let enable_profiling: bool = match root_val.get_view("enableProfiling") {
-        .Some(bv) => bv.as_bool() ?? false
+        .Some(bv) => match bv {
+            .Bool { value } => value
+            .Null => false
+            _ => fail DominoError { message: "Expected boolean for option 'enableProfiling'" }
+        }
         .None => false
     }
 
-    let lockfile_strategy: LockfileStrategy = match parse_opt_str_field(root_val, "lockfileStrategy") {
+    let lockfile_strategy: LockfileStrategy = match parse_opt_str_field(root_val, "lockfileStrategy")? {
         .Some(ls) => LockfileStrategy.parse(ls)?
         .None => LockfileStrategy.Direct
     }
 
-    let root_tsconfig_strategy: RootTsconfigStrategy = match parse_opt_str_field(root_val, "rootTsconfigStrategy") {
+    let root_tsconfig_strategy: RootTsconfigStrategy = match parse_opt_str_field(root_val, "rootTsconfigStrategy")? {
         .Some(rs) => RootTsconfigStrategy.parse(rs)?
         .None => RootTsconfigStrategy.Aliases
     }
@@ -162,7 +168,7 @@ priv fn parse_find_affected_options_json(raw: str) -> (TrueAffectedConfig, bool)
     (move cfg, enable_profiling)
 }
 
-priv fn discover_projects_ffi_inner(cwd: str) -> str needs { std.sys.Fs } fails { DominoError } {
+priv fn discover_projects_ffi_inner(cwd: str) -> str needs { std.sys.Fs, std.Log } fails { DominoError } {
     let canonical: str = canonical_workspace_root(cwd)?
     let projects: Vec<Project> = domino.workspace.discover_projects(canonical)?
     serialize_projects_napi_json(projects.view_of())
@@ -170,7 +176,7 @@ priv fn discover_projects_ffi_inner(cwd: str) -> str needs { std.sys.Fs } fails 
 
 priv fn find_affected_ffi_inner(
     opts_json: str,
-) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { DominoError } {
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.Log, std.tasks.Tasks } fails { DominoError } {
     let (config, enable_profiling) = parse_find_affected_options_json(opts_json)?
     let prof: Profiler = Profiler.new(enable_profiling)
     let result: AffectedResult = find_affected(move config, mut prof)?
@@ -181,7 +187,7 @@ priv fn find_affected_ffi_inner(
 /// Writes JSON result (rc == 0) or error message (rc != 0) into `out_ctx` via `domino_ffi_write`.
 @export("domino_discover_projects_json")
 pub fn ffi_discover_projects_json(cwd_bytes: [u8], out_ctx: u64) -> i32 {
-    provide { std.sys.Host, DominoFfiBufWriter } {
+    provide { std.sys.Host, std.Log.Null, DominoFfiBufWriter } {
         let cwd_opt: Option<str> = try {
             .Some(std.bytes.to_str(cwd_bytes)?)
         } catch {
@@ -210,7 +216,7 @@ pub fn ffi_discover_projects_json(cwd_bytes: [u8], out_ctx: u64) -> i32 {
 /// Writes JSON result (rc == 0) or error message (rc != 0) into `out_ctx` via `domino_ffi_write`.
 @export("domino_find_affected_json")
 pub fn ffi_find_affected_json(opts_bytes: [u8], out_ctx: u64) -> i32 {
-    provide { std.sys.Host, std.tasks.PoolTasks, DominoFfiBufWriter } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, DominoFfiBufWriter } {
         let opts_opt: Option<str> = try {
             .Some(std.bytes.to_str(opts_bytes)?)
         } catch {

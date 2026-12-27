@@ -262,24 +262,6 @@ priv fn valid_utf8_prefix(bytes: [u8], limit: u64) -> bool {
     true
 }
 
-priv fn decode_lossy_bytes(bytes: [u8]) -> str {
-    let valid_res: Option<str> = try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
-    if valid_res is .Some(s) { return s }
-    // Replace invalid bytes with '?' so ASCII/UTF-8 alias mentions remain searchable
-    let out = std.bytes.Bytes.with_capacity(bytes.len())
-    let i: u64 = 0u64
-    while i < bytes.len() {
-        let b: u8 = bytes[i]
-        if b < 0x80u8 {
-            out.push_byte(b)
-        } else {
-            out.push_byte(63u8)
-        }
-        i += 1u64
-    }
-    bytes_to_str_or(out, "")
-}
-
 /// Find non-analyzed project files mentioning any changed alias.
 pub fn files_mentioning_aliases(
     cwd: str,
@@ -332,7 +314,7 @@ pub fn files_mentioning_aliases(
             let slice: [u8] = raw.view_of()
             if !valid_utf8_prefix(slice, ALIAS_CHUNK_BYTES) { continue }
 
-            let text: str = decode_lossy_bytes(slice)
+            let text: str = std.text.from_utf8_lossy(slice)
             let matched: Vec<str> = []
             let a: u64 = 0u64
             while a < aliases.len() {

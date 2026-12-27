@@ -1,12 +1,29 @@
 namespace domino
 
+/// Largest git output we keep (512 MB). Above `MAX_LOCKFILE_BYTES`, so any lockfile we accept
+/// can also be read from the base revision.
+priv const MAX_GIT_OUTPUT_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+
 /// Run a git command in `repo_path` and return its Output (does not fail on non-zero exit).
+/// `core.quotePath=false` keeps non-ASCII paths readable whatever the user configured.
 pub fn run_git(repo_path: str, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { DominoError } {
     let cmd = std.sys.command("git")
-    cmd.args = move args
+    let full_args: Vec<str> = ["-c", "core.quotePath=false"]
+    full_args.append_move(move args)
+    cmd.args = move full_args
     cmd.cwd = repo_path.clone()
-    try { std.sys.Process.run_status(cmd)? } catch {
-        std.sys.IoError { .. } => fail DominoError { message: "Failed to execute git command" }
+    let out: std.sys.BytesOutput = try { std.sys.run_bytes(cmd, MAX_GIT_OUTPUT_BYTES)? } catch {
+        std.sys.IoError { kind, .. } => fail DominoError { message: "Failed to execute git command: ${kind.message()}" }
+    }
+    if out.truncated {
+        let mb: u64 = MAX_GIT_OUTPUT_BYTES / (1024u64 * 1024u64)
+        fail DominoError { message: "Git output exceeds the ${mb} MB limit; compare against a closer base commit" }
+    }
+    std.sys.Output {
+        status: out.status,
+        stdout: std.text.from_utf8_lossy(out.stdout.view_of()),
+        stderr: std.text.from_utf8_lossy(out.stderr.view_of()),
+        elapsed_ms: out.elapsed_ms,
     }
 }
 
@@ -56,7 +73,7 @@ pub fn validate_git_ref(reference: str) fails { DominoError } {
 
 priv fn resolve_ref(repo_path: str, reference: str) -> str needs { std.sys.Process } fails { DominoError } {
     validate_git_ref(reference)?
-    let out = run_git(repo_path, ["rev-parse", "--verify", "--end-of-options", reference.clone()])?
+    let out = run_git(repo_path, ["rev-parse", "--verify", reference.clone()])?
     if !git_succeeded(out) {
         fail DominoError { message: "Git rev-parse failed for '${reference}': ${out.stderr}" }
     }
@@ -76,7 +93,11 @@ pub fn get_merge_base(repo_path: str, base: str, head: str) -> str needs { std.s
 
 pub fn get_diff(repo_path: str, base: str, head: Option<str>) -> str needs { std.sys.Process } fails { DominoError } {
     validate_git_ref(base)?
-    let args: Vec<str> = ["diff", "--unified=0", "--relative", "--end-of-options"]
+    // Pin the output format: user config may drop the prefixes, add colors or run another differ
+    let args: Vec<str> = [
+        "diff", "--unified=0", "--relative", "--no-ext-diff", "--no-color",
+        "--src-prefix=a/", "--dst-prefix=b/",
+    ]
     match head {
         .Some(h) => {
             validate_git_ref(h)?
@@ -97,7 +118,7 @@ pub fn get_diff(repo_path: str, base: str, head: Option<str>) -> str needs { std
 pub fn get_file_at_revision(repo_path: str, revision: str, path: str) -> Option<str> needs { std.sys.Process } fails { DominoError } {
     validate_git_ref(revision)?
     let spec: str = "${revision}:./${path}"
-    let out = run_git(repo_path, ["show", "--end-of-options", spec])?
+    let out = run_git(repo_path, ["show", spec])?
     if !git_succeeded(out) {
         return .None
     }

@@ -2,6 +2,14 @@ namespace domino.oxc
 
 priv const MAX_PARSE_DEPTH: u64 = 256u64
 
+// Kinds of speculative parse remembered by `Parser.spec_failures`.
+priv const SPEC_ARROW: u64 = 0u64
+priv const SPEC_GENERIC_ARROW: u64 = 1u64
+priv const SPEC_TYPE_ARGS: u64 = 2u64
+priv const SPEC_FN_TYPE: u64 = 3u64
+priv const SPEC_INFER_CONSTRAINT: u64 = 4u64
+priv const SPEC_KINDS: u64 = 8u64
+
 @derive(Copy, Eq)
 priv struct ExprInfo {
     priv is_ident: bool
@@ -49,7 +57,13 @@ priv struct Parser {
     priv cur_scope: u32
     priv dynamic_count: u64
     priv last_end: u32
-    priv failed_arrow_starts: Set<u32>
+    /// Failed speculative parses, so nested ones are never retried (which would be exponential):
+    /// `offset * SPEC_KINDS + kind` -> 0, or the depth of an attempt that hit `MAX_PARSE_DEPTH`.
+    priv spec_failures: Map<u64, u64>
+    /// How often `MAX_PARSE_DEPTH` cut a parse short.
+    priv depth_hits: u64
+    /// Start of the innermost `c ? <here>` branch, where `(x) : y => z` is ambiguous.
+    priv true_branch_start: u32
 }
 
 /// Parse a TypeScript/TSX/JavaScript/JSX source file (strips leading UTF-8 BOM).
@@ -96,11 +110,14 @@ priv fn parse_source_detached(source: str, is_ts: bool, is_jsx: bool) -> ParsedF
         cur_scope: 0u32,
         dynamic_count: 0u64,
         last_end: 0u32,
-        failed_arrow_starts: Set.new(),
+        spec_failures: Map.new(),
+        depth_hits: 0u64,
+        true_branch_start: std.u32.MAX,
     }
     p.parse_program()
     ParsedFile {
         source: "",
+        lines: domino.LineIndex.new(source),
         imports: move p.imports,
         exports: move p.exports,
         symbol_nodes: move p.symbol_nodes,
@@ -117,6 +134,88 @@ priv fn parse_source_detached(source: str, is_ts: bool, is_jsx: bool) -> ParsedF
 priv fn Parser.bump(mut p: Parser) {
     p.last_end = p.lex.cur.end
     p.lex.advance()
+}
+
+/// Whether `depth` reached the nesting limit (counted, so speculation can tell why it failed).
+priv fn Parser.too_deep(mut p: Parser, depth: u64) -> bool {
+    if depth < MAX_PARSE_DEPTH { return false }
+    p.depth_hits += 1u64
+    true
+}
+
+/// Whether the speculative parse `kind` at `start` is known to fail. A failure caused by the
+/// nesting limit is retried only from a shallower depth.
+priv fn Parser.is_known_failure(mut p: Parser, kind: u64, start: u32, depth: u64) -> bool {
+    let key: u64 = start.to_u64() * SPEC_KINDS + kind
+    let .Some(failed_depth) = p.spec_failures.get_cloned(key) else { return false }
+    if failed_depth == 0u64 { return true }
+    if depth < failed_depth { return false }
+    p.depth_hits += 1u64
+    true
+}
+
+/// Remember that the speculative parse `kind` at `start` failed. `hits` is `depth_hits` before it.
+priv fn Parser.record_failure(mut p: Parser, kind: u64, start: u32, depth: u64, hits: u64) {
+    let key: u64 = start.to_u64() * SPEC_KINDS + kind
+    let failed_depth: u64 = if p.depth_hits == hits { 0u64 } else { depth }
+    p.spec_failures.insert(key, failed_depth)
+}
+
+/// Whether the current token ends a JSX tag, first splitting tokens such as `>=` in `<p>= text`.
+priv fn Parser.at_jsx_gt(mut p: Parser) -> bool {
+    p.lex.relex_jsx_gt()
+    p.lex.cur.kind is .Gt
+}
+
+/// Whether a `using x = ...` / `await using x = ...` declaration starts here
+/// (or, in a `for` head, `using x of ...`).
+priv fn Parser.at_using_decl(mut p: Parser, in_for_head: bool) -> bool {
+    if !(p.lex.cur.kind is .KwAwait) && !p.is_contextual("using") { return false }
+    let st = p.lex.save()
+    if p.lex.cur.kind is .KwAwait { p.lex.advance() }
+    let is_decl: bool = false
+    if p.is_contextual("using") {
+        p.lex.advance()
+        if (p.lex.cur.kind is .Ident) && !p.lex.cur.had_newline_before {
+            let is_of: bool = p.lex.tok_eq("of")
+            p.lex.advance()
+            is_decl = (p.lex.cur.kind is .Eq) || (p.is_ts && (p.lex.cur.kind is .Colon))
+                || (in_for_head && !is_of && p.is_contextual("of"))
+        }
+    }
+    p.lex.restore(st)
+    is_decl
+}
+
+/// Whether `<` starts a generic arrow function in a JSX file. Same rule as TypeScript: only
+/// `<T,`, `<T =`, and `<T extends X` are type parameters, anything else is an element.
+priv fn Parser.at_jsx_generic_arrow(mut p: Parser) -> bool {
+    let st = p.lex.save()
+    p.lex.advance()
+    if p.lex.cur.kind is .KwConst { p.lex.advance() }
+    let is_generic: bool = false
+    if p.lex.is_ident_like() {
+        p.lex.advance()
+        if p.lex.cur.kind is .KwExtends {
+            p.lex.advance()
+            is_generic = !(p.lex.cur.kind is .Eq) && !(p.lex.cur.kind is .Gt) && !(p.lex.cur.kind is .Slash)
+        } else {
+            is_generic = (p.lex.cur.kind is .Comma) || (p.lex.cur.kind is .Eq)
+        }
+    }
+    p.lex.restore(st)
+    is_generic
+}
+
+/// Whether a type member's `[` is followed by `K in` (mapped type) or `k:` (index signature),
+/// as opposed to a computed key such as `[Events.Login]`.
+priv fn Parser.at_type_key_binding(mut p: Parser) -> bool {
+    if !p.lex.is_ident_like() { return false }
+    let st = p.lex.save()
+    p.lex.advance()
+    let is_binding: bool = (p.lex.cur.kind is .KwIn) || (p.lex.cur.kind is .Colon)
+    p.lex.restore(st)
+    is_binding
 }
 
 priv fn Parser.split_gt(mut p: Parser) -> bool {
@@ -462,6 +561,11 @@ priv fn Parser.parse_top_level_item(mut p: Parser) {
             let (_, _, _) = p.parse_var_decl(item_start, is_var, 0u64)
         }
         _ => {
+            if p.at_using_decl(false) {
+                if p.lex.cur.kind is .KwAwait { p.bump() }
+                let (_, _, _) = p.parse_var_decl(item_start, false, 0u64)
+                return
+            }
             // Contextual top-level declarations: `async function`, `abstract class`, `declare ...`, `interface`, `type`, `enum`, `namespace`, `module`
             if p.is_contextual("async") {
                 let st = p.lex.save()
@@ -1128,7 +1232,7 @@ priv fn Parser.parse_var_decl(mut p: Parser, decl_start: u32, is_var: bool, dept
 /// Parse binding pattern (`id`, `{ a, b: c = d }`, `[a, ...rest]`), recording all bound identifiers
 /// into the current scope. Returns the identifier `Span` ONLY for a simple `BindingIdentifier`.
 priv fn Parser.parse_binding_pattern(mut p: Parser, hoisted: bool, depth: u64) -> Span {
-    if depth >= MAX_PARSE_DEPTH { return empty_span() }
+    if p.too_deep(depth) { return empty_span() }
     if p.lex.cur.kind is .LBrace {
         p.bump()
         while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
@@ -1313,7 +1417,7 @@ priv fn Parser.parse_params(mut p: Parser, depth: u64) {
 /// Rejects parenthesized object/array literals like `({ ...a, items: x.filter(({ id }) => ...) })`
 /// that contain non-pattern syntax (member expressions, calls, nested arrows) instead of skipping tokens.
 priv fn Parser.try_parse_binding_pattern_strict(mut p: Parser, hoisted: bool, depth: u64) -> bool {
-    if depth >= MAX_PARSE_DEPTH { return false }
+    if p.too_deep(depth) { return false }
     if p.lex.cur.kind is .LBrace {
         p.bump()
         while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
@@ -1402,7 +1506,7 @@ priv fn Parser.try_parse_binding_pattern_strict(mut p: Parser, hoisted: bool, de
 /// Returns `false` immediately if any element is not a valid parameter or lacks `,`/`)` separation,
 /// preventing parenthesized types/expressions like `((x: T) => R) | null` from matching as a single param list.
 priv fn Parser.try_parse_params_strict(mut p: Parser, depth: u64) -> bool {
-    if depth >= MAX_PARSE_DEPTH { return false }
+    if p.too_deep(depth) { return false }
     if !(p.lex.cur.kind is .LParen) { return false }
     p.bump()
     while !(p.lex.cur.kind is .RParen) && !(p.lex.cur.kind is .Eof) {
@@ -1514,7 +1618,7 @@ priv fn Parser.parse_class_decl(mut p: Parser, decl_start: u32, dec_spans: [Span
 }
 
 priv fn Parser.parse_class_body(mut p: Parser, depth: u64) {
-    if depth >= MAX_PARSE_DEPTH { p.skip_balanced_braces(); return }
+    if p.too_deep(depth) { p.skip_balanced_braces(); return }
     p.bump() // consume `{`
     while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
         let before: u32 = p.lex.cur.start
@@ -1790,7 +1894,7 @@ priv fn Parser.parse_ts_namespace_after_kw(mut p: Parser, depth: u64) {
 }
 
 priv fn Parser.parse_block_body(mut p: Parser, depth: u64) {
-    if depth >= MAX_PARSE_DEPTH { p.skip_balanced_braces(); return }
+    if p.too_deep(depth) { p.skip_balanced_braces(); return }
     p.bump() // consume `{`
     while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
         let before: u32 = p.lex.cur.start
@@ -1803,7 +1907,7 @@ priv fn Parser.parse_block_body(mut p: Parser, depth: u64) {
 }
 
 priv fn Parser.parse_statement(mut p: Parser, depth: u64) {
-    if depth >= MAX_PARSE_DEPTH { p.bump(); return }
+    if p.too_deep(depth) { p.bump(); return }
     match p.lex.cur.kind {
         .Semi => p.bump()
         .LBrace => {
@@ -1854,17 +1958,19 @@ priv fn Parser.parse_statement(mut p: Parser, depth: u64) {
             p.eat_semi()
         }
         .KwIf => {
-            p.bump()
-            if p.lex.cur.kind is .LParen {
+            // `else if` chains iterate, so a long one does not count as nesting
+            while p.lex.cur.kind is .KwIf {
                 p.bump()
-                let _ = p.parse_expr(0u64, depth + 1u64)
-                if p.lex.cur.kind is .RParen { p.bump() }
+                if p.lex.cur.kind is .LParen {
+                    p.bump()
+                    let _ = p.parse_expr(0u64, depth + 1u64)
+                    if p.lex.cur.kind is .RParen { p.bump() }
+                }
+                p.parse_statement(depth + 1u64)
+                if !(p.lex.cur.kind is .KwElse) { return }
+                p.bump()
             }
             p.parse_statement(depth + 1u64)
-            if p.lex.cur.kind is .KwElse {
-                p.bump()
-                p.parse_statement(depth + 1u64)
-            }
         }
         .KwWhile => {
             p.bump()
@@ -1895,9 +2001,12 @@ priv fn Parser.parse_statement(mut p: Parser, depth: u64) {
             if p.lex.cur.kind is .LParen {
                 p.bump()
                 if !(p.lex.cur.kind is .Semi) {
-                    if p.lex.cur.kind is .KwConst || p.lex.cur.kind is .KwLet || p.lex.cur.kind is .KwVar {
+                    if p.lex.cur.kind is .KwConst || p.lex.cur.kind is .KwLet || p.lex.cur.kind is .KwVar
+                        || p.at_using_decl(true)
+                    {
                         let vd_start: u32 = p.lex.cur.start
                         let is_var: bool = p.lex.cur.kind is .KwVar
+                        if p.lex.cur.kind is .KwAwait { p.bump() }
                         p.bump()
                         let d_start: u32 = p.lex.cur.start
                         let first_nm: Span = p.parse_binding_pattern(is_var, depth + 1u64)
@@ -2048,6 +2157,12 @@ priv fn Parser.parse_statement(mut p: Parser, depth: u64) {
             p.parse_statement(depth + 1u64)
         }
         _ => {
+            if p.at_using_decl(false) {
+                let decl_start: u32 = p.lex.cur.start
+                if p.lex.cur.kind is .KwAwait { p.bump() }
+                let (_, _, _) = p.parse_var_decl(decl_start, false, depth + 1u64)
+                return
+            }
             // Check contextual statements inside blocks: `async function`, `interface`, `type`, `enum`, labeled statement
             if p.is_contextual("async") {
                 let decl_start: u32 = p.lex.cur.start
@@ -2135,7 +2250,8 @@ priv fn binop_prec(k: TokenKind) -> u64 {
 }
 
 priv fn Parser.parse_expr(mut p: Parser, min_prec: u64, depth: u64) -> ExprInfo {
-    if depth >= MAX_PARSE_DEPTH { return expr_none() }
+    if p.too_deep(depth) { return expr_none() }
+    let in_true_branch: bool = p.lex.cur.start == p.true_branch_start
     let lhs: ExprInfo = p.parse_unary(depth + 1u64)
 
     loop {
@@ -2158,10 +2274,14 @@ priv fn Parser.parse_expr(mut p: Parser, min_prec: u64, depth: u64) -> ExprInfo 
 
         if k is .Question {
             p.bump()
+            p.true_branch_start = p.lex.cur.start
             let _ = p.parse_expr(0u64, depth + 1u64)
             if p.lex.cur.kind is .Colon {
                 p.bump()
-                let _ = p.parse_expr(2u64, depth + 1u64)
+                if in_true_branch { p.true_branch_start = p.lex.cur.start }
+                // Binds tighter than `?` and `=`: this loop continues `a ? b : c ? d : e` and
+                // `a ? b : c = d`, so a long chain does not count as nesting
+                let _ = p.parse_expr(4u64, depth + 1u64)
             }
             lhs = expr_none()
             continue
@@ -2180,7 +2300,7 @@ priv fn Parser.parse_expr(mut p: Parser, min_prec: u64, depth: u64) -> ExprInfo 
 }
 
 priv fn Parser.parse_unary(mut p: Parser, depth: u64) -> ExprInfo {
-    if depth >= MAX_PARSE_DEPTH { return expr_none() }
+    if p.too_deep(depth) { return expr_none() }
     match p.lex.cur.kind {
         .Plus | .Minus | .Bang | .Tilde | .PlusPlus | .MinusMinus
         | .KwTypeof | .KwVoid | .KwDelete | .KwAwait | .KwYield => {
@@ -2216,7 +2336,7 @@ priv fn Parser.parse_unary(mut p: Parser, depth: u64) -> ExprInfo {
 
 priv fn Parser.parse_postfix(mut p: Parser, initial: ExprInfo, depth: u64) -> ExprInfo {
     let cur: ExprInfo = initial
-    if depth >= MAX_PARSE_DEPTH { return cur }
+    if p.too_deep(depth) { return cur }
     loop {
         let k: TokenKind = p.lex.cur.kind
         if k is .Dot || (k is .QuestionDot) {
@@ -2284,6 +2404,9 @@ priv fn Parser.parse_postfix(mut p: Parser, initial: ExprInfo, depth: u64) -> Ex
         }
         // Speculative TS generic call `foo<A, B>(args)` or tagged template ``foo<A>`...` ``
         if p.is_ts && (k is .Lt) && !p.lex.cur.had_newline_before {
+            let lt_start: u32 = p.lex.cur.start
+            if p.is_known_failure(SPEC_TYPE_ARGS, lt_start, depth) { break }
+            let hits: u64 = p.depth_hits
             let cp = p.checkpoint()
             let ok: bool = p.try_parse_ts_type_args_strict(depth + 1u64)
             if ok && (p.lex.cur.kind is .LParen || (p.lex.cur.kind is .NoSubTemplate) || (p.lex.cur.kind is .TemplateHead)) {
@@ -2296,6 +2419,7 @@ priv fn Parser.parse_postfix(mut p: Parser, initial: ExprInfo, depth: u64) -> Ex
                 continue
             }
             p.rollback(cp)
+            p.record_failure(SPEC_TYPE_ARGS, lt_start, depth, hits)
         }
         break
     }
@@ -2319,7 +2443,7 @@ priv fn Parser.parse_call_args(mut p: Parser, depth: u64) {
 }
 
 priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
-    if depth >= MAX_PARSE_DEPTH { return expr_none() }
+    if p.too_deep(depth) { return expr_none() }
     let k: TokenKind = p.lex.cur.kind
 
     // Regex literal when `/` or `/=` starts an expression!
@@ -2367,6 +2491,7 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
         let decl_start: u32 = p.lex.cur.start
         let st = p.lex.save()
         p.bump()
+        if decl_start == p.true_branch_start { p.true_branch_start = p.lex.cur.start }
         if !p.lex.cur.had_newline_before {
             if p.lex.cur.kind is .KwFunction {
                 let (_, _) = p.parse_function_decl(decl_start, true, false, depth + 1u64)
@@ -2469,7 +2594,7 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
     // - In TS: generic arrow `<T>(x: T) => ...` or angle-bracket cast `<Type>expr` (non-JSX)
     // - In JSX/TSX: `<Tag ...>` or `<>...</>`
     if k is .Lt {
-        if p.is_ts {
+        if p.is_ts && (!p.is_jsx || p.at_jsx_generic_arrow()) {
             if p.try_parse_generic_arrow_fn(depth + 1u64) {
                 return expr_none()
             }
@@ -2496,69 +2621,67 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
 }
 
 priv fn Parser.parse_single_param_arrow(mut p: Parser, param_tok: Token, depth: u64) {
+    let in_true_branch: bool = param_tok.start == p.true_branch_start
     let prev_sc: u32 = p.push_scope(true)
     p.record_decl(param_tok, false)
     p.bump() // consume `=>`
+    p.parse_arrow_body(in_true_branch, depth)
+    p.pop_scope(prev_sc)
+}
+
+priv fn Parser.parse_arrow_body(mut p: Parser, in_true_branch: bool, depth: u64) {
     if p.lex.cur.kind is .LBrace {
         p.parse_block_body(depth + 1u64)
     } else {
+        if in_true_branch { p.true_branch_start = p.lex.cur.start }
         let _ = p.parse_expr(2u64, depth + 1u64)
     }
-    p.pop_scope(prev_sc)
+}
+
+/// Parse `[: Ret] => body` after an arrow function's parameters. Returns `false` when it is not one.
+/// As in TypeScript, `c ? (x) : y => z` has a return type only if another `:` follows the body.
+priv fn Parser.try_parse_arrow_tail(mut p: Parser, in_true_branch: bool, depth: u64) -> bool {
+    let has_ret: bool = p.is_ts && (p.lex.cur.kind is .Colon)
+    if has_ret {
+        p.bump()
+        p.parse_ts_return_type(depth + 1u64)
+    }
+    if !(p.lex.cur.kind is .Arrow) || p.lex.cur.had_newline_before { return false }
+    p.bump()
+    p.parse_arrow_body(in_true_branch, depth)
+    !(has_ret && in_true_branch) || (p.lex.cur.kind is .Colon)
 }
 
 priv fn Parser.try_parse_arrow_fn(mut p: Parser, depth: u64) -> bool {
     let start_off: u32 = p.lex.cur.start
-    if p.failed_arrow_starts.contains(start_off) {
-        return false
-    }
+    if p.is_known_failure(SPEC_ARROW, start_off, depth) { return false }
+    let in_true_branch: bool = start_off == p.true_branch_start
+    let hits: u64 = p.depth_hits
     let cp = p.checkpoint()
     let prev_sc: u32 = p.push_scope(true)
-    if !p.try_parse_params_strict(depth + 1u64) {
-        p.rollback(cp)
-        let _ = p.failed_arrow_starts.insert(start_off)
-        return false
-    }
-    if p.is_ts && (p.lex.cur.kind is .Colon) {
-        p.bump()
-        p.parse_ts_return_type(depth + 1u64)
-    }
-    if (p.lex.cur.kind is .Arrow) && !p.lex.cur.had_newline_before {
-        p.bump()
-        if p.lex.cur.kind is .LBrace {
-            p.parse_block_body(depth + 1u64)
-        } else {
-            let _ = p.parse_expr(2u64, depth + 1u64)
-        }
+    if p.try_parse_params_strict(depth + 1u64) && p.try_parse_arrow_tail(in_true_branch, depth) {
         p.pop_scope(prev_sc)
         return true
     }
     p.rollback(cp)
-    let _ = p.failed_arrow_starts.insert(start_off)
+    p.record_failure(SPEC_ARROW, start_off, depth, hits)
     false
 }
 
 priv fn Parser.try_parse_generic_arrow_fn(mut p: Parser, depth: u64) -> bool {
+    let start_off: u32 = p.lex.cur.start
+    if p.is_known_failure(SPEC_GENERIC_ARROW, start_off, depth) { return false }
+    let in_true_branch: bool = start_off == p.true_branch_start
+    let hits: u64 = p.depth_hits
     let cp = p.checkpoint()
     let prev_sc: u32 = p.push_scope(true)
     p.parse_ts_type_params(depth + 1u64)
-    if p.try_parse_params_strict(depth + 1u64) {
-        if p.lex.cur.kind is .Colon {
-            p.bump()
-            p.parse_ts_return_type(depth + 1u64)
-        }
-        if (p.lex.cur.kind is .Arrow) && !p.lex.cur.had_newline_before {
-            p.bump()
-            if p.lex.cur.kind is .LBrace {
-                p.parse_block_body(depth + 1u64)
-            } else {
-                let _ = p.parse_expr(2u64, depth + 1u64)
-            }
-            p.pop_scope(prev_sc)
-            return true
-        }
+    if p.try_parse_params_strict(depth + 1u64) && p.try_parse_arrow_tail(in_true_branch, depth) {
+        p.pop_scope(prev_sc)
+        return true
     }
     p.rollback(cp)
+    p.record_failure(SPEC_GENERIC_ARROW, start_off, depth, hits)
     false
 }
 
@@ -2586,7 +2709,7 @@ priv fn Parser.parse_template_literal(mut p: Parser, depth: u64) {
 }
 
 priv fn Parser.parse_object_literal(mut p: Parser, depth: u64) {
-    if depth >= MAX_PARSE_DEPTH { p.skip_balanced_braces(); return }
+    if p.too_deep(depth) { p.skip_balanced_braces(); return }
     p.bump() // consume `{`
     while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
         let before: u32 = p.lex.cur.start
@@ -2670,11 +2793,11 @@ priv fn Parser.parse_object_literal(mut p: Parser, depth: u64) {
 // =========================================================================
 
 priv fn Parser.parse_jsx_element(mut p: Parser, depth: u64) {
-    if depth >= MAX_PARSE_DEPTH { p.bump(); return }
+    if p.too_deep(depth) { p.bump(); return }
     p.bump() // consume `<`
 
     // Fragment `<> ... </>`
-    if p.lex.cur.kind is .Gt {
+    if p.at_jsx_gt() {
         p.parse_jsx_children(depth + 1u64)
         return
     }
@@ -2721,7 +2844,7 @@ priv fn Parser.parse_jsx_element(mut p: Parser, depth: u64) {
     }
 
     // Attributes
-    while !(p.lex.cur.kind is .Gt) && !(p.lex.cur.kind is .Slash) && !(p.lex.cur.kind is .Eof) {
+    while !p.at_jsx_gt() && !(p.lex.cur.kind is .Slash) && !(p.lex.cur.kind is .Eof) {
         let before: u32 = p.lex.cur.start
         if p.lex.cur.kind is .LBrace {
             // Spread `{...props}`
@@ -2740,6 +2863,7 @@ priv fn Parser.parse_jsx_element(mut p: Parser, depth: u64) {
             if p.lex.cur.kind is .Eq {
                 p.bump()
                 if p.lex.cur.kind is .StrLit {
+                    p.lex.relex_jsx_string()
                     p.bump()
                 } else if p.lex.cur.kind is .LBrace {
                     p.bump()
@@ -2758,12 +2882,12 @@ priv fn Parser.parse_jsx_element(mut p: Parser, depth: u64) {
     // Self-closing `/>`
     if p.lex.cur.kind is .Slash {
         p.bump()
-        if p.lex.cur.kind is .Gt { p.bump() }
+        if p.at_jsx_gt() { p.bump() }
         return
     }
 
     // Opening tag ends with `>`, parse children until matching `</...>`
-    if p.lex.cur.kind is .Gt {
+    if p.at_jsx_gt() {
         p.parse_jsx_children(depth + 1u64)
     }
 }
@@ -2791,10 +2915,10 @@ priv fn Parser.parse_jsx_children(mut p: Parser, depth: u64) {
             if p.lex.cur.kind is .Slash {
                 // Closing tag `</Tag>` or `</>`
                 p.bump()
-                while !(p.lex.cur.kind is .Gt) && !(p.lex.cur.kind is .Eof) {
+                while !p.at_jsx_gt() && !(p.lex.cur.kind is .Eof) {
                     p.bump()
                 }
-                if p.lex.cur.kind is .Gt { p.bump() }
+                if p.at_jsx_gt() { p.bump() }
                 return
             }
             p.lex.restore(st)
@@ -2916,7 +3040,7 @@ priv fn Parser.parse_ts_return_type(mut p: Parser, depth: u64) {
 }
 
 priv fn Parser.parse_type(mut p: Parser, depth: u64) {
-    if depth >= MAX_PARSE_DEPTH { return }
+    if p.too_deep(depth) { return }
     // Leading `|` or `&`
     if p.lex.cur.kind is .Pipe || (p.lex.cur.kind is .Amp) { p.bump() }
 
@@ -2933,6 +3057,11 @@ priv fn Parser.parse_type(mut p: Parser, depth: u64) {
         }
         p.pop_scope(prev_sc)
         return
+    }
+    if p.is_contextual("abstract") {
+        let st = p.lex.save()
+        p.lex.advance()
+        if !(p.lex.cur.kind is .KwNew) { p.lex.restore(st) }
     }
     if p.lex.cur.kind is .KwNew {
         p.bump()
@@ -2987,7 +3116,7 @@ priv fn Parser.parse_type(mut p: Parser, depth: u64) {
 }
 
 priv fn Parser.parse_type_primary(mut p: Parser, depth: u64) {
-    if depth >= MAX_PARSE_DEPTH { return }
+    if p.too_deep(depth) { return }
     let k: TokenKind = p.lex.cur.kind
 
     // `typeof x` / `typeof ns.prop` / `typeof import('mod')`
@@ -3028,12 +3157,16 @@ priv fn Parser.parse_type_primary(mut p: Parser, depth: u64) {
             p.bump()
         }
         if p.lex.cur.kind is .KwExtends {
-            let st = p.lex.save()
+            let ext_start: u32 = p.lex.cur.start
+            if p.is_known_failure(SPEC_INFER_CONSTRAINT, ext_start, depth) { return }
+            let hits: u64 = p.depth_hits
+            let cp = p.checkpoint()
             p.bump()
             p.parse_type_primary(depth + 1u64)
             if p.lex.cur.kind is .Question {
                 // Actually outer conditional type, keep outer handling
-                p.lex.restore(st)
+                p.rollback(cp)
+                p.record_failure(SPEC_INFER_CONSTRAINT, ext_start, depth, hits)
             }
         }
         return
@@ -3041,15 +3174,20 @@ priv fn Parser.parse_type_primary(mut p: Parser, depth: u64) {
 
     // Parenthesized type `(T)` OR function type `(a: A) => B`
     if k is .LParen {
-        let cp = p.checkpoint()
-        let prev_sc: u32 = p.push_scope(false)
-        if p.try_parse_params_strict(depth + 1u64) && (p.lex.cur.kind is .Arrow) {
-            p.bump()
-            p.parse_ts_return_type(depth + 1u64)
-            p.pop_scope(prev_sc)
-            return
+        let paren_start: u32 = p.lex.cur.start
+        if !p.is_known_failure(SPEC_FN_TYPE, paren_start, depth) {
+            let hits: u64 = p.depth_hits
+            let cp = p.checkpoint()
+            let prev_sc: u32 = p.push_scope(false)
+            if p.try_parse_params_strict(depth + 1u64) && (p.lex.cur.kind is .Arrow) {
+                p.bump()
+                p.parse_ts_return_type(depth + 1u64)
+                p.pop_scope(prev_sc)
+                return
+            }
+            p.rollback(cp)
+            p.record_failure(SPEC_FN_TYPE, paren_start, depth, hits)
         }
-        p.rollback(cp)
         p.bump()
         if !(p.lex.cur.kind is .RParen) {
             p.parse_type(depth + 1u64)
@@ -3181,7 +3319,7 @@ priv fn Parser.parse_ts_import_type(mut p: Parser, depth: u64) {
 }
 
 priv fn Parser.parse_ts_type_literal(mut p: Parser, depth: u64) {
-    if depth >= MAX_PARSE_DEPTH { p.skip_balanced_braces(); return }
+    if p.too_deep(depth) { p.skip_balanced_braces(); return }
     p.bump() // consume `{`
     while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
         let before: u32 = p.lex.cur.start
@@ -3204,7 +3342,7 @@ priv fn Parser.parse_ts_type_literal(mut p: Parser, depth: u64) {
         if p.lex.cur.kind is .LBracket {
             let prev_sc: u32 = p.push_scope(false)
             p.bump()
-            if p.lex.is_ident_like() {
+            if p.at_type_key_binding() {
                 p.record_decl(p.lex.cur, false)
                 p.bump()
                 if p.lex.cur.kind is .KwIn {

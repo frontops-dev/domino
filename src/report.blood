@@ -76,6 +76,27 @@ priv fn sanitize_node_id(name: str) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => name.clone() }
 }
 
+/// Graph node id per project name: readable, and distinct even when two names sanitize alike
+/// (`a-b` and `a/b`).
+pub fn assign_node_ids(names: [str]) -> Map<str, str> {
+    let ids: Map<str, str> = Map.with_capacity(names.len())
+    let used: Set<str> = Set.with_capacity(names.len())
+    let i: u64 = 0u64
+    while i < names.len() {
+        let base: str = sanitize_node_id(names[i])
+        let candidate: str = base.clone()
+        let suffix: u64 = 2u64
+        while used.contains(candidate) {
+            candidate = "${base}_${suffix}"
+            suffix += 1u64
+        }
+        let _ = used.insert(candidate.clone())
+        ids.insert(names[i].clone(), move candidate)
+        i += 1u64
+    }
+    ids
+}
+
 priv fn write_cause_json(mut w: std.json.Writer, c: AffectCause) {
     w.begin_object()
     match c {
@@ -241,12 +262,18 @@ priv fn generate_cytoscape_graph(report: AffectedReport) -> str {
     let out = std.bytes.Bytes.with_capacity(1024u64)
     out.push_str("{ nodes: [")
 
-    let node_ids: Set<str> = Set.new()
+    let names: Vec<str> = Vec.with_capacity(report.projects.len())
+    let nk: u64 = 0u64
+    while nk < report.projects.len() {
+        names.push(report.projects[nk].name.clone())
+        nk += 1u64
+    }
+    let node_ids: Map<str, str> = assign_node_ids(names.view_of())
     let ni: u64 = 0u64
     while ni < report.projects.len() {
         let pname: str = report.projects[ni].name
         let ntype: str = if direct_changes.contains(pname) { "direct" } else { "affected" }
-        let nid: str = sanitize_node_id(pname)
+        let nid: str = node_ids.get_cloned(pname) ?? ""
         if ni > 0u64 { out.push_str(", ") }
         out.push_str("{ data: { id: ")
         out.push_str(js_str(nid))
@@ -255,7 +282,6 @@ priv fn generate_cytoscape_graph(report: AffectedReport) -> str {
         out.push_str(", type: ")
         out.push_str(js_str(ntype))
         out.push_str(" } }")
-        let _ = node_ids.insert(move nid)
         ni += 1u64
     }
 
@@ -273,9 +299,9 @@ priv fn generate_cytoscape_graph(report: AffectedReport) -> str {
         if nul_pos < ek.len() {
             let src_name: str = ek[0u64..nul_pos].clone()
             let tgt_name: str = ek[nul_pos + 1u64..ek.len()].clone()
-            let sid: str = sanitize_node_id(src_name)
-            let tid: str = sanitize_node_id(tgt_name)
-            if node_ids.contains(sid) && node_ids.contains(tid) {
+            if node_ids.contains(src_name) && node_ids.contains(tgt_name) {
+                let sid: str = node_ids.get_cloned(src_name) ?? ""
+                let tid: str = node_ids.get_cloned(tgt_name) ?? ""
                 let imp_cnt: u64 = edge_imports.get_cloned(ek) ?? 0u64
                 let impl_cnt: u64 = edge_implicits.get_cloned(ek) ?? 0u64
                 if impl_cnt > 0u64 {
@@ -580,10 +606,18 @@ priv fn generate_details_html(report: AffectedReport) -> str {
         out.push_str("<details class=\"global-only-group\"><summary><strong>${gcount}</strong> projects globally invalidated${group_label}</summary><div class=\"global-only-inner\">")
         let gk: u64 = 0u64
         while gk < global_only_idxs.len() {
-            let pname: str = report.projects[global_only_idxs[gk]].name
-            out.push_str("<span class=\"global-only-pill\">")
-            out.push_str(html_escape(pname))
-            out.push_str("</span>")
+            let project: view AffectedProjectInfo = report.projects[global_only_idxs[gk]]
+            let cnt: u64 = project.causes.len()
+            let cplural: str = if cnt == 1u64 { "" } else { "s" }
+            out.push_str("<div class=\"project-card\" data-filter-type=\"affected\"><details><summary><div class=\"project-name\"><span>")
+            out.push_str(html_escape(project.name))
+            out.push_str("</span></div><div class=\"badge-container\"><span class=\"affect-badge\">Global only</span><span class=\"affect-badge\">${cnt} cause${cplural}</span></div></summary><div class=\"cause-list-container\"><ul class=\"cause-list\">")
+            let cg: u64 = 0u64
+            while cg < cnt {
+                push_cause_html(mut out, project.causes[cg])
+                cg += 1u64
+            }
+            out.push_str("</ul></div></details></div>")
             gk += 1u64
         }
         out.push_str("</div></details>")
@@ -614,7 +648,7 @@ pub fn render_html_report(report: AffectedReport) -> str {
     out.push_str("<script>\nconst graphData = ")
     out.push_str(graph)
     out.push_str(";\nlet cy;\nfunction initGraph() {\n  if (typeof cytoscape === 'undefined') { return setTimeout(initGraph, 100); }\n  if (typeof cytoscapeDagre !== 'undefined') { cytoscape.use(cytoscapeDagre); }\n  cy = cytoscape({\n    container: document.getElementById('cy'),\n    elements: graphData,\n    style: [\n      { selector: 'node', style: { 'background-color': '#21262d', 'label': 'data(label)', 'color': '#e6edf3', 'text-valign': 'center', 'text-halign': 'center', 'font-size': '12px', 'padding': '12px', 'shape': 'roundrectangle', 'width': 'label', 'height': 'label' } },\n      { selector: 'node[type=\"direct\"]', style: { 'background-color': '#F26F0D', 'border-width': '3px', 'border-color': '#c25608' } },\n      { selector: 'node[type=\"affected\"]', style: { 'background-color': '#79c0ff', 'border-width': '2px', 'border-color': '#388bfd', 'color': '#0d1117' } },\n      { selector: 'edge', style: { 'width': 1.5, 'line-color': '#30363d', 'target-arrow-color': '#30363d', 'target-arrow-shape': 'triangle', 'curve-style': 'bezier', 'label': 'data(label)', 'font-size': '10px', 'color': '#8b949e' } },\n      { selector: 'edge[type=\"implicit\"]', style: { 'line-style': 'dashed', 'line-color': '#e3b341', 'target-arrow-color': '#e3b341' } }\n    ],\n    layout: { name: 'breadthfirst', directed: true, spacingFactor: 1.5, animate: false, fit: true, padding: 30 }\n  });\n  cy.fit(50);\n}\nif (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', initGraph); } else { initGraph(); }\n</script>\n")
-    out.push_str("<style>\nbody { background: #0d1117; color: #e6edf3; font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 24px; }\n.container { max-width: 1200px; margin: 0 auto; }\n#cy { width: 100%; height: 480px; background: #161b22; border: 1px solid #30363d; border-radius: 8px; margin: 16px 0; }\n.summary { display: flex; gap: 16px; flex-wrap: wrap; margin: 16px 0; }\n.stat { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 14px 20px; }\n.global-banner { background: rgba(227, 179, 65, 0.1); border: 1px solid #e3b341; border-radius: 8px; padding: 16px; margin: 16px 0; }\n.project-card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; margin: 8px 0; padding: 12px 16px; }\n.project-card summary { display: flex; justify-content: space-between; cursor: pointer; font-weight: 600; }\n.affect-badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #21262d; margin-left: 6px; }\n.badge-direct { background: #F26F0D; color: #fff; }\n.badge-affected { background: #79c0ff; color: #0d1117; }\n.badge-both { background: #d2a8ff; color: #0d1117; }\n.cause-list { list-style: none; padding: 8px 0 0 0; margin: 0; }\n.cause-item { padding: 8px 0; border-top: 1px solid #21262d; }\n.cause-type { font-size: 11px; font-weight: 600; text-transform: uppercase; padding: 2px 6px; border-radius: 4px; background: #21262d; }\n.code-path, .symbol { font-family: ui-monospace, monospace; font-size: 13px; color: #79c0ff; }\n.global-only-group { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px 16px; margin-top: 16px; }\n.global-only-pill { display: inline-block; background: #21262d; border-radius: 999px; padding: 3px 10px; margin: 4px; font-size: 12px; }\n</style>\n</head>\n<body>\n<div class=\"container\">\n<header><h1>domino &middot; Affected Projects Report</h1><small>v")
+    out.push_str("<style>\nbody { background: #0d1117; color: #e6edf3; font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 24px; }\n.container { max-width: 1200px; margin: 0 auto; }\n#cy { width: 100%; height: 480px; background: #161b22; border: 1px solid #30363d; border-radius: 8px; margin: 16px 0; }\n.summary { display: flex; gap: 16px; flex-wrap: wrap; margin: 16px 0; }\n.stat { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 14px 20px; }\n.global-banner { background: rgba(227, 179, 65, 0.1); border: 1px solid #e3b341; border-radius: 8px; padding: 16px; margin: 16px 0; }\n.project-card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; margin: 8px 0; padding: 12px 16px; }\n.project-card summary { display: flex; justify-content: space-between; cursor: pointer; font-weight: 600; }\n.affect-badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #21262d; margin-left: 6px; }\n.badge-direct { background: #F26F0D; color: #fff; }\n.badge-affected { background: #79c0ff; color: #0d1117; }\n.badge-both { background: #d2a8ff; color: #0d1117; }\n.cause-list { list-style: none; padding: 8px 0 0 0; margin: 0; }\n.cause-item { padding: 8px 0; border-top: 1px solid #21262d; }\n.cause-type { font-size: 11px; font-weight: 600; text-transform: uppercase; padding: 2px 6px; border-radius: 4px; background: #21262d; }\n.code-path, .symbol { font-family: ui-monospace, monospace; font-size: 13px; color: #79c0ff; }\n.global-only-group { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px 16px; margin-top: 16px; }\n</style>\n</head>\n<body>\n<div class=\"container\">\n<header><h1>domino &middot; Affected Projects Report</h1><small>v")
     out.push_str(html_escape(report.version))
     out.push_str("</small></header>\n")
     out.push_str(global_banner)

@@ -1,0 +1,26 @@
+namespace domino.semantic
+
+priv fn count_asset_matches(line: str) -> u64 {
+    let q = AssetSearchQuery {
+        src_dir: "/repo/src",
+        src_rel: "src/app.ts",
+        file_name: "app.html",
+        asset_norm_abs: "/repo/src/app.html",
+    }
+    search_asset_in_content(q, line).len()
+}
+
+test "asset paths match only between equal quotes" {
+    assert count_asset_matches("templateUrl: './app.html',") == 1u64
+    assert count_asset_matches("load(\"./app.html\")") == 1u64
+    assert count_asset_matches("/* don't */ load(\"./app.html\")") == 1u64
+    assert count_asset_matches("const css = `url('./app.html')`") == 1u64
+    assert count_asset_matches("load('./app.html\")") == 0u64
+    assert count_asset_matches("load('./other/app.html')") == 0u64
+}
+
+test "deleted lines map to the enclosing base symbol" {
+    let src: str = "export const a = 1;\nexport function gone() {\n  return a;\n}\n"
+    let deleted: Vec<u64> = [3u64]
+    assert find_deleted_symbols("lib.ts", src, deleted.view_of()) == ["gone"]
+}

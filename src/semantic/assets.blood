@@ -83,6 +83,8 @@ priv fn is_asset_quote(b: u8) -> bool {
 }
 
 /// Scan lines of `content` for quoted strings ending in `q.file_name` whose resolved path equals `q.asset_norm_abs`.
+/// A string ends at the quote that opened it. Every quote is tried as an opener, so a stray one (the
+/// apostrophe of `don't` in a comment or JSX text) cannot hide a later path on the same line.
 priv fn search_asset_in_content(q: AssetSearchQuery, content: str) -> Vec<domino.AssetReference> {
     let out: Vec<domino.AssetReference> = []
     let lines: Vec<str> = content.lines()
@@ -95,10 +97,11 @@ priv fn search_asset_in_content(q: AssetSearchQuery, content: str) -> Vec<domino
             let n: u64 = line.len()
             let p: u64 = 0u64
             while p < n {
-                if is_asset_quote(line.byte(p)) {
+                let quote: u8 = line.byte(p)
+                if is_asset_quote(quote) {
                     let q_start: u64 = p + 1u64
                     let k: u64 = q_start
-                    while k < n && !is_asset_quote(line.byte(k)) {
+                    while k < n && line.byte(k) != quote {
                         k += 1u64
                     }
                     if k < n && k >= q_start + fname_len {
@@ -115,10 +118,8 @@ priv fn search_asset_in_content(q: AssetSearchQuery, content: str) -> Vec<domino
                             }
                         }
                     }
-                    p = if k < n { k + 1u64 } else { n }
-                } else {
-                    p += 1u64
                 }
+                p += 1u64
             }
         }
         ln += 1u64

@@ -251,20 +251,36 @@ pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 
-/// Glob match where `*`, `?`, `[...]` can cross `/` (matches Rust `glob::Pattern` with `require_literal_separator: false`).
-pub fn glob_match_cross_sep(pat: str, text: str) -> bool {
-    if !pat.contains("**/") {
+/// Position of the first `**/` at or after `from` that starts a path segment.
+priv fn find_globstar_dir(pat: str, from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i + 3u64 <= pat.len() {
+        let starts_segment: bool = i == 0u64 || pat.byte(i - 1u64) == 47u8
+        if starts_segment && pat.byte(i) == 42u8 && pat.byte(i + 1u64) == 42u8 && pat.byte(i + 2u64) == 47u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Flat match that also lets every `**/` from `from` on stand for zero directories, which the
+/// flat matcher alone cannot express (`a/**/b` must match `a/b`).
+priv fn glob_match_flat_from(pat: str, from: u64, text: str) -> bool {
+    let .Some(at) = find_globstar_dir(pat, from) else {
         let opts = walk.GlobOptions { case_insensitive: false, cross_separator: true }
         return walk.glob_at_bytes_with(pat, text, opts)
     }
-    let opts_cross = walk.GlobOptions { case_insensitive: false, cross_separator: true }
-    if walk.glob_at_bytes_with(pat, text, opts_cross) { return true }
-    let opts_seg = walk.GlobOptions { case_insensitive: false, cross_separator: false }
-    if walk.glob_at_bytes_with(pat, text, opts_seg) { return true }
-    if pat.starts_with("**/") {
-        return glob_match_cross_sep(pat[3u64..pat.len()], text)
-    }
-    false
+    if glob_match_flat_from(pat, at + 3u64, text) { return true }
+    let head: str = pat[0u64..at].clone()
+    let tail: str = pat[at + 3u64..pat.len()].clone()
+    glob_match_flat_from("${head}${tail}", at, text)
+}
+
+/// Glob match where `*`, `?`, `[...]` can cross `/` (matches Rust `glob::Pattern` with `require_literal_separator: false`).
+pub fn glob_match_cross_sep(pat: str, text: str) -> bool {
+    if glob_match_flat_from(pat, 0u64, text) { return true }
+    pat.contains("**/") && glob_match_literal_sep(pat, text)
 }
 
 /// Glob match where `*` stays within `/` segments, `**` spans segments, and `{a,b}` expands.

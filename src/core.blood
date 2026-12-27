@@ -65,7 +65,7 @@ priv fn record_direct_change_causes(
 pub fn find_affected(
     move config: TrueAffectedConfig,
     mut prof: Profiler,
-) -> AffectedResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { DominoError } {
+) -> AffectedResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.Log, std.tasks.Tasks } fails { DominoError } {
     find_affected_internal(move config, mut prof, false)?
 }
 
@@ -73,15 +73,41 @@ pub fn find_affected(
 pub fn find_affected_with_report(
     move config: TrueAffectedConfig,
     mut prof: Profiler,
-) -> AffectedResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { DominoError } {
+) -> AffectedResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.Log, std.tasks.Tasks } fails { DominoError } {
     find_affected_internal(move config, mut prof, true)?
+}
+
+/// Warn about inputs the analysis skips without failing: each one can hide affected projects.
+priv fn warn_skipped_inputs(cwd: str, projects: [Project]) needs { std.sys.Fs, std.Log } {
+    if !std.Log.enabled(std.log.Level.Warn, "") { return }
+    let tsconfig_path: str = path_join(cwd, domino.oxc.ROOT_TSCONFIG_FILE)
+    if path_exists(tsconfig_path) {
+        let content_opt: Option<str> = try { .Some(std.sys.Fs.read_text(tsconfig_path)?) } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        let readable: bool = match content_opt {
+            .Some(content) => parse_jsonc(content).is_some()
+            .None => false
+        }
+        if !readable {
+            std.Log.warn("Failed to read ${tsconfig_path}, imports through its path aliases are not traced")
+        }
+    }
+    let i: u64 = 0u64
+    while i < projects.len() {
+        if !path_exists(path_join(cwd, projects[i].source_root)) {
+            std.Log.warn("Source root does not exist: ${projects[i].source_root} (project ${projects[i].name})")
+        }
+        i += 1u64
+    }
 }
 
 priv fn find_affected_internal(
     move config: TrueAffectedConfig,
     mut prof: Profiler,
     generate_report: bool,
-) -> AffectedResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { DominoError } {
+) -> AffectedResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.Log, std.tasks.Tasks } fails { DominoError } {
     let cwd: str = canonical_workspace_root(config.cwd)?
     let run_started_at_unix_secs: i64 = std.sys.Clock.wall().ns / 1000000000i64
 
@@ -89,7 +115,10 @@ priv fn find_affected_internal(
     let (raw_changed_files, merge_base) = get_changed_files(cwd, config.base, config.head)?
     let total_changed_files: u64 = raw_changed_files.len()
 
+    std.Log.debug("Base: ${config.base}, merge base: ${merge_base}")
+    std.Log.debug("Found ${total_changed_files} changed files in ${config.projects.len()} projects")
     if raw_changed_files.is_empty() {
+        std.Log.warn("No changed files found in diff against ${config.base}")
         return AffectedResult {
             affected_projects: [],
             report: .None,
@@ -200,6 +229,9 @@ priv fn find_affected_internal(
         mut prof,
     )
 
+    std.Log.debug("Analyzed ${analyzer.files.len()} files")
+    warn_skipped_inputs(cwd, config.projects.view_of())
+
     // Step 4: Initialize reference finder
     let reference_finder: domino.semantic.ReferenceFinder = domino.semantic.ReferenceFinder.new(cwd)
 
@@ -235,6 +267,8 @@ priv fn find_affected_internal(
         }
         ci += 1u64
     }
+
+    std.Log.debug("Partitioned files: ${source_files.len()} source, ${asset_files.len()} assets")
 
     let shared_visited: Set<str> = Set.new()
 
@@ -280,7 +314,10 @@ priv fn find_affected_internal(
             let base_opt: Option<str> = try {
                 get_file_at_revision(cwd, merge_base, file_path)?
             } catch {
-                DominoError { .. } => .None
+                DominoError { message } => {
+                    std.Log.warn("Failed to read ${file_path} at the base revision, its deleted symbols are not traced: ${message}")
+                    .None
+                }
             }
             match base_opt {
                 .Some(base_src) => domino.semantic.find_deleted_symbols(file_path, base_src, cf.deleted_lines.view_of())
@@ -369,7 +406,10 @@ priv fn find_affected_internal(
                     )?
                     true
                 } catch {
-                    DominoError { .. } => false
+                    DominoError { message } => {
+                        std.Log.warn("Error processing symbol '${sym_items[ui]}' in ${file_path}: ${message}")
+                        false
+                    }
                 }
                 if !ok {
                     file_had_error = true
@@ -509,9 +549,13 @@ priv fn find_affected_internal(
                 let deps_opt: Option<Set<str>> = try {
                     .Some(find_affected_dependencies(cwd, merge_base, pm)?)
                 } catch {
-                    DominoError { .. } => .None
+                    DominoError { message } => {
+                        std.Log.warn("Lockfile analysis failed, dependency changes are not traced: ${message}")
+                        .None
+                    }
                 }
                 if deps_opt is .Some(affected_deps) {
+                    std.Log.debug("Found ${affected_deps.len()} affected direct dependencies")
                     if !affected_deps.is_empty() {
                         state.visited = Set.new()
                         let empty_completed: Set<str> = Set.new()
@@ -919,6 +963,7 @@ priv fn find_affected_internal(
     }
 
     prof.print_report()
+    std.Log.debug("Found ${affected_projects.len()} affected projects")
 
     AffectedResult {
         affected_projects: move affected_projects,

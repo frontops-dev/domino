@@ -111,13 +111,15 @@ priv fn collect_all_project_files(
     if roots.is_empty() { return }
 
     let opts: walk.Options = walk.Options.new(roots)
-    opts.hidden = false
+    // Hidden source files (`.eslintrc.js`) are analyzed; only hidden directories are pruned
+    opts.hidden = true
     opts.enter_git = false
     opts.gitignore = walk.GitIgnorePolicy.Never
     opts.no_ignore = true
     opts.excludes.push(walk.Glob.parse("node_modules/"))
     opts.excludes.push(walk.Glob.parse("dist/"))
     opts.excludes.push(walk.Glob.parse("build/"))
+    opts.excludes.push(walk.Glob.parse(".*/"))
 
     let seen_abs: Set<str> = Set.new()
     let walker = walk.Walk.new(opts)
@@ -198,6 +200,7 @@ pub fn WorkspaceAnalyzer.new(
         let exps: Vec<domino.Export> = parsed.exports
         let compact: domino.oxc.ParsedFile = domino.oxc.ParsedFile {
             source: raw.source,
+            lines: parsed.lines,
             imports: [],
             exports: [],
             symbol_nodes: parsed.symbol_nodes,
@@ -413,11 +416,10 @@ pub fn WorkspaceAnalyzer.find_local_references(
     }
     let offsets: Vec<u32> = parsed.find_local_ref_offsets(symbol_name)
     if offsets.is_empty() { return [] }
-    let lines: domino.LineIndex = domino.LineIndex.new(parsed.source)
     let refs: Vec<domino.Reference> = Vec.with_capacity(offsets.len())
     let i: u64 = 0u64
     while i < offsets.len() {
-        let (line, col) = lines.offset_to_line_col(parsed.source, offsets[i].to_u64())
+        let (line, col) = parsed.lines.offset_to_line_col(parsed.source, offsets[i].to_u64())
         refs.push(domino.Reference {
             file_path: file_path.clone(),
             line: line,
@@ -440,11 +442,10 @@ pub fn WorkspaceAnalyzer.find_namespace_member_access(
     }
     let offsets: Vec<u32> = parsed.find_member_access_offsets(namespace_name, property_name)
     if offsets.is_empty() { return [] }
-    let lines: domino.LineIndex = domino.LineIndex.new(parsed.source)
     let refs: Vec<domino.Reference> = Vec.with_capacity(offsets.len())
     let i: u64 = 0u64
     while i < offsets.len() {
-        let (line, col) = lines.offset_to_line_col(parsed.source, offsets[i].to_u64())
+        let (line, col) = parsed.lines.offset_to_line_col(parsed.source, offsets[i].to_u64())
         refs.push(domino.Reference {
             file_path: file_path.clone(),
             line: line,
@@ -467,8 +468,7 @@ pub fn WorkspaceAnalyzer.find_node_at_line(
     let .Some(parsed) = a.files.get_view(file_path) else {
         fail domino.DominoError { message: "File not found: ${file_path}" }
     }
-    let lines: domino.LineIndex = domino.LineIndex.new(parsed.source)
-    let result: Vec<str> = parsed.find_top_level_symbols(lines, line, column)
+    let result: Vec<str> = parsed.find_top_level_symbols(parsed.lines, line, column)
     if prof.enabled {
         prof.record_symbol_extraction(prof.now_ns() - t0)
     }
@@ -480,11 +480,10 @@ pub fn find_deleted_symbols(file_path: str, base_source: str, deleted_lines: [u6
     if deleted_lines.is_empty() { return [] }
     let cleaned: str = domino.strip_bom(base_source)
     let parsed: domino.oxc.ParsedFile = domino.oxc.parse_file(file_path, cleaned)
-    let lines: domino.LineIndex = domino.LineIndex.new(parsed.source)
     let symbols: Vec<str> = []
     let i: u64 = 0u64
     while i < deleted_lines.len() {
-        let names: Vec<str> = parsed.find_top_level_symbols(lines, deleted_lines[i], 0u64)
+        let names: Vec<str> = parsed.find_top_level_symbols(parsed.lines, deleted_lines[i], 0u64)
         let j: u64 = 0u64
         while j < names.len() {
             if !symbols.contains(names[j]) {
@@ -529,13 +528,12 @@ pub fn WorkspaceAnalyzer.find_exported_symbols_using(
     let offsets: Vec<u32> = parsed.find_local_ref_offsets(local_symbol)
     if offsets.is_empty() { return exported_symbols }
 
-    // Build LineIndex once for this file and map all reference offsets to enclosing containers
-    let lines: domino.LineIndex = domino.LineIndex.new(parsed.source)
+    // Map all reference offsets to enclosing containers
     let containers: Set<str> = Set.new()
     let i: u64 = 0u64
     while i < offsets.len() {
-        let (line, col) = lines.offset_to_line_col(parsed.source, offsets[i].to_u64())
-        let c_names: Vec<str> = parsed.find_top_level_symbols(lines, line, col)
+        let (line, col) = parsed.lines.offset_to_line_col(parsed.source, offsets[i].to_u64())
+        let c_names: Vec<str> = parsed.find_top_level_symbols(parsed.lines, line, col)
         let j: u64 = 0u64
         while j < c_names.len() {
             let _ = containers.insert(c_names[j].clone())

@@ -1072,11 +1072,24 @@ priv fn read_if_small(path: str) -> Option<str> needs { std.sys.Fs } {
 priv fn extract_workspace_patterns_from_pkg_json(pkg_json: str) -> Vec<str> {
     let .Some(parsed) = parse_json(pkg_json) else { return [] }
     let .Some(ws) = parsed.get_view("workspaces") else { return [] }
-    if json_str_list(ws) is .Some(list) { return list }
+    if json_str_list(ws) is .Some(list) { return normalize_workspace_patterns(list) }
     if ws.get_view("packages") is .Some(pkgs) {
-        if json_str_list(pkgs) is .Some(list) { return list }
+        if json_str_list(pkgs) is .Some(list) { return normalize_workspace_patterns(list) }
     }
     []
+}
+
+/// `./packages/*` and `packages/*/` name the same directories as `packages/*`.
+pub fn normalize_workspace_patterns(patterns: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(patterns.len())
+    let i: u64 = 0u64
+    while i < patterns.len() {
+        let pat: str = patterns[i]
+        let start: u64 = if pat.starts_with("./") { 2u64 } else { 0u64 }
+        out.push(trim_trailing_slash(pat[start..pat.len()]))
+        i += 1u64
+    }
+    out
 }
 
 priv fn collect_workspace_pkg_jsons(cwd: str) -> Vec<str> needs { std.sys.Fs } {

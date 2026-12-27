@@ -230,3 +230,182 @@ test "validate_git_ref rejects flag injection and control characters" {
     assert(rejected_count == bad_refs.len())
 }
 
+test "has_known_prefix matches whole path segments only" {
+    let prefixes: Set<str> = Set.new()
+    let _ = prefixes.insert("@acme")
+    let _ = prefixes.insert("@")
+    let _ = prefixes.insert("my-lib")
+    let _ = prefixes.insert("@org/deep/pkg")
+    assert(domino.oxc.has_known_prefix("@acme/ui", prefixes))
+    assert(domino.oxc.has_known_prefix("@/ui/src/index", prefixes))
+    assert(domino.oxc.has_known_prefix("my-lib", prefixes))
+    assert(domino.oxc.has_known_prefix("my-lib/sub/path", prefixes))
+    assert(domino.oxc.has_known_prefix("@org/deep/pkg/x", prefixes))
+    assert(!domino.oxc.has_known_prefix("my-library", prefixes))
+    assert(!domino.oxc.has_known_prefix("@acme-other/ui", prefixes))
+    assert(!domino.oxc.has_known_prefix("@org/deep", prefixes))
+    assert(!domino.oxc.has_known_prefix("react", prefixes))
+}
+
+test "specifier_is_directory only accepts specifiers that cannot name a file" {
+    assert(domino.oxc.specifier_is_directory("."))
+    assert(domino.oxc.specifier_is_directory("./utils/"))
+    assert(!domino.oxc.specifier_is_directory("./utils"))
+    assert(!domino.oxc.specifier_is_directory("@acme/ui"))
+}
+
+test "substitute_config_dir replaces only a leading variable" {
+    let target: str = "$${configDir}/libs/ui/src/*"
+    assert(domino.oxc.substitute_config_dir(target, "/repo") == "/repo/libs/ui/src/*")
+    assert(domino.oxc.substitute_config_dir("libs/ui/src/*", "/repo") == "libs/ui/src/*")
+}
+
+test "glob_match_cross_sep lets globstar directories match nothing" {
+    assert(glob_match_cross_sep("a/**/b.ts", "a/b.ts"))
+    assert(glob_match_cross_sep("a/**/b.ts", "a/x/y/b.ts"))
+    assert(glob_match_cross_sep("**/*.spec.ts", "x.spec.ts"))
+    assert(glob_match_cross_sep("a/**/m/**/b.ts", "a/m/b.ts"))
+    assert(glob_match_cross_sep("src/*.ts", "src/deep/x.ts"))
+    assert(!glob_match_cross_sep("a/**/b.ts", "a/c.ts"))
+    assert(!glob_match_cross_sep("src/*.ts", "lib/x.ts"))
+}
+
+test "normalize_workspace_patterns drops a leading ./ and a trailing slash" {
+    let out: Vec<str> = normalize_workspace_patterns(["./packages/*", "apps/*", "tools/"])
+    assert(out.len() == 3u64)
+    assert(out[0u64] == "packages/*")
+    assert(out[1u64] == "apps/*")
+    assert(out[2u64] == "tools")
+}
+
+test "path_excluded applies a directory rule to the files below it" {
+    let globs: Vec<walk.Glob> = []
+    globs.push(walk.Glob.parse("generated/"))
+    globs.push(walk.Glob.parse("*.tmp.json"))
+    assert(domino.workspace.path_excluded(globs, "generated/lib/project.json"))
+    assert(domino.workspace.path_excluded(globs, "lib/x.tmp.json"))
+    assert(!domino.workspace.path_excluded(globs, "lib/project.json"))
+    assert(!domino.workspace.path_excluded(globs, "lib/generated"))
+}
+
+test "assign_node_ids keeps names distinct when they sanitize alike" {
+    let names: Vec<str> = ["my-app", "my/app", "my_app", "other"]
+    let ids: Map<str, str> = assign_node_ids(names.view_of())
+    assert((ids.get_cloned("my-app") ?? "") == "my_app")
+    assert((ids.get_cloned("my/app") ?? "") == "my_app_2")
+    assert((ids.get_cloned("my_app") ?? "") == "my_app_3")
+    assert((ids.get_cloned("other") ?? "") == "other")
+}
+
+test "HTML report tags globally invalidated projects with the global pill" {
+    let report = AffectedReport {
+        projects: [AffectedProjectInfo {
+            name: "lib-a",
+            causes: [AffectCause.GlobalInvalidation { file: "babel.config.json", named_input: "sharedGlobals" }],
+        }],
+        global_triggers: [],
+        totals: ReportTotals { globally_invalidated: 1u64, semantically_affected: 0u64, overlap: 0u64, changed_files: 1u64 },
+        version: VERSION,
+        run_started_at_unix_secs: 1700000000i64,
+    }
+    let html: str = render_html_report(report)
+    assert(html.contains("<span class=\"cause-type global\">Global Invalidation</span>"))
+    assert(html.contains("Global only"))
+}
+
+test "format_percent rounds to one decimal and survives an empty total" {
+    assert(format_percent(1u64, 3u64) == "33.3")
+    assert(format_percent(2u64, 2u64) == "100.0")
+    assert(format_percent(5u64, 0u64) == "0.0")
+}
+
+/// The usage error for `argv`, empty when it parses.
+priv fn usage_error(argv: Vec<str>) -> str {
+    try {
+        let _ = parse_cli_args(argv.view_of())?
+        ""
+    } catch {
+        DominoError { message } => "${message}"
+    }
+}
+
+/// `base|head|cwd|json|debug|ci` of an `affected` command line.
+priv fn parsed_summary(argv: Vec<str>) -> str fails { DominoError } {
+    let action: CliAction = parse_cli_args(argv.view_of())?
+    match action {
+        .Affected { args } => {
+            let head: str = match args.head {
+                .Some(h) => h.clone()
+                .None => "none"
+            }
+            let cwd: str = match args.cwd {
+                .Some(c) => c.clone()
+                .None => "none"
+            }
+            "${args.base}|${head}|${cwd}|${args.json}|${args.debug}|${args.ci}"
+        }
+        _ => "not an affected run"
+    }
+}
+
+test "parse_cli_args accepts every way to spell a value" {
+    assert(parsed_summary(["affected"])? == "origin/main|none|none|false|false|false")
+    assert(parsed_summary(["affected", "-b", "main", "--json"])? == "main|none|none|true|false|false")
+    assert(parsed_summary(["affected", "-bmain"])? == "main|none|none|false|false|false")
+    assert(parsed_summary(["affected", "-b=main"])? == "main|none|none|false|false|false")
+    assert(parsed_summary(["affected", "--base=a=b", "--head", "HEAD"])? == "a=b|HEAD|none|false|false|false")
+    assert(parsed_summary(["--debug", "affected", "--ci", "--cwd=."])? == "origin/main|none|.|false|true|true")
+}
+
+test "parse_cli_args rejects repeated options, missing values and unknown arguments" {
+    assert(usage_error(["affected", "--base", "main"]) == "")
+    assert(usage_error(["affected", "--base", "a", "-b", "b"]).contains("cannot be used multiple times"))
+    assert(usage_error(["affected", "--json", "--json"]).contains("cannot be used multiple times"))
+    assert(usage_error(["affected", "--base", "--json"]).contains("a value is required"))
+    assert(usage_error(["affected", "--head"]).contains("a value is required"))
+    assert(usage_error(["affected", "--ts-config", "x.json"]).contains("unexpected argument"))
+    assert(usage_error(["affected", "extra"]).contains("unexpected argument"))
+    assert(usage_error(["unknown"]).contains("unrecognized subcommand"))
+    assert(!usage_error(["affected", "--lockfile-strategy", "some"]).is_empty())
+}
+
+/// The error for reading the string option `head` from the JSON object `json`, empty when valid.
+priv fn head_option_error(json: str) -> str {
+    let .Some(obj) = parse_json(json) else { return "invalid JSON" }
+    try {
+        let _ = parse_opt_str_field(obj, "head")?
+        ""
+    } catch {
+        DominoError { message } => "${message}"
+    }
+}
+
+test "parse_opt_str_field rejects a wrong type but accepts absent and null" {
+    assert(head_option_error("{}") == "")
+    assert(head_option_error("{\"head\":null}") == "")
+    assert(head_option_error("{\"head\":\"HEAD\"}") == "")
+    assert(head_option_error("{\"head\":1}").contains("'head'"))
+}
+
+/// The `exports` targets of `pkg_json` for `subpath`, joined with `|`.
+priv fn joined_exports_targets(pkg_json: str, subpath: str) -> str {
+    let .Some(pkg) = parse_json(pkg_json) else { return "invalid JSON" }
+    let targets: Vec<str> = domino.oxc.exports_targets(pkg, subpath)
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < targets.len() {
+        if i > 0u64 { out.push("|") }
+        out.push(targets[i])
+        i += 1u64
+    }
+    out
+}
+
+test "exports_targets lists every applicable target in declaration order" {
+    assert(joined_exports_targets("{\"exports\":\"./a.ts\"}", ".") == "./a.ts")
+    assert(joined_exports_targets("{\"exports\":{\"types\":\"./t.ts\",\"import\":\"./i.js\"}}", ".") == "./t.ts|./i.js")
+    assert(joined_exports_targets("{\"exports\":{\".\":{\"browser\":\"./b.js\",\"import\":{\"default\":\"./i.js\"},\"default\":[\"./d.js\",\"./e.js\"]}}}", ".") == "./i.js|./d.js|./e.js")
+    assert(joined_exports_targets("{\"exports\":{\"./sub\":\"./s.ts\"}}", "./sub") == "./s.ts")
+    assert(joined_exports_targets("{\"exports\":{\"./sub\":\"./s.ts\"}}", ".") == "")
+    assert(joined_exports_targets("{\"main\":\"./m.js\"}", ".") == "")
+}

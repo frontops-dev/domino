@@ -139,6 +139,50 @@ pub fn is_ident_continue_byte(b: u8) -> bool {
         || b >= 128u8
 }
 
+/// Whether the UTF-8 sequence at `p` is a line terminator (U+2028 or U+2029).
+@inline
+priv fn is_unicode_newline(bytes: [u8], p: u64, n: u64) -> bool {
+    p + 2u64 < n && bytes[p] == 0xE2u8 && bytes[p + 1u64] == 0x80u8
+        && (bytes[p + 2u64] == 0xA8u8 || bytes[p + 2u64] == 0xA9u8)
+}
+
+/// Byte length of the non-ASCII whitespace or line terminator at `p`, or 0 when there is none.
+/// Covers ECMAScript `WhiteSpace` (NBSP, BOM, and category Zs), U+2028/U+2029, and the never-valid
+/// identifier characters U+0085 and U+200B.
+priv fn unicode_space_len(bytes: [u8], p: u64, n: u64) -> u64 {
+    let b0: u8 = bytes[p]
+    if b0 == 0xC2u8 {
+        if p + 1u64 < n && (bytes[p + 1u64] == 0xA0u8 || bytes[p + 1u64] == 0x85u8) { return 2u64 }
+        return 0u64
+    }
+    if p + 2u64 >= n { return 0u64 }
+    let b1: u8 = bytes[p + 1u64]
+    let b2: u8 = bytes[p + 2u64]
+    let is_space: bool = if b0 == 0xE1u8 {
+        b1 == 0x9Au8 && b2 == 0x80u8
+    } else if b0 == 0xE2u8 {
+        (b1 == 0x80u8 && ((b2 >= 0x80u8 && b2 <= 0x8Bu8) || b2 == 0xA8u8 || b2 == 0xA9u8 || b2 == 0xAFu8))
+            || (b1 == 0x81u8 && b2 == 0x9Fu8)
+    } else if b0 == 0xE3u8 {
+        b1 == 0x80u8 && b2 == 0x80u8
+    } else if b0 == 0xEFu8 {
+        b1 == 0xBBu8 && b2 == 0xBFu8
+    } else {
+        false
+    }
+    if is_space { 3u64 } else { 0u64 }
+}
+
+/// Scan the rest of an identifier from `start_p`, stopping at non-ASCII whitespace.
+priv fn scan_ident_tail(bytes: [u8], start_p: u64, n: u64) -> u64 {
+    let p: u64 = start_p
+    while p < n && is_ident_continue_byte(bytes[p]) {
+        if bytes[p] >= 128u8 && unicode_space_len(bytes, p, n) > 0u64 { break }
+        p += 1u64
+    }
+    p
+}
+
 pub fn Lexer.new(source: str) -> Lexer {
     let n: u64 = source.len()
     let start_pos: u64 = 0u64
@@ -185,20 +229,23 @@ pub fn Lexer.is_ident_like(lex: Lexer) -> bool {
     }
 }
 
-/// SIMD-accelerated skip of line comment body up to `\n`.
+/// SIMD-accelerated skip of line comment body up to a line terminator.
 priv fn skip_line_comment_simd(bytes: [u8], start_p: u64, n: u64) -> u64 {
     let p: u64 = start_p
     let nl_v: simd<u8, 32> = std.simd.u8x32.splat(10u8)
     let cr_v: simd<u8, 32> = std.simd.u8x32.splat(13u8)
+    let ls_v: simd<u8, 32> = std.simd.u8x32.splat(0xE2u8)
     while p + 32u64 <= n {
         let chunk: simd<u8, 32> = std.simd.u8x32.load(bytes, p)
-        let mask: u32 = std.simd.boolx32.bitmask((chunk == nl_v) | (chunk == cr_v))
-        if mask != 0u32 {
-            return p + std.u32.trailing_zeros(mask).to_u64()
+        let m: u32 = std.simd.boolx32.bitmask((chunk == nl_v) | (chunk == cr_v) | (chunk == ls_v))
+        while m != 0u32 {
+            let off: u64 = p + std.u32.trailing_zeros(m).to_u64()
+            if bytes[off] != 0xE2u8 || is_unicode_newline(bytes, off, n) { return off }
+            m = m & (m - 1u32)
         }
         p += 32u64
     }
-    while p < n && bytes[p] != 10u8 && bytes[p] != 13u8 {
+    while p < n && bytes[p] != 10u8 && bytes[p] != 13u8 && !is_unicode_newline(bytes, p, n) {
         p += 1u64
     }
     p
@@ -210,24 +257,21 @@ priv fn skip_block_comment_simd(bytes: [u8], start_p: u64, n: u64) -> (u64, bool
     let saw_nl: bool = false
     let star_v: simd<u8, 32> = std.simd.u8x32.splat(42u8)
     let nl_v: simd<u8, 32> = std.simd.u8x32.splat(10u8)
+    let cr_v: simd<u8, 32> = std.simd.u8x32.splat(13u8)
     while p + 32u64 <= n {
         let chunk: simd<u8, 32> = std.simd.u8x32.load(bytes, p)
-        if !saw_nl {
-            let nl_m: u32 = std.simd.boolx32.bitmask(chunk == nl_v)
-            if nl_m != 0u32 { saw_nl = true }
-        }
-        let st_m: u32 = std.simd.boolx32.bitmask(chunk == star_v)
-        if st_m != 0u32 {
-            let m: u32 = st_m
-            while m != 0u32 {
-                let off: u64 = p + std.u32.trailing_zeros(m).to_u64()
-                if off + 1u64 < n && bytes[off + 1u64] == 47u8 {
-                    // Check if any newline appeared before off inside this chunk
-                    return (off + 2u64, saw_nl)
-                }
-                m = m & (m - 1u32)
+        let nl_m: u32 = std.simd.boolx32.bitmask((chunk == nl_v) | (chunk == cr_v))
+        let m: u32 = std.simd.boolx32.bitmask(chunk == star_v)
+        while m != 0u32 {
+            let off: u64 = p + std.u32.trailing_zeros(m).to_u64()
+            if off + 1u64 < n && bytes[off + 1u64] == 47u8 {
+                // Only a newline before the terminator belongs to the comment
+                let nl_inside: bool = nl_m != 0u32 && p + std.u32.trailing_zeros(nl_m).to_u64() < off
+                return (off + 2u64, saw_nl || nl_inside)
             }
+            m = m & (m - 1u32)
         }
+        if nl_m != 0u32 { saw_nl = true }
         p += 32u64
     }
     while p + 1u64 < n {
@@ -260,6 +304,7 @@ priv fn scan_string_simd(bytes: [u8], start_p: u64, n: u64, quote: u8) -> u64 {
         if c == 10u8 { return p }
         // Backslash escape
         p += 2u64
+        if p < n && bytes[p - 1u64] == 13u8 && bytes[p] == 10u8 { p += 1u64 }
         if p > n { return n }
     }
     while p < n {
@@ -268,6 +313,7 @@ priv fn scan_string_simd(bytes: [u8], start_p: u64, n: u64, quote: u8) -> u64 {
         if c == 10u8 { return p }
         if c == 92u8 {
             p += 2u64
+            if p < n && bytes[p - 1u64] == 13u8 && bytes[p] == 10u8 { p += 1u64 }
         } else {
             p += 1u64
         }
@@ -381,6 +427,11 @@ pub fn Lexer.advance(mut lex: Lexer) {
             } else {
                 break
             }
+        } else if b >= 128u8 {
+            let w: u64 = unicode_space_len(bytes, p, n)
+            if w == 0u64 { break }
+            if is_unicode_newline(bytes, p, n) { saw_nl = true }
+            p += w
         } else {
             break
         }
@@ -397,10 +448,7 @@ pub fn Lexer.advance(mut lex: Lexer) {
 
     // Identifier / Keyword
     if is_ident_start_byte(c) {
-        p += 1u64
-        while p < n && is_ident_continue_byte(bytes[p]) {
-            p += 1u64
-        }
+        p = scan_ident_tail(bytes, p + 1u64, n)
         let kind: TokenKind = classify_keyword(lex.src, start, p)
         lex.pos = p
         lex.cur = Token { kind: kind, start: start.to_u32(), end: p.to_u32(), had_newline_before: saw_nl }
@@ -434,10 +482,7 @@ pub fn Lexer.advance(mut lex: Lexer) {
 
     // Private identifier `#foo`
     if c == 35u8 {
-        p += 1u64
-        while p < n && is_ident_continue_byte(bytes[p]) {
-            p += 1u64
-        }
+        p = scan_ident_tail(bytes, p + 1u64, n)
         lex.pos = p
         lex.cur = Token { kind: TokenKind.PrivateIdent, start: start.to_u32(), end: p.to_u32(), had_newline_before: saw_nl }
         return
@@ -702,11 +747,8 @@ pub fn Lexer.relex_regex(mut lex: Lexer) {
             continue
         }
         if c == 47u8 && !in_class {
-            p += 1u64
             // Consume regex flags (e.g. `gimsuvy`)
-            while p < n && is_ident_continue_byte(bytes[p]) {
-                p += 1u64
-            }
+            p = scan_ident_tail(bytes, p + 1u64, n)
             break
         }
         p += 1u64
@@ -716,20 +758,46 @@ pub fn Lexer.relex_regex(mut lex: Lexer) {
     lex.cur = Token { kind: TokenKind.RegexLit, start: start.to_u32(), end: p.to_u32(), had_newline_before: lex.cur.had_newline_before }
 }
 
-/// Split a `>>`, `>>>`, `>=` token into a single `>` when closing nested TS generic type arguments (`Foo<Bar<Baz>>`).
+/// Split a `>>`, `>>>`, `>=`, `>>=` token into a single `>` when closing nested TS generic type arguments (`Foo<Bar<Baz>>`).
 pub fn Lexer.split_gt(mut lex: Lexer) -> bool {
     let k: TokenKind = lex.cur.kind
     if k is .Gt {
         lex.advance()
         return true
     }
-    if k is .GtGt || k is .GtGtGt || k is .GtEq {
+    let is_gt_assign: bool = (k is .AssignOp) && lex.src.byte(lex.cur.start.to_u64()) == 62u8
+    if k is .GtGt || k is .GtGtGt || k is .GtEq || is_gt_assign {
         let next_pos: u64 = lex.cur.start.to_u64() + 1u64
         lex.pos = next_pos
         lex.advance()
         return true
     }
     false
+}
+
+/// Re-lex a token that starts with `>` (`>=`, `>>`, ...) as the single `>` that ends a JSX tag.
+pub fn Lexer.relex_jsx_gt(mut lex: Lexer) {
+    let start: u64 = lex.cur.start.to_u64()
+    if lex.cur.kind is .Gt || start >= lex.len || lex.src.byte(start) != 62u8 { return }
+    lex.pos = start + 1u64
+    lex.cur = Token { kind: TokenKind.Gt, start: start.to_u32(), end: (start + 1u64).to_u32(), had_newline_before: lex.cur.had_newline_before }
+}
+
+/// Re-lex a `StrLit` as a JSX attribute string: it may span lines, and `\` is an ordinary character.
+/// Keeps the original token when the string is unterminated, so the rest of the file still parses.
+pub fn Lexer.relex_jsx_string(mut lex: Lexer) {
+    let bytes: [u8] = lex.src
+    let n: u64 = lex.len
+    let start: u64 = lex.cur.start.to_u64()
+    let quote: u8 = bytes[start]
+    let p: u64 = start + 1u64
+    while p < n && bytes[p] != quote {
+        p += 1u64
+    }
+    if p >= n { return }
+    p += 1u64
+    lex.pos = p
+    lex.cur = Token { kind: TokenKind.StrLit, start: start.to_u32(), end: p.to_u32(), had_newline_before: lex.cur.had_newline_before }
 }
 
 /// Scan JSX children raw text from `lex.pos` (after `>` of opening JSX tag or `}` of JSX expr) up to `<` or `{`.
@@ -753,11 +821,7 @@ priv fn scan_number(bytes: [u8], start_p: u64, n: u64) -> u64 {
     if p + 1u64 < n && bytes[p] == 48u8 {
         let b1: u8 = bytes[p + 1u64]
         if b1 == 120u8 || b1 == 88u8 || b1 == 98u8 || b1 == 66u8 || b1 == 111u8 || b1 == 79u8 {
-            p += 2u64
-            while p < n && (is_ident_continue_byte(bytes[p]) || bytes[p] == 95u8) {
-                p += 1u64
-            }
-            return p
+            return scan_ident_tail(bytes, p + 2u64, n)
         }
     }
     while p < n && ((bytes[p] >= 48u8 && bytes[p] <= 57u8) || bytes[p] == 95u8) {
@@ -782,6 +846,59 @@ priv fn scan_number(bytes: [u8], start_p: u64, n: u64) -> u64 {
         p += 1u64
     }
     p
+}
+
+/// Value of hex digit `b`, or 16 when it is not one.
+priv fn hex_digit(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_u32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_u32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_u32() }
+    16u32
+}
+
+/// Read exactly `count` (at most 8) hex digits of `src` from `at`.
+priv fn read_hex(src: str, at: u64, count: u64, end: u64) -> Option<u32> {
+    if at + count > end { return .None }
+    let v: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        let d: u32 = hex_digit(src.byte(at + i))
+        if d > 15u32 { return .None }
+        v = v * 16u32 + d
+        i += 1u64
+    }
+    .Some(v)
+}
+
+/// Decode a `xNN`, `uNNNN`, or `u{N...}` escape whose letter is at `at` (joining surrogate pairs).
+/// Returns `(code_point, next_offset)`, or `None` when it is malformed.
+priv fn read_code_escape(src: str, at: u64, end: u64) -> Option<(u32, u64)> {
+    if src.byte(at) == 120u8 {
+        let .Some(v) = read_hex(src, at + 1u64, 2u64, end) else { return .None }
+        return .Some((v, at + 3u64))
+    }
+    if at + 1u64 < end && src.byte(at + 1u64) == 123u8 {
+        let digits: u64 = at + 2u64
+        let close: u64 = digits
+        while close < end && src.byte(close) != 125u8 {
+            close += 1u64
+        }
+        let count: u64 = close - digits
+        if close >= end || count == 0u64 || count > 8u64 { return .None }
+        let .Some(v) = read_hex(src, digits, count, end) else { return .None }
+        return .Some((v, close + 1u64))
+    }
+    let .Some(hi) = read_hex(src, at + 1u64, 4u64, end) else { return .None }
+    let next: u64 = at + 5u64
+    if hi >= 0xD800u32 && hi <= 0xDBFFu32 && next + 1u64 < end
+        && src.byte(next) == 92u8 && src.byte(next + 1u64) == 117u8
+    {
+        let lo: u32 = read_hex(src, next + 2u64, 4u64, end) ?? 0u32
+        if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+            return .Some((0x10000u32 + (hi - 0xD800u32) * 1024u32 + (lo - 0xDC00u32), next + 6u64))
+        }
+    }
+    .Some((hi, next))
 }
 
 /// Extract unescaped string value from a `StrLit` token spanning `start..end` (including quotes).
@@ -810,11 +927,30 @@ pub fn unquote_string(src: str, start: u32, end: u32) -> str {
         let c: u8 = src.byte(j)
         if c == 92u8 && j + 1u64 < inner_end {
             let nxt: u8 = src.byte(j + 1u64)
+            if nxt == 117u8 || nxt == 120u8 {
+                let .Some((cp, next_j)) = read_code_escape(src, j + 1u64, inner_end) else {
+                    out.push_byte(nxt)
+                    j += 2u64
+                    continue
+                }
+                let _ = out.push_scalar(cp)
+                j = next_j
+                continue
+            }
+            j += 2u64
             if nxt == 110u8 { out.push_byte(10u8) }
             else if nxt == 114u8 { out.push_byte(13u8) }
             else if nxt == 116u8 { out.push_byte(9u8) }
-            else { out.push_byte(nxt) }
-            j += 2u64
+            else if nxt == 98u8 { out.push_byte(8u8) }
+            else if nxt == 102u8 { out.push_byte(12u8) }
+            else if nxt == 118u8 { out.push_byte(11u8) }
+            else if nxt == 48u8 { out.push_byte(0u8) }
+            else if nxt == 13u8 {
+                // Line continuation: `\` before CRLF (or a lone CR) adds nothing
+                if j < inner_end && src.byte(j) == 10u8 { j += 1u64 }
+            } else if nxt != 10u8 {
+                out.push_byte(nxt)
+            }
         } else {
             out.push_byte(c)
             j += 1u64

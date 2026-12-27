@@ -325,7 +325,7 @@ pub fn substitute_config_dir(value: str, root_dir: str) -> str {
     if !value.starts_with(template) { return value.clone() }
     let at: u64 = template.len()
     while at < value.len() && value.byte(at) == 47u8 { at += 1u64 }
-    domino.path_join(root_dir, value[at..value.len()])
+    domino.path_join(root_dir, value[at..value.len()]).clone()
 }
 
 /// Merge `paths` and `baseUrl` along `extends`. `active` holds the configs being loaded right now,

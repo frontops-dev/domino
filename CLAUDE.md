@@ -18,6 +18,10 @@ Blood is early pre-alpha. Its docs and source are the reference for the language
 Rust semantics. The toolchain version is `toolchain` in `package.blood` and is pinned with SHA-256
 checksums in `.github/actions/setup-blood/action.yml`.
 
+Two skills help with Blood code: `blood` (the official one, copied for the pinned toolchain; update it
+with the toolchain, see `.claude/skills/blood/SOURCE.md`) and `domino-blood` (lessons from this
+repository).
+
 ## Build and Development Commands
 
 ```bash

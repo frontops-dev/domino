@@ -264,12 +264,9 @@ function cCompilerCandidates(target, targetInfo) {
   // Apple's compiler driver builds for either architecture with -arch.
   if (targetInfo.os === 'darwin') return ['cc', 'clang']
   const foreignArch = targetInfo.arch !== process.arch || process.platform !== 'linux'
-  if (targetInfo.musl) {
-    // A plain host compiler would link the addon against glibc.
-    if (foreignArch) return [`${target.replace('-unknown', '')}-gcc`, 'clang']
-    return isMusl() ? ['clang', 'cc', 'gcc'] : ['musl-gcc', 'clang']
-  }
   if (foreignArch) return [`${target.replace('-unknown', '')}-gcc`, 'clang']
+  // On a glibc host a plain compiler would link the musl addon against glibc.
+  if (targetInfo.musl && !isMusl()) return ['musl-gcc', 'clang']
   return ['clang', 'cc', 'gcc']
 }
 

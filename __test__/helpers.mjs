@@ -55,10 +55,9 @@ export function tempdir() {
   return dir
 }
 
-export const mkdirp = (path) => mkdirSync(path, { recursive: true })
-
+/** Write a file, creating the directories above it. */
 export function write(path, contents) {
-  mkdirp(dirname(path))
+  mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, contents)
 }
 
@@ -109,10 +108,10 @@ export function dedup(array) {
 export const discover_projects = (root) => discoverProjects(root)
 export const find_affected = (config) => findAffected(config)
 
-export function runCli(cwd, args, env = {}) {
+export function runCli(cwd, args, env = {}, timeout = 60_000) {
   const childEnv = { ...process.env, ...env }
   if (!('DOMINO_PROFILE' in env)) delete childEnv.DOMINO_PROFILE
-  const result = spawnSync(DOMINO_BIN, args, { cwd, env: childEnv, encoding: 'utf8', timeout: 60_000 })
+  const result = spawnSync(DOMINO_BIN, args, { cwd, env: childEnv, encoding: 'utf8', timeout })
   if (result.error) throw result.error
   return result
 }
@@ -157,29 +156,11 @@ export function nx_project_files(projects) {
   ]
 }
 
-/** Run `git` the way the Rust tests spelled it with `std::process::Command`. */
-export function Command(program) {
-  const state = { args: [], cwd: undefined }
-  return {
-    args(args) {
-      state.args = args
-      return this
-    },
-    current_dir(dir) {
-      state.cwd = dir
-      return this
-    },
-    output() {
-      return spawnSync(program, state.args, { cwd: state.cwd, encoding: 'utf8' })
-    },
-  }
-}
-
 // ---------------------------------------------------------------------------
 // The three-project monorepo fixture
 // ---------------------------------------------------------------------------
 
-export const FIXTURE_FILES = [
+const FIXTURE_FILES = [
   [
     'nx.json',
     `{}
@@ -381,15 +362,12 @@ export function fixture_repo() {
 }
 
 export function fixture_projects() {
-  return ['proj1', 'proj2', 'proj3'].map((name) => ({
-    name,
-    root: name,
-    sourceRoot: name,
-    tsConfig: `${name}/tsconfig.json`,
-    implicitDependencies: name === 'proj3' ? ['proj1'] : [],
-    configDependencies: [],
-    targets: [],
-  }))
+  return ['proj1', 'proj2', 'proj3'].map((name) =>
+    make_project(name, name, name, {
+      tsConfig: `${name}/tsconfig.json`,
+      implicitDependencies: name === 'proj3' ? ['proj1'] : [],
+    }),
+  )
 }
 
 /** A fixture repo checked out on its own branch. */
@@ -478,8 +456,7 @@ export class TempNxRepo {
 // Lockfile change detection integration tests
 // ===========================================================================
 export function setup_lockfile_test_repo() {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   // Create project structure:
   //   proj-a/src/index.ts  - imports from "lib-a"
   //   proj-b/src/index.ts  - imports from proj-a (re-export of lib-a usage)
@@ -487,9 +464,6 @@ export function setup_lockfile_test_repo() {
   const proj_a_src = J(root, 'proj-a/src')
   const proj_b_src = J(root, 'proj-b/src')
   const proj_c_src = J(root, 'proj-c/src')
-  mkdirp(proj_a_src)
-  mkdirp(proj_b_src)
-  mkdirp(proj_c_src)
   // proj-a: imports from the external package "lib-a"
   write(
     J(proj_a_src, 'index.ts'),
@@ -541,52 +515,21 @@ export function main() {
   )
   // Init git repo
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
-  return [tmp, root]
+  return root
 }
 export function lockfile_projects() {
-  return [
-    {
-      name: 'proj-a',
-      root: 'proj-a',
-      sourceRoot: 'proj-a',
-      implicitDependencies: [],
-      configDependencies: [],
-      targets: [],
-    },
-    {
-      name: 'proj-b',
-      root: 'proj-b',
-      sourceRoot: 'proj-b',
-      implicitDependencies: [],
-      configDependencies: [],
-      targets: [],
-    },
-    {
-      name: 'proj-c',
-      root: 'proj-c',
-      sourceRoot: 'proj-c',
-      implicitDependencies: [],
-      configDependencies: [],
-      targets: [],
-    },
-  ]
+  return [make_project('proj-a', 'proj-a'), make_project('proj-b', 'proj-b'), make_project('proj-c', 'proj-c')]
 }
 /// Scaffold a two-package monorepo where `app` imports `widget` from `lib`, then
 /// return the temp dir (kept alive by the caller), its canonical root, and a
 /// ready `TrueAffectedConfig`. `lib_src` is the initial contents of
 /// `libs/lib/src/index.ts`.
 export function scaffold_lib_app_repo(lib_src) {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   const lib_dir = J(root, 'libs/lib/src')
   const app_dir = J(root, 'apps/app/src')
-  mkdirp(lib_dir)
-  mkdirp(app_dir)
   write(J(lib_dir, 'index.ts'), lib_src)
   write(
     J(app_dir, 'main.ts'),
@@ -608,35 +551,15 @@ export function run() {
 }`,
   )
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
   const config = {
     cwd: root,
     base: 'main',
-    projects: [
-      {
-        name: 'lib',
-        root: 'libs/lib/src',
-        sourceRoot: 'libs/lib/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'app',
-        root: 'apps/app/src',
-        sourceRoot: 'apps/app/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-    ],
+    projects: [make_project('lib', 'libs/lib/src'), make_project('app', 'apps/app/src')],
     lockfileStrategy: 'none',
   }
-  return [tmp, root, config]
+  return [root, config]
 }
 // ===========================================================================
 // Turborepo workspace integration tests
@@ -655,14 +578,10 @@ export function run() {
 /// `turbo_config` is written to `turbo_filename` (turbo.json or turbo.jsonc).
 /// The repo is committed on `main`; callers create a feature branch.
 export function setup_turbo_repo(turbo_filename, turbo_config) {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   const ui_src = J(root, 'packages/ui/src')
   const app_src = J(root, 'packages/app/src')
   const tools_src = J(root, 'packages/tools/src')
-  mkdirp(ui_src)
-  mkdirp(app_src)
-  mkdirp(tools_src)
   write(
     J(root, 'package.json'),
     `{
@@ -714,33 +633,14 @@ export function run() {
 `,
   )
   git_in(root, ['init', '-q'])
-  git_in(root, ['config', 'user.email', 'test@example.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-q', '-m', 'initial'])
-  return [tmp, root]
+  return root
 }
-/// Projects of the scaffolded turbo repo with workspace-root-relative roots.
-///
-/// `workspaces::get_projects` — which Turbo discovery delegates to — returns
-/// *absolute* roots when `cwd` is absolute, while the rest of the pipeline
-/// compares against git's workspace-relative paths. Global invalidation never
-/// consults project roots, so the globalDependencies tests below can use real
-/// discovery; semantic tracing does, so tests that exercise tracing declare
-/// relative-rooted projects explicitly (as every other test in this file does).
-/// This workaround is expected to go away once the real fix for the
-/// absolute-vs-relative root mismatch lands on branch
-/// `fix/relative-project-roots-generic-workspaces`.
+/// Projects of the scaffolded turbo repo, declared explicitly so that tests of import tracing do
+/// not depend on discovery.
 export function turbo_projects() {
-  return ['app', 'tools', 'ui'].map((pkg) => ({
-    name: `@repo/${pkg}`,
-    root: `packages/${pkg}`,
-    sourceRoot: `packages/${pkg}`,
-    implicitDependencies: [],
-    configDependencies: [],
-    targets: [],
-  }))
+  return ['app', 'tools', 'ui'].map((pkg) => make_project(`@repo/${pkg}`, `packages/${pkg}`))
 }
 export function turbo_config_for(root, projects, base) {
   return { cwd: root, base, projects, lockfileStrategy: 'none' }
@@ -755,30 +655,26 @@ export function turbo_config_for(root, projects, base) {
 // stay green across refactors of the underlying indexing strategy.
 // ---------------------------------------------------------------------------
 export function scaffold_repo(files) {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   for (const [rel, contents] of files) {
-    const path = J(root, rel)
-    mkdirp(dirname(path))
-    write(path, contents)
+    write(J(root, rel), contents)
   }
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
   git_in(root, ['checkout', '-b', 'feature'])
-  return [tmp, root]
+  return root
 }
-export function barrel_project(name, source_root) {
+/** A project with no declared dependencies or targets, plus the fields in `extra`. */
+export function make_project(name, root, source_root = root, extra = {}) {
   return {
     name,
-    root: source_root,
+    root,
     sourceRoot: source_root,
     implicitDependencies: [],
     configDependencies: [],
     targets: [],
+    ...extra,
   }
 }
 export function affected_in(root, projects) {
@@ -822,7 +718,7 @@ export function shared_mid_repo(a_file, b_file, scenarios) {
     ['tsconfig.base.json', tsconfig],
     ...nx_project_files(shared_mid_projects()),
   ]
-  const [_tmp, root] = scaffold_repo(files)
+  const root = scaffold_repo(files)
   for (const [branch, changed] of scenarios) {
     git_in(root, ['checkout', '-q', 'main'])
     git_in(root, ['checkout', '-q', '-b', branch])
@@ -836,17 +732,17 @@ export function shared_mid_repo(a_file, b_file, scenarios) {
     git_in(root, ['add', '.'])
     git_in(root, ['commit', '-q', '-m', branch])
   }
-  return [_tmp, root]
+  return root
 }
 
 export function shared_mid_projects() {
   return [
-    barrel_project('core', 'libs/core/src'),
-    barrel_project('mid', 'libs/mid/src'),
-    barrel_project('x', 'libs/x/src'),
-    barrel_project('x2', 'apps/x2/src'),
-    barrel_project('y', 'libs/y/src'),
-    barrel_project('y2', 'apps/y2/src'),
+    make_project('core', 'libs/core/src'),
+    make_project('mid', 'libs/mid/src'),
+    make_project('x', 'libs/x/src'),
+    make_project('x2', 'apps/x2/src'),
+    make_project('y', 'libs/y/src'),
+    make_project('y2', 'apps/y2/src'),
   ]
 }
 export function shared_mid_config(root) {
@@ -862,14 +758,7 @@ export const SHARED_MID_SCENARIOS = [
 export function commit_on_main(repo, file, content) {
   const root = repo.root
   git_in(root, ['checkout', '-q', 'main'])
-  const path = J(root, file)
-  {
-    const parent = dirname(path)
-    {
-      mkdirp(parent)
-    }
-  }
-  write(path, content)
+  write(J(root, file), content)
   git_in(root, ['add', file])
   git_in(root, ['commit', '-q', '-m', `add ${file}`])
   git_in(root, ['checkout', '-q', 'test-branch'])
@@ -880,16 +769,7 @@ export function commit_on_main(repo, file, content) {
 export function commit_files_on_main(repo, files) {
   const root = repo.root
   git_in(root, ['checkout', '-q', 'main'])
-  for (const [file, content] of files) {
-    const path = J(root, file)
-    {
-      const parent = dirname(path)
-      {
-        mkdirp(parent)
-      }
-    }
-    write(path, content)
-  }
+  for (const [file, content] of files) write(J(root, file), content)
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-q', '-m', 'add files'])
   git_in(root, ['checkout', '-q', 'test-branch'])
@@ -907,9 +787,6 @@ export function affected_with_root_tsconfig_strategy(repo, strategy) {
   let affected = find_affected(config).affectedProjects
   affected.sort()
   return affected
-}
-export function names(projects) {
-  return projects.map((p) => p)
 }
 /// `tsconfig.base.json` for the alias fixture, with `extra` spliced into
 /// `compilerOptions.paths` and `options` into `compilerOptions`.
@@ -1192,7 +1069,7 @@ export const unrelated = 0;
   return repo
 }
 export function all_alias_repo_projects() {
-  return names([
+  return [
     'lib-a',
     'lib-b',
     'lib-c',
@@ -1207,7 +1084,7 @@ export function all_alias_repo_projects() {
     'lib-l',
     'lib-m',
     'lib-n',
-  ])
+  ]
 }
 /// Report for `repo` under the `aliases` root-tsconfig strategy.
 export function alias_strategy_report(repo) {
@@ -1289,8 +1166,7 @@ export const DEPLOY_DEFAULT_LINKS_LIB_A = `{
 /// the affected projects. `app-widget` consumes `widget`, `app-other` consumes
 /// `other`.
 export function affected_after_raw_lib_edit(lib_base, from, to) {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   const files = [
     [
       '.gitattributes',
@@ -1315,14 +1191,8 @@ export const useOther = () => other();
     ['tsconfig.base.json', '{ "compilerOptions": { "paths": { "@scope/lib": ["libs/lib/src/index.ts"] } } }'],
   ]
   git_in(root, ['init'])
-  git_in(root, ['config', 'core.autocrlf', 'false'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   for (const [rel, contents] of files) {
-    const path = J(root, rel)
-    mkdirp(dirname(path))
-    write(path, contents)
+    write(J(root, rel), contents)
   }
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
@@ -1335,9 +1205,9 @@ export const useOther = () => other();
   write(J(root, 'libs/lib/src/index.ts'), lib_base.replaceAll(from, to))
   git_in(root, ['commit', '-am', 'change widget'])
   return affected_in(root, [
-    barrel_project('lib', 'libs/lib/src'),
-    barrel_project('app-widget', 'apps/app-widget/src'),
-    barrel_project('app-other', 'apps/app-other/src'),
+    make_project('lib', 'libs/lib/src'),
+    make_project('app-widget', 'apps/app-widget/src'),
+    make_project('app-other', 'apps/app-other/src'),
   ])
 }
 export function assert_only_widget_consumer_affected(affected) {

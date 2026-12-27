@@ -11,8 +11,6 @@ import {
   git_in,
   join,
   lockfile_projects,
-  mkdirp,
-  names,
   range,
   scaffold_lib_app_repo,
   setup_lockfile_test_repo,
@@ -34,7 +32,7 @@ import {
 /// with the whole declaration gone, the anchor line resolves to whatever symbol
 /// now occupies it (or nothing), so `app` was silently dropped.
 test('test_deletion_of_whole_exported_symbol_affects_dependents', () => {
-  let [_tmp, root, config] = scaffold_lib_app_repo(`export const widget = () => 1;
+  let [root, config] = scaffold_lib_app_repo(`export const widget = () => 1;
 
 export const obsolete = () => 2;
 `)
@@ -63,7 +61,7 @@ export const obsolete = () => 2;
 /// silently dropped every resolved import and only directly-changed projects
 /// were reported.
 test('test_non_canonical_cwd_still_traces_imports', () => {
-  let [_tmp, root, config] = scaffold_lib_app_repo(`export const widget = () => 1;
+  let [root, config] = scaffold_lib_app_repo(`export const widget = () => 1;
 `)
   git_in(root, ['checkout', '-b', 'feature'])
   write(
@@ -89,7 +87,7 @@ test('test_non_canonical_cwd_still_traces_imports', () => {
 /// `/var` → `/private/var`) must trace imports too: the resolver returns
 /// realpaths, which do not start with the symlinked spelling.
 test('test_symlinked_cwd_still_traces_imports', { skip: process.platform === 'win32' }, () => {
-  let [_tmp, root, config] = scaffold_lib_app_repo(`export const widget = () => 1;
+  let [root, config] = scaffold_lib_app_repo(`export const widget = () => 1;
 `)
   git_in(root, ['checkout', '-b', 'feature'])
   write(
@@ -113,7 +111,7 @@ test('test_symlinked_cwd_still_traces_imports', { skip: process.platform === 'wi
 /// (`widget`) from the base revision so `app`, which imports `widget`, is
 /// affected.
 test('test_deletion_of_member_affects_dependents_via_enclosing_symbol', () => {
-  let [_tmp, root, config] = scaffold_lib_app_repo(`export const widget = {
+  let [root, config] = scaffold_lib_app_repo(`export const widget = {
   alpha: 1,
   beta: 2,
   gamma: 3,
@@ -143,7 +141,7 @@ test('test_deletion_of_member_affects_dependents_via_enclosing_symbol', () => {
 /// only the importing project is affected. Regression guard for the change that
 /// exempts dependency manifests from `sharedGlobals` global invalidation.
 test('test_dependency_manifest_in_shared_globals_does_not_globally_invalidate', () => {
-  const [_tmp, root] = setup_lockfile_test_repo()
+  const root = setup_lockfile_test_repo()
   // The exact config that would otherwise short-circuit every lockfile bump to
   // "all projects": lockfile + package.json listed in sharedGlobals.
   write(
@@ -188,7 +186,7 @@ test('test_dependency_manifest_in_shared_globals_does_not_globally_invalidate', 
 /// The manifest exemption must be narrow: a *non-manifest* file in
 /// `sharedGlobals` (e.g. .nvmrc) still globally invalidates every project.
 test('test_non_manifest_shared_global_still_globally_invalidates', () => {
-  const [_tmp, root] = setup_lockfile_test_repo()
+  const root = setup_lockfile_test_repo()
   write(
     J(root, '.nvmrc'),
     `20
@@ -230,7 +228,7 @@ test('test_non_manifest_shared_global_still_globally_invalidates', () => {
 /// fallback) rather than silently under-including. Only `package.json` + lockfile
 /// together (a real dependency update) is exempted.
 test('test_manifest_only_change_without_lockfile_still_globally_invalidates', () => {
-  const [_tmp, root] = setup_lockfile_test_repo()
+  const root = setup_lockfile_test_repo()
   write(
     J(root, 'nx.json'),
     `{
@@ -266,7 +264,7 @@ test('test_manifest_only_change_without_lockfile_still_globally_invalidates', ()
 /// rather than being silently exempted (which would drop all -> 0). The manifest
 /// exemption only applies when analysis is enabled to process the change.
 test('test_lockfile_in_shared_globals_with_none_strategy_still_globally_invalidates', () => {
-  const [_tmp, root] = setup_lockfile_test_repo()
+  const root = setup_lockfile_test_repo()
   write(
     J(root, 'nx.json'),
     `{
@@ -319,8 +317,7 @@ test('test_lockfile_in_shared_globals_with_none_strategy_still_globally_invalida
 /// generic-workspace (and therefore Turborepo, which delegates discovery to
 /// workspaces.rs) repos always reported ZERO affected projects.
 test('test_generic_workspaces_relative_roots_resolve_affected_projects', () => {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   // -- scaffold a generic npm-workspaces monorepo (no nx.json/turbo.json/rush.json) --
   write(
     J(root, 'package.json'),
@@ -333,9 +330,6 @@ test('test_generic_workspaces_relative_roots_resolve_affected_projects', () => {
   const proj_a_src = J(root, 'packages/proj-a/src')
   const proj_b_src = J(root, 'packages/proj-b/src')
   const proj_c_src = J(root, 'packages/proj-c/src')
-  mkdirp(proj_a_src)
-  mkdirp(proj_b_src)
-  mkdirp(proj_c_src)
   write(J(root, 'packages/proj-a/package.json'), '{ "name": "@test/proj-a", "version": "1.0.0" }')
   write(
     J(root, 'packages/proj-b/package.json'),
@@ -367,9 +361,6 @@ export function run() {
   )
   // -- init git repo & baseline commit -----------------------------------
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
   // -- create feature branch with a change to a used export in proj-a -----
@@ -415,7 +406,7 @@ export function run() {
 // through its effect: only a detected Turbo workspace honours `globalDependencies`.
 test('test_turbo_workspace_detected_and_projects_discovered', () => {
   for (const filename of ['turbo.json', 'turbo.jsonc']) {
-    const [_tmp, root] = setup_turbo_repo(filename, '{"globalDependencies": [".env"], "tasks": {"build": {}}}')
+    const root = setup_turbo_repo(filename, '{"globalDependencies": [".env"], "tasks": {"build": {}}}')
     const found = discover_projects(root)
       .map((p) => p.name)
       .sort()
@@ -440,7 +431,7 @@ test('test_turbo_workspace_detected_and_projects_discovered', () => {
 /// Detection precedence: a repo with both nx.json and turbo.json is an Nx
 /// workspace — projects come from project.json, not from package.json names.
 test('test_nx_detection_wins_over_turbo', () => {
-  const [_tmp, root] = setup_turbo_repo('turbo.json', '{"tasks": {"build": {}}}')
+  const root = setup_turbo_repo('turbo.json', '{"tasks": {"build": {}}}')
   write(J(root, 'nx.json'), '{}')
   write(J(root, 'packages/ui/project.json'), '{"name": "ui-lib", "sourceRoot": "packages/ui/src"}')
   git_in(root, ['add', '.'])
@@ -456,7 +447,7 @@ test('test_nx_detection_wins_over_turbo', () => {
 /// A change to a file matched by turbo.json `globalDependencies` invalidates
 /// every project — the Turborepo equivalent of Nx `sharedGlobals`.
 test('test_turbo_global_dependencies_change_affects_all_projects', () => {
-  const [_tmp, root] = setup_turbo_repo(
+  const root = setup_turbo_repo(
     'turbo.json',
     `{
   "$schema": "https://turbo.build/schema.json",
@@ -488,7 +479,7 @@ test('test_turbo_global_dependencies_change_affects_all_projects', () => {
 /// A `turbo.jsonc` (Turborepo v2) with comments must be parsed, and a v1
 /// `pipeline` layout must not break `globalDependencies` handling.
 test('test_turbo_jsonc_with_comments_and_v1_pipeline_global_dependencies', () => {
-  const [_tmp, root] = setup_turbo_repo(
+  const root = setup_turbo_repo(
     'turbo.jsonc',
     `{
   // Turborepo v1 task layout, JSONC comments, trailing comma below.
@@ -520,7 +511,7 @@ test('test_turbo_jsonc_with_comments_and_v1_pipeline_global_dependencies', () =>
 /// A change NOT matched by `globalDependencies` must fall through to normal
 /// semantic tracing: only the changed project and its dependents are affected.
 test('test_turbo_non_global_change_does_not_globally_invalidate', () => {
-  const [_tmp, root] = setup_turbo_repo(
+  const root = setup_turbo_repo(
     'turbo.json',
     `{
   "globalDependencies": [".env"],
@@ -554,7 +545,7 @@ test('test_turbo_non_global_change_does_not_globally_invalidate', () => {
 /// (namedInputs) and turbo.json (globalDependencies) present, only the Nx
 /// patterns apply, matching the project-discovery precedence.
 test('test_nx_named_inputs_win_over_turbo_global_dependencies', () => {
-  const [_tmp, root] = setup_turbo_repo(
+  const root = setup_turbo_repo(
     'turbo.json',
     `{
   "globalDependencies": [".env"],
@@ -621,7 +612,7 @@ test('test_nx_named_inputs_win_over_turbo_global_dependencies', () => {
 /// invalidate when lockfile analysis is enabled — the lockfile analyzer computes
 /// the real affected set instead.
 test('test_turbo_dependency_manifest_in_global_dependencies_does_not_globally_invalidate', () => {
-  const [_tmp, root] = setup_lockfile_test_repo()
+  const root = setup_lockfile_test_repo()
   write(
     J(root, 'turbo.json'),
     `{
@@ -660,7 +651,7 @@ test('test_turbo_dependency_manifest_in_global_dependencies_does_not_globally_in
 /// `globalDependencies` stays a global trigger (conservative fallback) instead
 /// of silently dropping all -> 0.
 test('test_turbo_lockfile_in_global_dependencies_with_none_strategy_still_globally_invalidates', () => {
-  const [_tmp, root] = setup_lockfile_test_repo()
+  const root = setup_lockfile_test_repo()
   write(
     J(root, 'turbo.json'),
     `{

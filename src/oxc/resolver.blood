@@ -200,7 +200,7 @@ pub fn package_name_prefixes(cwd: str, projects: [domino.Project]) -> Vec<str> n
 }
 
 priv fn build_workspace_aliases(cwd: str, projects: [domino.Project]) -> Vec<WorkspaceAlias> needs { std.sys.Fs } {
-    let pkg_aliases: Vec<WorkspaceAlias> = []
+    let out: Vec<WorkspaceAlias> = []
     let proj_aliases: Vec<WorkspaceAlias> = []
     let i: u64 = 0u64
     while i < projects.len() {
@@ -210,28 +210,18 @@ priv fn build_workspace_aliases(cwd: str, projects: [domino.Project]) -> Vec<Wor
         if distinct_package_name(cwd, proj) is .Some(pkg_name) {
             let exists: bool = false
             let k: u64 = 0u64
-            while k < pkg_aliases.len() {
-                if pkg_aliases[k].name == pkg_name { exists = true; break }
+            while k < out.len() {
+                if out[k].name == pkg_name { exists = true; break }
                 k += 1u64
             }
             if !exists {
-                pkg_aliases.push(WorkspaceAlias { name: move pkg_name, target_dir: target.clone(), package_dir: package_dir.clone() })
+                out.push(WorkspaceAlias { name: move pkg_name, target_dir: target.clone(), package_dir: package_dir.clone() })
             }
         }
         proj_aliases.push(WorkspaceAlias { name: proj.name.clone(), target_dir: move target, package_dir: move package_dir })
         i += 1u64
     }
 
-    let out: Vec<WorkspaceAlias> = []
-    let a: u64 = 0u64
-    while a < pkg_aliases.len() {
-        out.push(WorkspaceAlias {
-            name: pkg_aliases[a].name.clone(),
-            target_dir: pkg_aliases[a].target_dir.clone(),
-            package_dir: pkg_aliases[a].package_dir.clone(),
-        })
-        a += 1u64
-    }
     let b: u64 = 0u64
     while b < proj_aliases.len() {
         let nm: str = proj_aliases[b].name.clone()

@@ -8,11 +8,10 @@ import {
   SHARED_MID_SCENARIOS,
   TempNxRepo,
   affected_in,
-  barrel_project,
   dedup,
   find_affected_with_report,
   git_in,
-  names,
+  make_project,
   nx_project_files,
   scaffold_repo,
   shared_mid_config,
@@ -85,15 +84,15 @@ export const run = () => a();
   ]
   const projects = () => {
     return [
-      barrel_project('core', 'libs/core/src'),
-      barrel_project('mid', 'libs/mid/src'),
-      barrel_project('via-mid', 'apps/via-mid/src'),
-      barrel_project('b-only', 'apps/b-only/src'),
-      barrel_project('a-only', 'apps/a-only/src'),
+      make_project('core', 'libs/core/src'),
+      make_project('mid', 'libs/mid/src'),
+      make_project('via-mid', 'apps/via-mid/src'),
+      make_project('b-only', 'apps/b-only/src'),
+      make_project('a-only', 'apps/a-only/src'),
     ]
   }
   const affected_after = (changed) => {
-    const [_tmp, root] = scaffold_repo([...files, ...nx_project_files(projects())])
+    const root = scaffold_repo([...files, ...nx_project_files(projects())])
     for (const [rel, contents] of changed) {
       write(J(root, rel), contents)
     }
@@ -120,8 +119,8 @@ export const run = () => a();
   const only_a = affected_after([a_change])
   const only_b = affected_after([b_change])
   const both = affected_after([a_change, b_change])
-  assert.deepStrictEqual(only_a, names(['a-only', 'core', 'mid', 'via-mid']))
-  assert.deepStrictEqual(only_b, names(['b-only', 'core', 'mid', 'via-mid']))
+  assert.deepStrictEqual(only_a, ['a-only', 'core', 'mid', 'via-mid'])
+  assert.deepStrictEqual(only_b, ['b-only', 'core', 'mid', 'via-mid'])
   let union = only_a.concat(only_b)
   union.sort()
   dedup(union)
@@ -137,7 +136,7 @@ test('test_changed_files_reaching_shared_file_via_different_symbols', () => {
     ['a', 'b'],
     ['z-a', 'b'],
   ]) {
-    const [_tmp, root] = shared_mid_repo(a_file, b_file, SHARED_MID_SCENARIOS)
+    const root = shared_mid_repo(a_file, b_file, SHARED_MID_SCENARIOS)
     const [only_a, only_b, both] = SHARED_MID_SCENARIOS.map(([branch]) => {
       git_in(root, ['checkout', '-q', branch])
       return affected_in(root, shared_mid_projects()).sort()
@@ -153,7 +152,7 @@ test('test_changed_files_reaching_shared_file_via_different_symbols', () => {
 // With a report, a multi-file diff records exactly the causes the single-file diffs record
 // between them.
 test('test_report_causes_multi_file_equal_union_of_single_file_reports', () => {
-  const [_tmp, root] = shared_mid_repo('a', 'b', SHARED_MID_SCENARIOS)
+  const root = shared_mid_repo('a', 'b', SHARED_MID_SCENARIOS)
   // A sorted set of [project, cause] pairs, with stable key order.
   const causes_on = (branch) => {
     git_in(root, ['checkout', '-q', branch])
@@ -194,7 +193,7 @@ test('test_barrel_named_reexport_affects_consumer', () => {
   }
 }
 `
-  const [_tmp, root] = scaffold_repo([
+  const root = scaffold_repo([
     [
       'libs/my-lib/src/utils.ts',
       `export function helper() {
@@ -228,8 +227,8 @@ export function run() {
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'change helper'])
   const affected = affected_in(root, [
-    barrel_project('my-lib', 'libs/my-lib/src'),
-    barrel_project('my-app', 'apps/my-app/src'),
+    make_project('my-lib', 'libs/my-lib/src'),
+    make_project('my-app', 'apps/my-app/src'),
   ])
   assert.ok(affected.includes('my-lib'), `my-lib should be affected (file changed). Got: ${JSON.stringify(affected)}`)
   assert.ok(
@@ -250,7 +249,7 @@ test('test_barrel_of_barrels_multi_hop_reexport', () => {
   }
 }
 `
-  const [_tmp, root] = scaffold_repo([
+  const root = scaffold_repo([
     [
       'libs/my-lib/src/inner/utils.ts',
       `export function helper() {
@@ -289,8 +288,8 @@ export function run() {
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'change helper'])
   const affected = affected_in(root, [
-    barrel_project('my-lib', 'libs/my-lib/src'),
-    barrel_project('my-app', 'apps/my-app/src'),
+    make_project('my-lib', 'libs/my-lib/src'),
+    make_project('my-app', 'apps/my-app/src'),
   ])
   assert.ok(
     affected.includes('my-app'),
@@ -309,7 +308,7 @@ test('test_wildcard_reexport_affects_consumer', () => {
   }
 }
 `
-  const [_tmp, root] = scaffold_repo([
+  const root = scaffold_repo([
     [
       'libs/my-lib/src/utils.ts',
       `export function helper() {
@@ -343,8 +342,8 @@ export function run() {
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'change helper'])
   const affected = affected_in(root, [
-    barrel_project('my-lib', 'libs/my-lib/src'),
-    barrel_project('my-app', 'apps/my-app/src'),
+    make_project('my-lib', 'libs/my-lib/src'),
+    make_project('my-app', 'apps/my-app/src'),
   ])
   assert.ok(
     affected.includes('my-app'),
@@ -364,7 +363,7 @@ test('test_barrel_consumer_of_other_symbol_not_affected', () => {
   }
 }
 `
-  const [_tmp, root] = scaffold_repo([
+  const root = scaffold_repo([
     [
       'libs/my-lib/src/utils.ts',
       `export function helper() {
@@ -415,9 +414,9 @@ export function run() {
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'change helper'])
   const affected = affected_in(root, [
-    barrel_project('my-lib', 'libs/my-lib/src'),
-    barrel_project('consumer-helper', 'apps/consumer-helper/src'),
-    barrel_project('consumer-other', 'apps/consumer-other/src'),
+    make_project('my-lib', 'libs/my-lib/src'),
+    make_project('consumer-helper', 'apps/consumer-helper/src'),
+    make_project('consumer-other', 'apps/consumer-other/src'),
   ])
   assert.ok(
     affected.includes('consumer-helper'),

@@ -10,7 +10,7 @@ import {
   discover_projects,
   find_affected,
   git_in,
-  mkdirp,
+  make_project,
   tempdir,
   write,
 } from './helpers.mjs'
@@ -245,23 +245,17 @@ test('test_workspace_root_project_not_over_attributed', () => {
   // root==""/"." guard in ProjectIndex::new(), its root would prefix-match every
   // path in the repo and a change to any nested project's config file would
   // incorrectly cascade to the workspace project.
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   git_in(root, ['init', '-q'])
-  git_in(root, ['config', 'user.email', 'test@example.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   write(J(root, 'nx.json'), '{}')
   // Workspace-root project (root == cwd)
   write(J(root, 'project.json'), '{ "name": "workspace", "sourceRoot": "src" }')
-  mkdirp(J(root, 'src'))
   write(
     J(root, 'src/main.ts'),
     `export const a = 1;
 `,
   )
   // Nested project with sourceRoot != root
-  mkdirp(J(root, 'libs/lib-a/src'))
   write(J(root, 'libs/lib-a/project.json'), '{ "name": "lib-a", "sourceRoot": "libs/lib-a/src" }')
   write(
     J(root, 'libs/lib-a/src/index.ts'),
@@ -295,14 +289,9 @@ test('test_spec_file_change_affects_owning_project', () => {
   // excludes *.spec.ts. A direct change to a spec file must still mark
   // lib-a as affected — tsconfig excludes define compilation scope, not
   // project ownership.
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   git_in(root, ['init', '-q'])
-  git_in(root, ['config', 'user.email', 'test@example.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   write(J(root, 'nx.json'), '{}')
-  mkdirp(J(root, 'libs/lib-a/src'))
   write(J(root, 'libs/lib-a/project.json'), '{ "name": "lib-a", "sourceRoot": "libs/lib-a/src" }')
   write(J(root, 'libs/lib-a/tsconfig.lib.json'), '{ "exclude": ["**/*.spec.ts", "**/*.stories.tsx"] }')
   write(
@@ -360,33 +349,9 @@ export function unusedFn() {
     base: main_sha,
     head: head_sha,
     projects: [
-      {
-        name: 'proj1',
-        root: 'proj1',
-        sourceRoot: 'proj1',
-        tsConfig: 'proj1/tsconfig.json',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'proj2',
-        root: 'proj2',
-        sourceRoot: 'proj2',
-        tsConfig: 'proj2/tsconfig.json',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'proj3',
-        root: 'proj3',
-        sourceRoot: 'proj3',
-        tsConfig: 'proj3/tsconfig.json',
-        implicitDependencies: ['proj1'],
-        configDependencies: [],
-        targets: [],
-      },
+      make_project('proj1', 'proj1', 'proj1', { tsConfig: 'proj1/tsconfig.json' }),
+      make_project('proj2', 'proj2', 'proj2', { tsConfig: 'proj2/tsconfig.json' }),
+      make_project('proj3', 'proj3', 'proj3', { tsConfig: 'proj3/tsconfig.json', implicitDependencies: ['proj1'] }),
     ],
     lockfileStrategy: 'none',
   }

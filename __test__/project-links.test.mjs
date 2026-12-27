@@ -11,11 +11,8 @@ import {
   affected_after_raw_lib_edit,
   affected_in,
   assert_only_widget_consumer_affected,
-  barrel_project,
-  dirname,
   git_in,
-  mkdirp,
-  names,
+  make_project,
   tempdir,
   write,
 } from './helpers.mjs'
@@ -194,8 +191,7 @@ test('test_target_defaults_array_form', () => {
 /// per preceding CRLF, so a change to `c` (line 3) resolved to `b`: the app
 /// consuming `c` was missed and the app consuming `b` was wrongly marked.
 test('test_crlf_lib_change_affects_consumer_of_changed_line_only', () => {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   const lib_base = 'export const a = 1;\r\nexport const b = 2;\r\nexport const c = 3;\r\nexport const d = 4;\r\n'
   const files = [
     [
@@ -209,14 +205,8 @@ test('test_crlf_lib_change_affects_consumer_of_changed_line_only', () => {
     ['tsconfig.base.json', '{ "compilerOptions": { "paths": { "@scope/lib": ["libs/lib/src/index.ts"] } } }'],
   ]
   git_in(root, ['init'])
-  git_in(root, ['config', 'core.autocrlf', 'false'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   for (const [rel, contents] of files) {
-    const path = J(root, rel)
-    mkdirp(dirname(path))
-    write(path, contents)
+    write(J(root, rel), contents)
   }
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
@@ -228,9 +218,9 @@ test('test_crlf_lib_change_affects_consumer_of_changed_line_only', () => {
   write(J(root, 'libs/lib/src/index.ts'), lib_base.replaceAll('export const c = 3;', 'export const c = 30;'))
   git_in(root, ['commit', '-am', 'change c'])
   const affected = affected_in(root, [
-    barrel_project('lib', 'libs/lib/src'),
-    barrel_project('app-b', 'apps/app-b/src'),
-    barrel_project('app-c', 'apps/app-c/src'),
+    make_project('lib', 'libs/lib/src'),
+    make_project('app-b', 'apps/app-b/src'),
+    make_project('app-c', 'apps/app-c/src'),
   ])
   assert.ok(affected.includes('app-c'), `app-c consumes the changed \`c\`; got ${JSON.stringify(affected)}`)
   assert.ok(!affected.includes('app-b'), `app-b consumes the unchanged \`b\`; got ${JSON.stringify(affected)}`)

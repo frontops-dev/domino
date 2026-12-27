@@ -11,7 +11,7 @@ import {
   git_in,
   isEmpty,
   lockfile_projects,
-  mkdirp,
+  make_project,
   range,
   setup_lockfile_test_repo,
   tempdir,
@@ -19,7 +19,7 @@ import {
 } from './helpers.mjs'
 
 test('test_lockfile_direct_strategy_detects_importing_project', () => {
-  const [_tmp, root] = setup_lockfile_test_repo()
+  const root = setup_lockfile_test_repo()
   // Create feature branch and bump lib-a version in lockfile
   git_in(root, ['checkout', '-b', 'feature'])
   write(
@@ -53,7 +53,7 @@ test('test_lockfile_direct_strategy_detects_importing_project', () => {
 })
 
 test('test_lockfile_full_strategy_traces_reference_chain', () => {
-  const [_tmp, root] = setup_lockfile_test_repo()
+  const root = setup_lockfile_test_repo()
   git_in(root, ['checkout', '-b', 'feature'])
   write(
     J(root, 'package-lock.json'),
@@ -87,7 +87,7 @@ test('test_lockfile_full_strategy_traces_reference_chain', () => {
 })
 
 test('test_lockfile_none_strategy_ignores_lockfile_changes', () => {
-  const [_tmp, root] = setup_lockfile_test_repo()
+  const root = setup_lockfile_test_repo()
   git_in(root, ['checkout', '-b', 'feature'])
   write(
     J(root, 'package-lock.json'),
@@ -119,7 +119,7 @@ test('test_lockfile_none_strategy_ignores_lockfile_changes', () => {
 })
 
 test('test_lockfile_transitive_dep_change_resolves_to_direct', () => {
-  const [_tmp, root] = setup_lockfile_test_repo()
+  const root = setup_lockfile_test_repo()
   git_in(root, ['checkout', '-b', 'feature'])
   // Only bump the nested dep (lib-nested), not lib-a itself
   write(
@@ -152,7 +152,7 @@ test('test_lockfile_transitive_dep_change_resolves_to_direct', () => {
 })
 
 test('test_lockfile_no_change_zero_impact', () => {
-  const [_tmp, root] = setup_lockfile_test_repo()
+  const root = setup_lockfile_test_repo()
   git_in(root, ['checkout', '-b', 'feature'])
   // Only change a source file, not the lockfile
   write(
@@ -186,14 +186,11 @@ test('test_lockfile_no_change_zero_impact', () => {
 /// because Grid.stories.tsx imports SharedType. With the fix, the stories file
 /// is excluded from project ownership, so ui-widgets is not affected.
 test('test_tsconfig_exclude_prevents_false_positive_via_stories', () => {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   // -- scaffold monorepo --
   const shared_src = J(root, 'shared-types/src')
   const widgets_src = J(root, 'ui-widgets/src')
   const widgets_dir = J(root, 'ui-widgets')
-  mkdirp(shared_src)
-  mkdirp(widgets_src)
   write(
     J(shared_src, 'types.ts'),
     `export interface SharedType {
@@ -237,9 +234,6 @@ export const mockData: SharedType = { name: 'test' };
   )
   // -- init git --
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
   // -- feature branch: change SharedType --
@@ -259,23 +253,8 @@ export const mockData: SharedType = { name: 'test' };
     cwd: root,
     base: 'main',
     projects: [
-      {
-        name: 'shared-types',
-        root: 'shared-types/src',
-        sourceRoot: 'shared-types/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'ui-widgets',
-        root: 'ui-widgets/src',
-        sourceRoot: 'ui-widgets/src',
-        tsConfig: J(widgets_dir, 'tsconfig.lib.json'),
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
+      make_project('shared-types', 'shared-types/src'),
+      make_project('ui-widgets', 'ui-widgets/src', 'ui-widgets/src', { tsConfig: J(widgets_dir, 'tsconfig.lib.json') }),
     ],
     lockfileStrategy: 'none',
   }
@@ -294,13 +273,10 @@ export const mockData: SharedType = { name: 'test' };
 /// Complement to the above: when a non-excluded file in ui-widgets imports
 /// from shared-types, ui-widgets IS correctly marked as affected.
 test('test_tsconfig_exclude_does_not_suppress_real_dependencies', () => {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   const shared_src = J(root, 'shared-types/src')
   const widgets_src = J(root, 'ui-widgets/src')
   const widgets_dir = J(root, 'ui-widgets')
-  mkdirp(shared_src)
-  mkdirp(widgets_src)
   write(
     J(shared_src, 'types.ts'),
     `export interface SharedType {
@@ -338,9 +314,6 @@ export const mockData: SharedType = { name: 'test' };
 }`,
   )
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
   git_in(root, ['checkout', '-b', 'feature'])
@@ -358,23 +331,8 @@ export const mockData: SharedType = { name: 'test' };
     cwd: root,
     base: 'main',
     projects: [
-      {
-        name: 'shared-types',
-        root: 'shared-types/src',
-        sourceRoot: 'shared-types/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'ui-widgets',
-        root: 'ui-widgets/src',
-        sourceRoot: 'ui-widgets/src',
-        tsConfig: J(widgets_dir, 'tsconfig.lib.json'),
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
+      make_project('shared-types', 'shared-types/src'),
+      make_project('ui-widgets', 'ui-widgets/src', 'ui-widgets/src', { tsConfig: J(widgets_dir, 'tsconfig.lib.json') }),
     ],
     lockfileStrategy: 'none',
   }

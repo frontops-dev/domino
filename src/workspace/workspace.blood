@@ -538,16 +538,7 @@ pub fn get_workspace_patterns(cwd: str) -> Vec<str> needs { std.sys.Fs } fails {
         let .Some(val) = domino.parse_json(content) else {
             fail domino.domino_err("Failed to parse package.json")
         }
-        if val.get_view("workspaces") is .Some(ws) {
-            if domino.json_str_list(ws) is .Some(list) {
-                return domino.normalize_workspace_patterns(list)
-            }
-            if ws.get_view("packages") is .Some(pkgs) {
-                if domino.json_str_list(pkgs) is .Some(list) {
-                    return domino.normalize_workspace_patterns(list)
-                }
-            }
-        }
+        return domino.package_json_workspace_patterns(val)
     }
     []
 }

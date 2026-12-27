@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { J, find_affected, git_in, mkdirp, names, tempdir, write } from './helpers.mjs'
+import { J, find_affected, git_in, make_project, tempdir, write } from './helpers.mjs'
 
 /// Integration test: `.js`-extension imports resolve to `.ts`/`.tsx` files.
 ///
@@ -11,17 +11,14 @@ import { J, find_affected, git_in, mkdirp, names, tempdir, write } from './helpe
 /// `.js` extensions (the common ESM-in-TypeScript pattern). Verifies that when
 /// a function in `lib` is changed, `app` is correctly detected as affected.
 test('test_js_to_ts_extension_resolution', () => {
-  const tmp = tempdir()
   // Canonicalize to resolve symlinks (e.g. /var -> /private/var on macOS),
   // ensuring path consistency with the resolver's canonicalized output.
-  const root = tmp
+  const root = tempdir()
   // -- scaffold monorepo ------------------------------------------------
   // lib/src/utils.ts  — the source file
   // app/src/index.ts  — imports from lib using .js extensions
   const lib_src = J(root, 'lib/src')
   const app_src = J(root, 'app/src')
-  mkdirp(lib_src)
-  mkdirp(app_src)
   write(
     J(lib_src, 'utils.ts'),
     `export function helper() {
@@ -51,9 +48,6 @@ export function main() {
   write(J(root, 'app/package.json'), '{"name": "@test/app", "version": "0.0.0"}')
   // -- init git repo & baseline commit -----------------------------------
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
   // -- create feature branch with a change in lib ------------------------
@@ -71,10 +65,7 @@ export function main() {
   const config = {
     cwd: root,
     base: 'main',
-    projects: [
-      { name: 'lib', root: 'lib', sourceRoot: 'lib', implicitDependencies: [], configDependencies: [], targets: [] },
-      { name: 'app', root: 'app', sourceRoot: 'app', implicitDependencies: [], configDependencies: [], targets: [] },
-    ],
+    projects: [make_project('lib', 'lib'), make_project('app', 'app')],
     lockfileStrategy: 'none',
   }
   const result = find_affected(config)
@@ -87,14 +78,11 @@ export function main() {
 })
 
 test('test_jsx_to_tsx_extension_resolution', () => {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   // lib/src/Widget.tsx — the source file (TSX)
   // app/src/index.ts  — imports Widget using .jsx extension
   const lib_src = J(root, 'lib/src')
   const app_src = J(root, 'app/src')
-  mkdirp(lib_src)
-  mkdirp(app_src)
   write(
     J(lib_src, 'Widget.tsx'),
     `export const Widget = () => null;
@@ -114,9 +102,6 @@ export function main() {
   write(J(root, 'app/package.json'), '{"name": "@test/app", "version": "0.0.0"}')
   // -- init git repo & baseline commit -----------------------------------
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
   // -- create feature branch with a change in lib ------------------------
@@ -132,10 +117,7 @@ export function main() {
   const config = {
     cwd: root,
     base: 'main',
-    projects: [
-      { name: 'lib', root: 'lib', sourceRoot: 'lib', implicitDependencies: [], configDependencies: [], targets: [] },
-      { name: 'app', root: 'app', sourceRoot: 'app', implicitDependencies: [], configDependencies: [], targets: [] },
-    ],
+    projects: [make_project('lib', 'lib'), make_project('app', 'app')],
     lockfileStrategy: 'none',
   }
   const result = find_affected(config)
@@ -154,13 +136,10 @@ export function main() {
 /// using `.js` extensions. The resolver alias maps `@test/lib` → `lib/src`, and
 /// `extension_alias` remaps `.js` → `.ts`/`.tsx`/`.js`.
 test('test_bare_specifier_js_extension_alias', () => {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   // -- scaffold monorepo ------------------------------------------------
   const lib_src = J(root, 'lib/src')
   const app_src = J(root, 'app/src')
-  mkdirp(lib_src)
-  mkdirp(app_src)
   write(
     J(lib_src, 'utils.ts'),
     `export function helper() {
@@ -190,9 +169,6 @@ export function main() {
   write(J(root, 'app/package.json'), '{"name": "@test/app", "version": "0.0.0"}')
   // -- init git repo & baseline commit -----------------------------------
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
   // -- create feature branch with a change in lib ------------------------
@@ -210,24 +186,7 @@ export function main() {
   const config = {
     cwd: root,
     base: 'main',
-    projects: [
-      {
-        name: '@test/lib',
-        root: 'lib',
-        sourceRoot: 'lib',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: '@test/app',
-        root: 'app',
-        sourceRoot: 'app',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-    ],
+    projects: [make_project('@test/lib', 'lib'), make_project('@test/app', 'app')],
     lockfileStrategy: 'none',
   }
   const result = find_affected(config)
@@ -254,13 +213,10 @@ export function main() {
 /// `@scope/my-lib` was classified as external and silently dropped from the
 /// import index — breaking cross-project affected detection.
 test('test_tsconfig_path_alias_differs_from_project_name', () => {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   // -- scaffold monorepo ------------------------------------------------
   const lib_src = J(root, 'libs/my-lib/src')
   const app_src = J(root, 'apps/my-app/src')
-  mkdirp(lib_src)
-  mkdirp(app_src)
   write(
     J(lib_src, 'index.ts'),
     `export { helper } from './utils';
@@ -295,9 +251,6 @@ export function run() {
   )
   // -- init git repo & baseline commit -----------------------------------
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
   // -- create feature branch with a change in lib ------------------------
@@ -315,24 +268,7 @@ export function run() {
   const config = {
     cwd: root,
     base: 'main',
-    projects: [
-      {
-        name: 'my-lib',
-        root: 'libs/my-lib/src',
-        sourceRoot: 'libs/my-lib/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'my-app',
-        root: 'apps/my-app/src',
-        sourceRoot: 'apps/my-app/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-    ],
+    projects: [make_project('my-lib', 'libs/my-lib/src'), make_project('my-app', 'apps/my-app/src')],
     lockfileStrategy: 'none',
   }
   const result = find_affected(config)
@@ -357,12 +293,9 @@ export function run() {
 /// No tsconfig path covers that specifier. Before the fix it was classified as
 /// an external package and the consumer was never marked affected.
 test('test_package_json_name_differs_from_nx_project_name', () => {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   const lib_src = J(root, 'libs/feature/src')
   const app_src = J(root, 'apps/web/src')
-  mkdirp(lib_src)
-  mkdirp(app_src)
   write(J(root, 'libs/feature/package.json'), '{ "name": "@scope/my-lib" }')
   write(
     J(lib_src, 'widget.ts'),
@@ -381,9 +314,6 @@ export function run() {
 `,
   )
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
   git_in(root, ['checkout', '-b', 'feature'])
@@ -400,22 +330,8 @@ export function run() {
     cwd: root,
     base: 'main',
     projects: [
-      {
-        name: 'my-lib',
-        root: 'libs/feature',
-        sourceRoot: 'libs/feature/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'my-app',
-        root: 'apps/web',
-        sourceRoot: 'apps/web/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
+      make_project('my-lib', 'libs/feature', 'libs/feature/src'),
+      make_project('my-app', 'apps/web', 'apps/web/src'),
     ],
     lockfileStrategy: 'none',
   }
@@ -440,14 +356,10 @@ export function run() {
 /// deliberately-permissive extension-less resolution — real TypeScript under
 /// `node16`/`nodenext` module resolution would require the explicit `.mts` extension.
 test('test_mts_source_file_traced_across_projects', () => {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   const proj_a_src = J(root, 'proj-a/src')
   const proj_b_src = J(root, 'proj-b/src')
   const proj_c_src = J(root, 'proj-c/src')
-  mkdirp(proj_a_src)
-  mkdirp(proj_b_src)
-  mkdirp(proj_c_src)
   write(
     J(proj_a_src, 'utils.mts'),
     `export function computeValue(): number {
@@ -477,9 +389,6 @@ export function run() {
 `,
   )
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
   git_in(root, ['checkout', '-b', 'feature'])
@@ -496,30 +405,9 @@ export function run() {
     cwd: root,
     base: 'main',
     projects: [
-      {
-        name: 'proj-a',
-        root: 'proj-a',
-        sourceRoot: 'proj-a/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'proj-b',
-        root: 'proj-b',
-        sourceRoot: 'proj-b/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'proj-c',
-        root: 'proj-c',
-        sourceRoot: 'proj-c/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
+      make_project('proj-a', 'proj-a', 'proj-a/src'),
+      make_project('proj-b', 'proj-b', 'proj-b/src'),
+      make_project('proj-c', 'proj-c', 'proj-c/src'),
     ],
     lockfileStrategy: 'none',
   }
@@ -551,17 +439,12 @@ export function run() {
 ///
 /// `proj-c` doesn't reference (or own) any of them and must stay unaffected.
 test('test_batch_asset_scan_attributes_references_per_project', () => {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   // -- scaffold monorepo ------------------------------------------------
   const assets_dir = J(root, 'assets')
   const proj_a_src = J(root, 'proj-a/src')
   const proj_b_src = J(root, 'proj-b/src')
   const proj_c_src = J(root, 'proj-c/src')
-  mkdirp(assets_dir)
-  mkdirp(proj_a_src)
-  mkdirp(proj_b_src)
-  mkdirp(proj_c_src)
   // Assets live outside any project root, so being "affected" here can only
   // come from the reference scan, not from direct ownership.
   write(J(assets_dir, 'icon1.svg'), '<svg>one</svg>')
@@ -598,9 +481,6 @@ export function Panel() {
   )
   // -- init git repo & baseline commit -----------------------------------
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
   // -- create feature branch that changes ALL three assets in one commit --
@@ -615,30 +495,9 @@ export function Panel() {
     cwd: root,
     base: 'main',
     projects: [
-      {
-        name: 'proj-a',
-        root: 'proj-a/src',
-        sourceRoot: 'proj-a/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'proj-b',
-        root: 'proj-b/src',
-        sourceRoot: 'proj-b/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'proj-c',
-        root: 'proj-c/src',
-        sourceRoot: 'proj-c/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
+      make_project('proj-a', 'proj-a/src'),
+      make_project('proj-b', 'proj-b/src'),
+      make_project('proj-c', 'proj-c/src'),
     ],
     lockfileStrategy: 'none',
   }
@@ -667,14 +526,10 @@ export function Panel() {
 /// deliberately-permissive extension-less resolution — real TypeScript under
 /// `node16`/`nodenext` module resolution would require the explicit `.mjs` extension.
 test('test_mjs_source_file_traced_across_projects', () => {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   const proj_a_src = J(root, 'proj-a/src')
   const proj_b_src = J(root, 'proj-b/src')
   const proj_c_src = J(root, 'proj-c/src')
-  mkdirp(proj_a_src)
-  mkdirp(proj_b_src)
-  mkdirp(proj_c_src)
   write(
     J(proj_a_src, 'utils.mjs'),
     `export function computeValue() {
@@ -701,9 +556,6 @@ export function run() {
 `,
   )
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
   git_in(root, ['checkout', '-b', 'feature'])
@@ -720,30 +572,9 @@ export function run() {
     cwd: root,
     base: 'main',
     projects: [
-      {
-        name: 'proj-a',
-        root: 'proj-a',
-        sourceRoot: 'proj-a/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'proj-b',
-        root: 'proj-b',
-        sourceRoot: 'proj-b/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'proj-c',
-        root: 'proj-c',
-        sourceRoot: 'proj-c/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
+      make_project('proj-a', 'proj-a', 'proj-a/src'),
+      make_project('proj-b', 'proj-b', 'proj-b/src'),
+      make_project('proj-c', 'proj-c', 'proj-c/src'),
     ],
     lockfileStrategy: 'none',
   }
@@ -767,14 +598,10 @@ export function run() {
 /// convention (`./utils.mjs` on disk as `utils.mts`) must resolve via `extension_alias`,
 /// mirroring the existing `.js` -> `.ts` alias.
 test('test_mjs_import_resolves_to_mts_source', () => {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   const lib_src = J(root, 'lib/src')
   const app_src = J(root, 'app/src')
   const other_src = J(root, 'other/src')
-  mkdirp(lib_src)
-  mkdirp(app_src)
-  mkdirp(other_src)
   write(
     J(lib_src, 'utils.mts'),
     `export function helper(): string {
@@ -800,9 +627,6 @@ export function main() {
 `,
   )
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
   git_in(root, ['checkout', '-b', 'feature'])
@@ -819,30 +643,9 @@ export function main() {
     cwd: root,
     base: 'main',
     projects: [
-      {
-        name: 'lib',
-        root: 'lib',
-        sourceRoot: 'lib/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'app',
-        root: 'app',
-        sourceRoot: 'app/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'other',
-        root: 'other',
-        sourceRoot: 'other/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
+      make_project('lib', 'lib', 'lib/src'),
+      make_project('app', 'app', 'app/src'),
+      make_project('other', 'other', 'other/src'),
     ],
     lockfileStrategy: 'none',
   }
@@ -866,14 +669,10 @@ export function main() {
 /// convention (`./helper.cjs` on disk as `helper.cts`) must resolve via `extension_alias`,
 /// mirroring [`test_mjs_import_resolves_to_mts_source`] but for the CJS side of the alias.
 test('test_cjs_import_resolves_to_cts_source', () => {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   const lib_src = J(root, 'lib/src')
   const app_src = J(root, 'app/src')
   const other_src = J(root, 'other/src')
-  mkdirp(lib_src)
-  mkdirp(app_src)
-  mkdirp(other_src)
   write(
     J(lib_src, 'helper.cts'),
     `export function helper(): string {
@@ -899,9 +698,6 @@ export function main() {
 `,
   )
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
   git_in(root, ['checkout', '-b', 'feature'])
@@ -918,30 +714,9 @@ export function main() {
     cwd: root,
     base: 'main',
     projects: [
-      {
-        name: 'lib',
-        root: 'lib',
-        sourceRoot: 'lib/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'app',
-        root: 'app',
-        sourceRoot: 'app/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'other',
-        root: 'other',
-        sourceRoot: 'other/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
+      make_project('lib', 'lib', 'lib/src'),
+      make_project('app', 'app', 'app/src'),
+      make_project('other', 'other', 'other/src'),
     ],
     lockfileStrategy: 'none',
   }
@@ -966,11 +741,9 @@ export function main() {
 /// This tests the scenario described in issue #38 where variant builds (e.g., MV2 vs MV3)
 /// point to the same source directory but only one was reported as affected.
 test('test_shared_source_root_all_projects_affected', () => {
-  const tmp = tempdir()
-  const root = tmp
+  const root = tempdir()
   // Create project structure with shared sourceRoot
   const shared_src = J(J(J(root, 'projects'), 'app-desktop'), 'src')
-  mkdirp(shared_src)
   // Create a source file
   write(
     J(shared_src, 'main.ts'),
@@ -981,9 +754,6 @@ test('test_shared_source_root_all_projects_affected', () => {
   )
   // Init git repo
   git_in(root, ['init'])
-  git_in(root, ['config', 'user.email', 'test@test.com'])
-  git_in(root, ['config', 'user.name', 'Test'])
-  git_in(root, ['branch', '-M', 'main'])
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-m', 'initial'])
   // Create feature branch with a change
@@ -1002,22 +772,8 @@ test('test_shared_source_root_all_projects_affected', () => {
     cwd: root,
     base: 'main',
     projects: [
-      {
-        name: 'app-desktop',
-        root: 'projects/app-desktop/src',
-        sourceRoot: 'projects/app-desktop/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
-      {
-        name: 'app-desktop-mv3',
-        root: 'projects/app-desktop/src',
-        sourceRoot: 'projects/app-desktop/src',
-        implicitDependencies: [],
-        configDependencies: [],
-        targets: [],
-      },
+      make_project('app-desktop', 'projects/app-desktop/src'),
+      make_project('app-desktop-mv3', 'projects/app-desktop/src'),
     ],
     lockfileStrategy: 'none',
   }

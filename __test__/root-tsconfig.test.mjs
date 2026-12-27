@@ -26,7 +26,6 @@ import {
   find_affected_with_report,
   git_in,
   isEmpty,
-  names,
   range,
   scaffold_lib_app_repo,
   write,
@@ -61,7 +60,7 @@ test('test_nested_tsconfig_change_affects_only_owning_project', () => {
 /// path, not alias resolution itself (that is
 /// `test_tsconfig_path_alias_differs_from_project_name`).
 test('test_root_tsconfig_change_in_generic_workspace_affects_all', () => {
-  let [_tmp, root, config] = scaffold_lib_app_repo(`export const widget = () => 1;
+  let [root, config] = scaffold_lib_app_repo(`export const widget = () => 1;
 `)
   config.rootTsconfigStrategy = 'all'
   git_in(root, ['checkout', '-b', 'feature'])
@@ -87,7 +86,7 @@ test('test_root_tsconfig_change_in_generic_workspace_affects_all', () => {
 /// (`lib`) differs from the alias its importer uses (`@scope/lib`): re-targeting
 /// the alias affects the importer only.
 test('test_root_tsconfig_aliases_in_generic_workspace', () => {
-  let [_tmp, root, config] = scaffold_lib_app_repo(`export const widget = () => 1;
+  let [root, config] = scaffold_lib_app_repo(`export const widget = () => 1;
 `)
   write(
     J(root, 'libs/lib/src/v2.ts'),
@@ -142,7 +141,7 @@ test('test_root_tsconfig_in_shared_globals_reports_one_trigger', () => {
 test('test_root_tsconfig_aliases_changed_target', () => {
   const repo = alias_repo()
   repo.change_and_commit('tsconfig.base.json', alias_tsconfig(A_OTHER, '', ''))
-  assert.deepStrictEqual(affected_with_root_tsconfig_strategy(repo, 'aliases'), names(USES_ACME_A))
+  assert.deepStrictEqual(affected_with_root_tsconfig_strategy(repo, 'aliases'), USES_ACME_A)
 })
 
 /// A workspace-root project with no sourceRoot owns every path, so it is
@@ -184,7 +183,7 @@ test('test_root_tsconfig_aliases_workspace_root_project', () => {
     ['libs/lib-y/jest.config.json', mention],
   ])
   repo.change_and_commit('tsconfig.base.json', tsconfig(A_OTHER))
-  assert.deepStrictEqual(affected_with_root_tsconfig_strategy(repo, 'aliases'), names(['lib-y', 'workspace']))
+  assert.deepStrictEqual(affected_with_root_tsconfig_strategy(repo, 'aliases'), ['lib-y', 'workspace'])
 })
 
 /// A workspace-root project with sourceRoot `src` owns no top-level file, so
@@ -235,7 +234,7 @@ import { a } from '@acme/a';
     ['libs/lib-y/jest.config.json', mention],
   ])
   repo.change_and_commit('tsconfig.base.json', tsconfig(A_OTHER))
-  assert.deepStrictEqual(affected_with_root_tsconfig_strategy(repo, 'aliases'), names(['lib-y', 'workspace']))
+  assert.deepStrictEqual(affected_with_root_tsconfig_strategy(repo, 'aliases'), ['lib-y', 'workspace'])
 })
 
 /// Aliases is the default strategy.
@@ -244,7 +243,7 @@ test('test_root_tsconfig_aliases_is_the_default', () => {
   repo.change_and_commit('tsconfig.base.json', alias_tsconfig(A_OTHER, '', ''))
   let affected = repo.get_affected()
   affected.sort()
-  assert.deepStrictEqual(affected, names(USES_ACME_A))
+  assert.deepStrictEqual(affected, USES_ACME_A)
 })
 
 /// A removed alias still re-routes the imports that use it, even though they
@@ -258,7 +257,7 @@ test('test_root_tsconfig_aliases_removed_alias', () => {
   )
   assert.ok(!without_a.includes('"@acme/a":'))
   repo.change_and_commit('tsconfig.base.json', without_a)
-  assert.deepStrictEqual(affected_with_root_tsconfig_strategy(repo, 'aliases'), names(USES_ACME_A))
+  assert.deepStrictEqual(affected_with_root_tsconfig_strategy(repo, 'aliases'), USES_ACME_A)
 })
 
 /// An added alias re-routes imports that already used its name.
@@ -273,7 +272,7 @@ test('test_root_tsconfig_aliases_added_alias', () => {
       '',
     ),
   )
-  assert.deepStrictEqual(affected_with_root_tsconfig_strategy(repo, 'aliases'), names(['lib-k']))
+  assert.deepStrictEqual(affected_with_root_tsconfig_strategy(repo, 'aliases'), ['lib-k'])
 })
 
 /// A `prefix/*` alias matches every specifier under the prefix, including a
@@ -285,7 +284,7 @@ test('test_root_tsconfig_aliases_wildcard_alias', () => {
     '"@acme/a/*": ["libs/lib-a/src/other/*"]',
   )
   repo.change_and_commit('tsconfig.base.json', tsconfig)
-  assert.deepStrictEqual(affected_with_root_tsconfig_strategy(repo, 'aliases'), names(['lib-e']))
+  assert.deepStrictEqual(affected_with_root_tsconfig_strategy(repo, 'aliases'), ['lib-e'])
 })
 
 /// A file that reaches a changed alias through `require()`, a side-effect
@@ -296,22 +295,19 @@ test('test_root_tsconfig_aliases_wildcard_alias', () => {
 test('test_root_tsconfig_aliases_traces_exports_of_unstructured_users', () => {
   const repo = alias_consumer_repo()
   repo.change_and_commit('tsconfig.base.json', alias_consumer_tsconfig(A_OTHER, B_INDEX))
-  assert.deepStrictEqual(
-    affected_with_root_tsconfig_strategy(repo, 'aliases'),
-    names([
-      'lib-dyn',
-      'lib-dyn-user',
-      'lib-mixed',
-      'lib-mixed-user',
-      'lib-req',
-      'lib-req-user',
-      'lib-same',
-      'lib-same-user',
-      'lib-side',
-      'lib-side-user',
-      'lib-struct',
-    ]),
-  )
+  assert.deepStrictEqual(affected_with_root_tsconfig_strategy(repo, 'aliases'), [
+    'lib-dyn',
+    'lib-dyn-user',
+    'lib-mixed',
+    'lib-mixed-user',
+    'lib-req',
+    'lib-req-user',
+    'lib-same',
+    'lib-same-user',
+    'lib-side',
+    'lib-side-user',
+    'lib-struct',
+  ])
 })
 
 /// A structured import of one changed alias does not stand in for a `require`
@@ -321,7 +317,7 @@ test('test_root_tsconfig_aliases_traces_exports_of_mixed_users', () => {
   repo.change_and_commit('tsconfig.base.json', alias_consumer_tsconfig(A_INDEX, B_OTHER))
   assert.deepStrictEqual(
     affected_with_root_tsconfig_strategy(repo, 'aliases'),
-    names(['lib-mixed']),
+    ['lib-mixed'],
     "only @acme/b changed: lib-mixed's structured import is traced precisely",
   )
   repo = alias_consumer_repo()
@@ -340,7 +336,7 @@ test('test_root_tsconfig_aliases_jsonc', () => {
     // where sources live`,
   ).replaceAll('"libs/lib-m/src/index.ts"]', '"libs/lib-m/src/index.ts"],')
   repo.change_and_commit('tsconfig.base.json', jsonc)
-  assert.deepStrictEqual(affected_with_root_tsconfig_strategy(repo, 'aliases'), names(USES_ACME_A))
+  assert.deepStrictEqual(affected_with_root_tsconfig_strategy(repo, 'aliases'), USES_ACME_A)
 })
 
 /// Anything besides `paths` changing can affect every project, so it falls back
@@ -398,7 +394,7 @@ test('test_root_tsconfig_aliases_missing_at_base_falls_back_to_all', () => {
   }
   let affected = find_affected(config).affectedProjects
   affected.sort()
-  assert.deepStrictEqual(affected, names(['lib-a', 'lib-b']))
+  assert.deepStrictEqual(affected, ['lib-a', 'lib-b'])
 })
 
 /// `all` affects every project and `none` affects nothing, for the same change.
@@ -552,7 +548,7 @@ export const other = 1;
     ],
   ]
   for (const [case_, source, consumers, expected] of cases) {
-    assert.deepStrictEqual(affected_by_retargeting_through(source, consumers), names(expected), `case: ${case_}`)
+    assert.deepStrictEqual(affected_by_retargeting_through(source, consumers), expected, `case: ${case_}`)
   }
 })
 
@@ -583,7 +579,7 @@ export const other = 1;
         ['lib-forwarded', 'a'],
         ['lib-other', 'other'],
       ]),
-      names(['lib-forwarded', 'lib-x']),
+      ['lib-forwarded', 'lib-x'],
       `case: ${case_}`,
     )
   }
@@ -600,7 +596,7 @@ export const other = 1;
 `,
       [['lib-user', 'other']],
     ),
-    names(['lib-user', 'lib-x']),
+    ['lib-user', 'lib-x'],
   )
 })
 
@@ -621,7 +617,7 @@ test('test_root_tsconfig_strategy_keeps_declared_named_input', () => {
   for (const strategy of ['aliases', 'none']) {
     assert.deepStrictEqual(
       affected_with_root_tsconfig_strategy(repo, strategy),
-      names(['lib-a', 'lib-b']),
+      ['lib-a', 'lib-b'],
       `strategy: ${strategy}`,
     )
   }

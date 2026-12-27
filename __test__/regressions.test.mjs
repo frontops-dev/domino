@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 
 import { discoverProjects, findAffected } from '../index.js'
-import { DOMINO_BIN, git_in, symlinkSync, tempdir, write } from './helpers.mjs'
+import { git_in, runCli, symlinkSync, tempdir, write } from './helpers.mjs'
 
 /**
  * Commit `files` and the symlinks `links` (path to target) on `main`, set the git `config`, write
@@ -31,14 +31,7 @@ function scaffold(files, change, { ignored = {}, links = {}, config = {} } = {})
 }
 
 function run(root, args = ['--json'], { timeout = 20_000, env } = {}) {
-  const result = spawnSync(DOMINO_BIN, ['affected', '--base', 'main', ...args], {
-    cwd: root,
-    encoding: 'utf8',
-    timeout,
-    env: { ...process.env, ...env },
-  })
-  assert.ifError(result.error)
-  return result
+  return runCli(root, ['affected', '--base', 'main', ...args], env, timeout)
 }
 
 function assertAffected(files, change, expected, { timeout, env, ...setup } = {}) {

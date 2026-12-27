@@ -1071,7 +1071,12 @@ priv fn read_if_small(path: str) -> Option<str> needs { std.sys.Fs } {
 
 priv fn extract_workspace_patterns_from_pkg_json(pkg_json: str) -> Vec<str> {
     let .Some(parsed) = parse_json(pkg_json) else { return [] }
-    let .Some(ws) = parsed.get_view("workspaces") else { return [] }
+    package_json_workspace_patterns(parsed)
+}
+
+/// Workspace globs of a parsed package.json: a list, or an object with a `packages` list.
+pub fn package_json_workspace_patterns(pkg: std.json.Value) -> Vec<str> {
+    let .Some(ws) = pkg.get_view("workspaces") else { return [] }
     if json_str_list(ws) is .Some(list) { return normalize_workspace_patterns(list) }
     if ws.get_view("packages") is .Some(pkgs) {
         if json_str_list(pkgs) is .Some(list) { return normalize_workspace_patterns(list) }

@@ -3667,9 +3667,12 @@ priv fn Parser.parse_type_primary(mut p: Parser, depth: u64) {
     // Named type reference `Foo` or qualified `NS.Foo<Bar>`
     if p.lex.is_ident_like() {
         // These take no type arguments: `x as number << 2` is a shift
-        let is_number: bool = p.is_contextual("number") || p.is_contextual("bigint") || p.is_contextual("any")
+        let is_primitive: bool = p.is_contextual("number") || p.is_contextual("bigint") || p.is_contextual("any")
+            || p.is_contextual("never") || p.is_contextual("unknown") || p.is_contextual("string")
+            || p.is_contextual("boolean") || p.is_contextual("symbol") || p.is_contextual("object")
+            || p.is_contextual("undefined")
         p.parse_ts_type_name(depth + 1u64)
-        if !is_number && p.at_type_args() {
+        if !is_primitive && p.at_type_args() {
             p.parse_ts_type_args(depth + 1u64)
         }
     }

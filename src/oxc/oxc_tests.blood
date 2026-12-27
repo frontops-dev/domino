@@ -386,6 +386,18 @@ test "failed arrows below the depth limit terminate quickly" {
     assert parsed.exports.len() == 1u64
 }
 
+test "<< after a primitive type assertion is a shift" {
+    let kinds: [str; 4] = ["never", "unknown", "string", "bigint"]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let kind: str = kinds[i]
+        let parsed = parse_file("assert.ts", "import { b } from './lib';\nexport const v = 3 as ${kind} << b;\n")
+        assert parsed.exports.len() == 1u64
+        assert parsed.find_local_ref_offsets("b").len() == 1u64
+        i += 1u64
+    }
+}
+
 test "arrow functions are recognised in every expression position" {
     let src: str = """
 import { helper, Item } from './lib';

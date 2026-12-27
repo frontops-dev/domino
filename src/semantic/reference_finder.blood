@@ -31,14 +31,16 @@ pub fn ReferenceFinder.find_cross_file_references(
 ) -> Vec<domino.Reference> needs { std.sys.Fs, std.sys.Clock } fails { domino.DominoError } {
     let all_refs: Vec<domino.Reference> = []
     let visited: Set<str> = Set.new()
-    rf.find_refs_recursive(analyzer, symbol_name, declaring_file, mut all_refs, mut visited, mut prof)?
+    rf.find_refs_recursive(analyzer, symbol_name, "", declaring_file, mut all_refs, mut visited, mut prof)?
     all_refs
 }
 
+/// With a `member`, `symbol_name` is a namespace and only uses of that member of it count.
 priv fn ReferenceFinder.find_refs_recursive(
     mut rf: ReferenceFinder,
     analyzer: WorkspaceAnalyzer,
     symbol_name: str,
+    member: str,
     current_file: str,
     mut all_refs: Vec<domino.Reference>,
     mut visited: Set<str>,
@@ -46,7 +48,8 @@ priv fn ReferenceFinder.find_refs_recursive(
 ) needs { std.sys.Fs, std.sys.Clock } fails { domino.DominoError } {
     let norm_file: str = normalize_rel(rf.cwd, current_file)
     let key: str = make_index_key(norm_file, symbol_name)
-    if !visited.insert(key.clone()) {
+    let visit_key: str = if member.is_empty() { key.clone() } else { make_index_key(key, member) }
+    if !visited.insert(move visit_key) {
         return
     }
 
@@ -58,7 +61,11 @@ priv fn ReferenceFinder.find_refs_recursive(
         while i < importers.len() {
             let imp: view ImportIndexEntry = importers[i]
             let local_refs: Vec<domino.Reference> = try {
-                analyzer.find_local_references(imp.importing_file, imp.local_name)?
+                if member.is_empty() {
+                    analyzer.find_local_references(imp.importing_file, imp.local_name)?
+                } else {
+                    analyzer.find_namespace_uses(imp.importing_file, imp.local_name, member)?
+                }
             } catch {
                 domino.DominoError { .. } => []
             }
@@ -68,10 +75,21 @@ priv fn ReferenceFinder.find_refs_recursive(
                 r += 1u64
             }
 
-            if is_re_exported(analyzer, imp.importing_file, imp.local_name) {
+            if !member.is_empty() {
+                rf.find_exported_namespace_refs(
+                    analyzer,
+                    imp.local_name,
+                    member,
+                    imp.importing_file,
+                    mut all_refs,
+                    mut visited,
+                    mut prof,
+                )?
+            } else if is_re_exported(analyzer, imp.importing_file, imp.local_name) {
                 rf.find_refs_recursive(
                     analyzer,
                     imp.local_name,
+                    "",
                     imp.importing_file,
                     mut all_refs,
                     mut visited,
@@ -82,13 +100,13 @@ priv fn ReferenceFinder.find_refs_recursive(
         }
     }
 
-    // 2. Namespace imports (`import * as ns from '...'` and dynamic `import('...')`)
+    // 2. Namespace imports (`import * as ns from '...'`, `import('...')` and `require('...')`)
     let ns_key: str = make_index_key(norm_file, "*")
     if analyzer.import_index.get_view(ns_key) is .Some(ns_importers) {
         let i: u64 = 0u64
         while i < ns_importers.len() {
             let imp: view ImportIndexEntry = ns_importers[i]
-            let member_refs: Vec<domino.Reference> = analyzer.find_namespace_member_access(
+            let member_refs: Vec<domino.Reference> = analyzer.find_namespace_uses(
                 imp.importing_file,
                 imp.local_name,
                 symbol_name,
@@ -97,6 +115,17 @@ priv fn ReferenceFinder.find_refs_recursive(
             while r < member_refs.len() {
                 all_refs.push(member_refs[r].clone())
                 r += 1u64
+            }
+            if member.is_empty() {
+                rf.find_exported_namespace_refs(
+                    analyzer,
+                    imp.local_name,
+                    symbol_name,
+                    imp.importing_file,
+                    mut all_refs,
+                    mut visited,
+                    mut prof,
+                )?
             }
             i += 1u64
         }
@@ -112,10 +141,10 @@ priv fn ReferenceFinder.find_refs_recursive(
                     .Some(loc) => loc == symbol_name
                     .None => false
                 }
-            if matches_sym {
+            if matches_sym && !is_namespace_export(exp) {
                 if exp.re_export_from is .Some(from_module) {
                     if rf.resolve_import(analyzer, norm_file, from_module, mut prof) is .Some(resolved) {
-                        rf.find_refs_recursive(analyzer, symbol_name, resolved, mut all_refs, mut visited, mut prof)?
+                        rf.find_refs_recursive(analyzer, symbol_name, member, resolved, mut all_refs, mut visited, mut prof)?
                     }
                 }
             }
@@ -134,10 +163,23 @@ priv fn ReferenceFinder.find_refs_recursive(
         let i: u64 = 0u64
         while i < reexporters.len() {
             let entry: view ReexportIndexEntry = reexporters[i]
-            if entry.export.exported_name == "*" {
+            if is_namespace_export(entry.export) {
+                // `export * as ns`: a member of a member is not told apart
+                let used_member: str = if member.is_empty() { symbol_name.clone() } else { "" }
+                rf.find_refs_recursive(
+                    analyzer,
+                    entry.export.exported_name,
+                    used_member,
+                    entry.reexporting_file,
+                    mut all_refs,
+                    mut visited,
+                    mut prof,
+                )?
+            } else if entry.export.exported_name == "*" {
                 rf.find_refs_recursive(
                     analyzer,
                     symbol_name,
+                    member,
                     entry.reexporting_file,
                     mut all_refs,
                     mut visited,
@@ -152,6 +194,7 @@ priv fn ReferenceFinder.find_refs_recursive(
                     rf.find_refs_recursive(
                         analyzer,
                         entry.export.exported_name,
+                        member,
                         entry.reexporting_file,
                         mut all_refs,
                         mut visited,
@@ -161,6 +204,47 @@ priv fn ReferenceFinder.find_refs_recursive(
             }
             i += 1u64
         }
+    }
+}
+
+/// Follow `export { ns }` of the namespace `local_name` in `file` to the uses of its `member`.
+priv fn ReferenceFinder.find_exported_namespace_refs(
+    mut rf: ReferenceFinder,
+    analyzer: WorkspaceAnalyzer,
+    local_name: str,
+    member: str,
+    file: str,
+    mut all_refs: Vec<domino.Reference>,
+    mut visited: Set<str>,
+    mut prof: domino.Profiler,
+) needs { std.sys.Fs, std.sys.Clock } fails { domino.DominoError } {
+    let .Some(exports) = analyzer.exports.get_view(file) else { return }
+    let i: u64 = 0u64
+    while i < exports.len() {
+        let exp: view domino.Export = exports[i]
+        if exp.re_export_from.is_none() {
+            if exp.local_name is .Some(loc) {
+                if loc == local_name {
+                    rf.find_refs_recursive(
+                        analyzer,
+                        exp.exported_name,
+                        member,
+                        file,
+                        mut all_refs,
+                        mut visited,
+                        mut prof,
+                    )?
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn is_namespace_export(exp: domino.Export) -> bool {
+    match exp.local_name {
+        .Some(loc) => loc == "*"
+        .None => false
     }
 }
 

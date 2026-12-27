@@ -31,41 +31,61 @@ priv const OPEN_ANGLE: u64 = 4u64
 priv const OPEN_JSX_TAG: u64 = 5u64
 priv const OPEN_JSX_CHILDREN: u64 = 6u64
 
+// Where a variable declaration stands.
+priv const VARS_NESTED: u64 = 0u64
+priv const VARS_TOP: u64 = 1u64
+priv const VARS_EXPORTED: u64 = 2u64
+
 @derive(Copy, Eq)
 priv struct ExprInfo {
+    /// The value is that of an identifier or, for `require('x')` and `await import('x')`, that of the
+    /// module named by the string literal at `ident_start`.
     priv is_ident: bool
+    /// `import('x')`, with the literal at `ident_start`.
+    priv is_promise: bool
     priv is_arrow: bool
     priv ident_start: u32
     priv ident_len: u32
 }
 
 priv fn expr_none() -> ExprInfo {
-    ExprInfo { is_ident: false, is_arrow: false, ident_start: 0u32, ident_len: 0u32 }
+    ExprInfo { is_ident: false, is_promise: false, is_arrow: false, ident_start: 0u32, ident_len: 0u32 }
 }
 
 priv fn expr_arrow() -> ExprInfo {
-    ExprInfo { is_ident: false, is_arrow: true, ident_start: 0u32, ident_len: 0u32 }
+    ExprInfo { is_ident: false, is_promise: false, is_arrow: true, ident_start: 0u32, ident_len: 0u32 }
 }
 
 priv fn expr_ident(tok: Token) -> ExprInfo {
-    ExprInfo { is_ident: true, is_arrow: false, ident_start: tok.start, ident_len: tok.end - tok.start }
+    ExprInfo { is_ident: true, is_promise: false, is_arrow: false, ident_start: tok.start, ident_len: tok.end - tok.start }
+}
+
+priv fn expr_promise(literal: Token) -> ExprInfo {
+    ExprInfo { is_ident: false, is_promise: true, is_arrow: false, ident_start: literal.start, ident_len: literal.end - literal.start }
 }
 
 priv fn empty_span() -> Span {
     Span { start: 0u32, end: 0u32 }
 }
 
+/// A local name for a module loaded at run time: `m` in `const m = await import('x')`.
+@derive(Copy, Eq)
+priv struct ModuleAlias {
+    priv name_start: u32
+    priv name_len: u32
+    priv literal_start: u32
+    priv literal_len: u32
+}
+
 @derive(Eq)
 priv struct ParserCheckpoint {
     priv lex_state: LexerState
-    priv symbol_nodes_len: u64
-    priv symbol_child_spans_len: u64
+    priv aliases_len: u64
     priv scopes_len: u64
     priv decls_len: u64
     priv refs_len: u64
     priv members_len: u64
     priv imports_len: u64
-    priv dynamic_count: u64
     priv cur_scope: u32
     priv last_end: u32
     priv true_branch_start: u32
@@ -78,8 +98,8 @@ priv struct Parser {
     priv is_jsx: bool
     priv imports: Vec<domino.Import>
     priv exports: Vec<domino.Export>
-    priv symbol_nodes: Vec<SymbolNode>
-    priv symbol_child_spans: Vec<Span>
+    priv items: Vec<TopItem>
+    priv item_names: Vec<Span>
     priv export_spec_groups: Vec<Vec<ExportSpecSpan>>
     priv scopes: Vec<ScopeNode>
     priv decls: Vec<ScopeDecl>
@@ -87,7 +107,12 @@ priv struct Parser {
     priv member_accesses: Vec<MemberAccess>
     priv structured_specifier_offsets: Vec<u32>
     priv cur_scope: u32
-    priv dynamic_count: u64
+    priv module_aliases: Vec<ModuleAlias>
+    /// Depth of the destructuring pattern whose elements become top-level items.
+    priv pattern_depth: u64
+    /// Roots of the assignment targets in the current top-level statement, outside functions.
+    priv assigned: Vec<Span>
+    priv in_top_statement: bool
     priv last_end: u32
     /// Failed speculative parses, so nested ones are never retried (which would be exponential):
     /// `offset * SPEC_KINDS + kind` -> 0, or the depth of an attempt that hit `MAX_PARSE_DEPTH`.
@@ -133,8 +158,8 @@ priv fn parse_source_detached(source: str, is_ts: bool, is_jsx: bool) -> ParsedF
         is_jsx: is_jsx,
         imports: [],
         exports: [],
-        symbol_nodes: Vec.with_capacity(16u64),
-        symbol_child_spans: Vec.with_capacity(32u64),
+        items: Vec.with_capacity(16u64),
+        item_names: Vec.with_capacity(16u64),
         export_spec_groups: [],
         scopes: move scopes,
         decls: Vec.with_capacity(32u64),
@@ -142,7 +167,10 @@ priv fn parse_source_detached(source: str, is_ts: bool, is_jsx: bool) -> ParsedF
         member_accesses: Vec.with_capacity(16u64),
         structured_specifier_offsets: [],
         cur_scope: 0u32,
-        dynamic_count: 0u64,
+        module_aliases: [],
+        pattern_depth: std.u64.MAX,
+        assigned: [],
+        in_top_statement: false,
         last_end: 0u32,
         spec_failures: Map.new(),
         depth_hits: 0u64,
@@ -155,8 +183,8 @@ priv fn parse_source_detached(source: str, is_ts: bool, is_jsx: bool) -> ParsedF
         lines: domino.LineIndex.new(source),
         imports: move p.imports,
         exports: move p.exports,
-        symbol_nodes: move p.symbol_nodes,
-        symbol_child_spans: move p.symbol_child_spans,
+        items: move p.items,
+        item_names: move p.item_names,
         export_spec_groups: move p.export_spec_groups,
         scopes: move p.scopes,
         decls: move p.decls,
@@ -439,7 +467,11 @@ priv fn Parser.try_skip_deep(mut p: Parser, what: u64, allow_jsx: bool) -> bool 
                 stack.push(OPEN_BRACKET)
                 prev = TokenKind.LParen
                 p.bump()
-                if p.lex.cur.kind is .StrLit { p.record_dynamic_import() }
+                if p.lex.cur.kind is .StrLit {
+                    let literal: Token = p.lex.cur
+                    p.record_dynamic_import(literal, false)
+                    p.record_module_use(literal.start, literal.end - literal.start, literal.start)
+                }
             }
             continue
         }
@@ -547,14 +579,12 @@ priv fn Parser.split_gt(mut p: Parser) -> bool {
 priv fn Parser.checkpoint(p: Parser) -> ParserCheckpoint {
     ParserCheckpoint {
         lex_state: p.lex.save(),
-        symbol_nodes_len: p.symbol_nodes.len(),
-        symbol_child_spans_len: p.symbol_child_spans.len(),
+        aliases_len: p.module_aliases.len(),
         scopes_len: p.scopes.len(),
         decls_len: p.decls.len(),
         refs_len: p.refs.len(),
         members_len: p.member_accesses.len(),
         imports_len: p.imports.len(),
-        dynamic_count: p.dynamic_count,
         cur_scope: p.cur_scope,
         last_end: p.last_end,
         true_branch_start: p.true_branch_start,
@@ -564,11 +594,8 @@ priv fn Parser.checkpoint(p: Parser) -> ParserCheckpoint {
 
 priv fn Parser.rollback(mut p: Parser, cp: ParserCheckpoint) {
     p.lex.restore(cp.lex_state)
-    while p.symbol_nodes.len() > cp.symbol_nodes_len {
-        let _ = try { p.symbol_nodes.pop()?; true } catch { NotFound { .. } => break }
-    }
-    while p.symbol_child_spans.len() > cp.symbol_child_spans_len {
-        let _ = try { p.symbol_child_spans.pop()?; true } catch { NotFound { .. } => break }
+    while p.module_aliases.len() > cp.aliases_len {
+        let _ = try { p.module_aliases.pop()?; true } catch { NotFound { .. } => break }
     }
     while p.scopes.len() > cp.scopes_len {
         let _ = try { p.scopes.pop()?; true } catch { NotFound { .. } => break }
@@ -585,153 +612,58 @@ priv fn Parser.rollback(mut p: Parser, cp: ParserCheckpoint) {
     while p.imports.len() > cp.imports_len {
         let _ = try { p.imports.pop()?; true } catch { NotFound { .. } => break }
     }
-    p.dynamic_count = cp.dynamic_count
     p.cur_scope = cp.cur_scope
     p.last_end = cp.last_end
     p.true_branch_start = cp.true_branch_start
     p.expr_start = cp.expr_start
 }
 
-priv fn Parser.push_named_symbol(mut p: Parser, start: u32, end: u32, name: Span, children: [Span]) {
-    if name.end <= name.start || end < start { return }
-    let c_start: u32 = p.symbol_child_spans.len().to_u32()
-    let c_len: u64 = 0u64
-    let i: u64 = 0u64
-    while i < children.len() {
-        let sp: Span = children[i]
-        if sp.end > sp.start {
-            p.symbol_child_spans.push(sp)
-            c_len += 1u64
+priv fn Parser.push_item(mut p: Parser, kind: TopItemKind, start: u32, end: u32, first: u32, count: u32) {
+    if end <= start { return }
+    p.items.push(TopItem { kind: kind, start: start, end: end, first: first, count: count })
+}
+
+/// Record the top-level item that starts at `start` and ends before the current token.
+priv fn Parser.push_named_item(mut p: Parser, kind: TopItemKind, start: u32, name: Span) {
+    let first: u32 = p.item_names.len().to_u32()
+    let count: u32 = 0u32
+    if name.end > name.start {
+        p.item_names.push(name)
+        count = 1u32
+    }
+    if count == 0u32 && (kind is .Decl) { return }
+    p.push_item(kind, start, p.last_end, first, count)
+}
+
+/// Finish the top-level declaration of `name` that starts at `start`.
+priv fn Parser.finish_decl(mut p: Parser, start: u32, name: Span, is_export: bool) {
+    p.push_named_item(TopItemKind.Decl, start, name)
+    if is_export { p.push_export_name_span(name) }
+}
+
+/// The names declared in the module scope since `decls` had `from` entries.
+priv fn Parser.root_names(p: Parser, from: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let i: u64 = from
+    while i < p.decls.len() {
+        let d: ScopeDecl = p.decls[i]
+        if d.scope_id == 0u32 {
+            out.push(Span { start: d.name_start, end: d.name_start + d.name_len })
         }
         i += 1u64
     }
-    p.symbol_nodes.push(SymbolNode {
-        kind: SymbolNodeKind.NamedDecl,
-        start: start,
-        end: end,
-        name_start: name.start,
-        name_len: name.end - name.start,
-        children_start: c_start,
-        children_len: c_len.to_u16(),
-        spec_idx: std.u16.MAX,
-    })
+    out
 }
 
-priv fn Parser.push_named_symbol2(mut p: Parser, start: u32, end: u32, name: Span, c0: Span, c1: Span) {
-    if name.end <= name.start || end < start { return }
-    let c_start: u32 = p.symbol_child_spans.len().to_u32()
-    let c_len: u16 = 0u16
-    if c0.end > c0.start { p.symbol_child_spans.push(c0); c_len += 1u16 }
-    if c1.end > c1.start { p.symbol_child_spans.push(c1); c_len += 1u16 }
-    p.symbol_nodes.push(SymbolNode {
-        kind: SymbolNodeKind.NamedDecl,
-        start: start,
-        end: end,
-        name_start: name.start,
-        name_len: name.end - name.start,
-        children_start: c_start,
-        children_len: c_len,
-        spec_idx: std.u16.MAX,
-    })
-}
-
-priv fn Parser.push_named_symbol3(mut p: Parser, start: u32, end: u32, name: Span, c0: Span, c1: Span, c2: Span) {
-    if name.end <= name.start || end < start { return }
-    let c_start: u32 = p.symbol_child_spans.len().to_u32()
-    let c_len: u16 = 0u16
-    if c0.end > c0.start { p.symbol_child_spans.push(c0); c_len += 1u16 }
-    if c1.end > c1.start { p.symbol_child_spans.push(c1); c_len += 1u16 }
-    if c2.end > c2.start { p.symbol_child_spans.push(c2); c_len += 1u16 }
-    p.symbol_nodes.push(SymbolNode {
-        kind: SymbolNodeKind.NamedDecl,
-        start: start,
-        end: end,
-        name_start: name.start,
-        name_len: name.end - name.start,
-        children_start: c_start,
-        children_len: c_len,
-        spec_idx: std.u16.MAX,
-    })
-}
-
-priv fn Parser.push_named_symbol5(mut p: Parser, start: u32, end: u32, name: Span, c0: Span, c1: Span, c2: Span, c3: Span, c4: Span) {
-    if name.end <= name.start || end < start { return }
-    let c_start: u32 = p.symbol_child_spans.len().to_u32()
-    let c_len: u16 = 0u16
-    if c0.end > c0.start { p.symbol_child_spans.push(c0); c_len += 1u16 }
-    if c1.end > c1.start { p.symbol_child_spans.push(c1); c_len += 1u16 }
-    if c2.end > c2.start { p.symbol_child_spans.push(c2); c_len += 1u16 }
-    if c3.end > c3.start { p.symbol_child_spans.push(c3); c_len += 1u16 }
-    if c4.end > c4.start { p.symbol_child_spans.push(c4); c_len += 1u16 }
-    p.symbol_nodes.push(SymbolNode {
-        kind: SymbolNodeKind.NamedDecl,
-        start: start,
-        end: end,
-        name_start: name.start,
-        name_len: name.end - name.start,
-        children_start: c_start,
-        children_len: c_len,
-        spec_idx: std.u16.MAX,
-    })
-}
-
-priv fn Parser.push_var_decl_symbol(mut p: Parser, start: u32, end: u32, first_name: Span) {
-    if first_name.end <= first_name.start || end < start { return }
-    p.symbol_nodes.push(SymbolNode {
-        kind: SymbolNodeKind.VarDeclaration,
-        start: start,
-        end: end,
-        name_start: first_name.start,
-        name_len: first_name.end - first_name.start,
-        children_start: 0u32,
-        children_len: 0u16,
-        spec_idx: std.u16.MAX,
-    })
-}
-
-priv fn Parser.push_export_named_symbol(mut p: Parser, start: u32, end: u32, name: Span) {
-    if end < start { return }
-    let n_len: u32 = if name.end > name.start { name.end - name.start } else { 0u32 }
-    p.symbol_nodes.push(SymbolNode {
-        kind: SymbolNodeKind.ExportNamed,
-        start: start,
-        end: end,
-        name_start: name.start,
-        name_len: n_len,
-        children_start: 0u32,
-        children_len: 0u16,
-        spec_idx: std.u16.MAX,
-    })
-}
-
-priv fn Parser.push_export_default_symbol(mut p: Parser, start: u32, end: u32) {
-    if end < start { return }
-    p.symbol_nodes.push(SymbolNode {
-        kind: SymbolNodeKind.ExportDefault,
-        start: start,
-        end: end,
-        name_start: 0u32,
-        name_len: 0u32,
-        children_start: 0u32,
-        children_len: 0u16,
-        spec_idx: std.u16.MAX,
-    })
-}
-
-priv fn Parser.push_export_specs_symbol(mut p: Parser, start: u32, end: u32, move specs: Vec<ExportSpecSpan>) {
-    if end < start || specs.is_empty() { return }
-    let idx: u16 = p.export_spec_groups.len().to_u16()
-    p.export_spec_groups.push(move specs)
-    p.symbol_nodes.push(SymbolNode {
-        kind: SymbolNodeKind.ExportSpecifiers,
-        start: start,
-        end: end,
-        name_start: 0u32,
-        name_len: 0u32,
-        children_start: 0u32,
-        children_len: 0u16,
-        spec_idx: idx,
-    })
+/// Record the element of a top-level destructuring pattern that starts at `start`. Its names are
+/// those declared since `decls` had `from` entries.
+priv fn Parser.push_pattern_element(mut p: Parser, start: u32, from: u64) {
+    let names: Vec<Span> = p.root_names(from)
+    if names.is_empty() { return }
+    let first: u32 = p.item_names.len().to_u32()
+    let count: u32 = names.len().to_u32()
+    p.item_names.append_move(move names)
+    p.push_item(TopItemKind.Decl, start, p.last_end, first, count)
 }
 
 priv fn Parser.push_export_name_span(mut p: Parser, sp: Span) {
@@ -788,14 +720,239 @@ priv fn Parser.record_ref(mut p: Parser, tok: Token) {
 }
 
 priv fn Parser.record_member(mut p: Parser, obj_start: u32, obj_len: u32, prop_tok: Token) {
-    if obj_len == 0u32 || prop_tok.end <= prop_tok.start { return }
+    p.record_member_at(obj_start, obj_len, prop_tok.start, prop_tok.end, obj_start)
+}
+
+/// Record a use at `offset` of the member named by `prop_start..prop_end`.
+priv fn Parser.record_member_at(mut p: Parser, obj_start: u32, obj_len: u32, prop_start: u32, prop_end: u32, offset: u32) {
+    if obj_len == 0u32 || prop_end <= prop_start { return }
+    p.take_module_use(obj_start)
     p.member_accesses.push(MemberAccess {
         obj_start: obj_start,
         obj_len: obj_len,
-        prop_start: prop_tok.start,
-        prop_len: prop_tok.end - prop_tok.start,
-        offset: obj_start,
+        prop_start: prop_start,
+        prop_len: prop_end - prop_start,
+        offset: offset,
     })
+}
+
+/// Record a use at `offset` of the whole module named by the string literal at `start`.
+priv fn Parser.record_module_use(mut p: Parser, start: u32, len: u32, offset: u32) {
+    p.member_accesses.push(MemberAccess {
+        obj_start: start,
+        obj_len: len,
+        prop_start: start,
+        prop_len: 0u32,
+        offset: offset,
+    })
+}
+
+/// Drop the whole-module use just recorded for the literal at `literal_start`: the module turned
+/// out to be used through a member or a local name.
+priv fn Parser.take_module_use(mut p: Parser, literal_start: u32) {
+    let n: u64 = p.member_accesses.len()
+    if n == 0u64 { return }
+    let last: MemberAccess = p.member_accesses[n - 1u64]
+    if last.prop_len == 0u32 && last.obj_start == literal_start {
+        let _ = try { p.member_accesses.pop()?; true } catch { NotFound { .. } => false }
+    }
+}
+
+/// Keys of the object pattern at the current token, or `.None` when it has nested patterns, defaults,
+/// computed keys or a rest element. On success the lexer is past the closing `}`.
+priv fn Parser.simple_pattern_keys(mut p: Parser) -> Option<Vec<Token>> {
+    let keys: Vec<Token> = []
+    if !(p.lex.cur.kind is .LBrace) { return .None }
+    p.lex.advance()
+    while !(p.lex.cur.kind is .RBrace) {
+        if !p.lex.is_ident_like() { return .None }
+        keys.push(p.lex.cur)
+        p.lex.advance()
+        if p.lex.cur.kind is .Colon {
+            p.lex.advance()
+            if !p.lex.is_ident_like() { return .None }
+            p.lex.advance()
+        }
+        if p.lex.cur.kind is .Comma {
+            p.lex.advance()
+        } else if !(p.lex.cur.kind is .RBrace) {
+            return .None
+        }
+    }
+    p.lex.advance()
+    if keys.is_empty() { return .None }
+    .Some(move keys)
+}
+
+/// `const { a, b: c } = obj` and `const m = await import('x')`: record which members of the
+/// initializer `init` are used. `pattern` is the lexer state at the start of the pattern, `name` the
+/// span of a plain identifier.
+priv fn Parser.bind_initializer(mut p: Parser, init: ExprInfo, pattern: LexerState, name: Span, level: u64) {
+    let first_byte: u8 = p.lex.src.byte(init.ident_start.to_u64())
+    let is_module: bool = first_byte == 34u8 || first_byte == 39u8
+    if pattern.cur.kind is .LBrace {
+        let after = p.lex.save()
+        p.lex.restore(pattern)
+        let keys_opt: Option<Vec<Token>> = p.simple_pattern_keys()
+        p.lex.restore(after)
+        if keys_opt is .Some(keys) {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let key: Token = keys[i]
+                p.record_member_at(init.ident_start, init.ident_len, key.start, key.end, key.start)
+                i += 1u64
+            }
+        }
+    } else if is_module && level != VARS_EXPORTED && name.end > name.start {
+        p.take_module_use(init.ident_start)
+        p.module_aliases.push(ModuleAlias {
+            name_start: name.start,
+            name_len: name.end - name.start,
+            literal_start: init.ident_start,
+            literal_len: init.ident_len,
+        })
+    }
+}
+
+/// `import('x').then(<here>`: record what an arrow function callback takes from the module.
+priv fn Parser.bind_then_callback(mut p: Parser, loaded: ExprInfo) {
+    let before = p.lex.save()
+    p.lex.advance() // `(`
+    if p.is_contextual("async") { p.lex.advance() }
+    let in_parens: bool = p.lex.cur.kind is .LParen
+    if in_parens { p.lex.advance() }
+    let keys: Vec<Token> = []
+    let param: Option<Token> = .None
+    if in_parens && (p.lex.cur.kind is .LBrace) {
+        if p.simple_pattern_keys() is .Some(found) {
+            let i: u64 = 0u64
+            while i < found.len() {
+                keys.push(found[i])
+                i += 1u64
+            }
+        }
+    } else if p.lex.cur.kind is .Ident {
+        param = .Some(p.lex.cur)
+        p.lex.advance()
+    }
+    if in_parens && (p.lex.cur.kind is .RParen) { p.lex.advance() }
+    let is_arrow: bool = (p.lex.cur.kind is .Arrow) || (in_parens && (p.lex.cur.kind is .Colon))
+    p.lex.restore(before)
+
+    if is_arrow && !keys.is_empty() {
+        let k: u64 = 0u64
+        while k < keys.len() {
+            let key: Token = keys[k]
+            p.record_member_at(loaded.ident_start, loaded.ident_len, key.start, key.end, key.start)
+            k += 1u64
+        }
+        return
+    }
+    if is_arrow {
+        if param is .Some(tok) {
+            p.module_aliases.push(ModuleAlias {
+                name_start: tok.start,
+                name_len: tok.end - tok.start,
+                literal_start: loaded.ident_start,
+                literal_len: loaded.ident_len,
+            })
+            return
+        }
+    }
+    p.record_module_use(loaded.ident_start, loaded.ident_len, loaded.ident_start)
+}
+
+/// Turn the uses of every `ModuleAlias` into uses of its module.
+priv fn Parser.resolve_module_aliases(mut p: Parser) {
+    if p.module_aliases.is_empty() { return }
+    let names: Set<str> = Set.new()
+    let alias_by_start: Map<u32, u64> = Map.new()
+    let a: u64 = 0u64
+    while a < p.module_aliases.len() {
+        let al: ModuleAlias = p.module_aliases[a]
+        let _ = names.insert(p.lex.src[al.name_start.to_u64()..(al.name_start + al.name_len).to_u64()].clone())
+        alias_by_start.insert(al.name_start, a)
+        a += 1u64
+    }
+
+    // `"${scope}:${name}"` -> index of the alias declared there plus one, or 0 for another variable
+    let declared: Map<str, u64> = Map.new()
+    let found: Set<u64> = Set.new()
+    let d: u64 = 0u64
+    while d < p.decls.len() {
+        let decl: ScopeDecl = p.decls[d]
+        let name: str = p.lex.src[decl.name_start.to_u64()..(decl.name_start + decl.name_len).to_u64()].clone()
+        if names.contains(name) {
+            let key: str = "${decl.scope_id}:${name}"
+            if alias_by_start.get_cloned(decl.name_start) is .Some(idx) {
+                let _ = found.insert(idx)
+                declared.insert(move key, idx + 1u64)
+            } else if !declared.contains(key) {
+                declared.insert(move key, 0u64)
+            }
+        }
+        d += 1u64
+    }
+
+    // Offset of each reference to an alias -> index of the alias
+    let alias_refs: Map<u32, u64> = Map.new()
+    let r: u64 = 0u64
+    while r < p.refs.len() {
+        let rf: IdentRef = p.refs[r]
+        let name: str = p.lex.src[rf.start.to_u64()..(rf.start + rf.len).to_u64()].clone()
+        if names.contains(name) {
+            let scope: u32 = rf.scope_id
+            while scope.to_u64() < p.scopes.len() {
+                if declared.get_cloned("${scope}:${name}") is .Some(slot) {
+                    if slot > 0u64 { alias_refs.insert(rf.start, slot - 1u64) }
+                    break
+                }
+                scope = p.scopes[scope.to_u64()].parent
+            }
+        }
+        r += 1u64
+    }
+
+    let with_member: Set<u32> = Set.new()
+    let n_members: u64 = p.member_accesses.len()
+    let m: u64 = 0u64
+    while m < n_members {
+        let ma: MemberAccess = p.member_accesses[m]
+        if ma.prop_len > 0u32 {
+            if alias_refs.get_cloned(ma.obj_start) is .Some(idx) {
+                let al: ModuleAlias = p.module_aliases[idx]
+                let _ = with_member.insert(ma.obj_start)
+                p.member_accesses.push(MemberAccess {
+                    obj_start: al.literal_start,
+                    obj_len: al.literal_len,
+                    prop_start: ma.prop_start,
+                    prop_len: ma.prop_len,
+                    offset: ma.offset,
+                })
+            }
+        }
+        m += 1u64
+    }
+
+    let offsets: [u32] = alias_refs.keys_view()
+    let targets: [u64] = alias_refs.values_view()
+    let w: u64 = 0u64
+    while w < offsets.len() {
+        if !with_member.contains(offsets[w]) {
+            let al: ModuleAlias = p.module_aliases[targets[w]]
+            p.record_module_use(al.literal_start, al.literal_len, offsets[w])
+        }
+        w += 1u64
+    }
+    let u: u64 = 0u64
+    while u < p.module_aliases.len() {
+        // The parser did not see the declaration, so any member may be used
+        if !found.contains(u) {
+            let al: ModuleAlias = p.module_aliases[u]
+            p.record_module_use(al.literal_start, al.literal_len, al.literal_start)
+        }
+        u += 1u64
+    }
 }
 
 priv fn Parser.eat_semi(mut p: Parser) {
@@ -816,13 +973,32 @@ priv fn Parser.parse_program(mut p: Parser) {
             p.bump()
         }
     }
+    p.resolve_module_aliases()
 }
 
-priv fn Parser.parse_decorators(mut p: Parser, depth: u64) -> Vec<Span> {
-    let spans: Vec<Span> = []
-    if !(p.lex.cur.kind is .At) { return spans }
+/// Parse a top-level statement that is not a declaration. It counts for the variables it assigns
+/// outside functions: `x = ...`, `x.title = ...`, `if (c) { x = ... }`.
+priv fn Parser.parse_top_statement(mut p: Parser, start: u32) {
+    let decls_from: u64 = p.decls.len()
+    p.assigned = []
+    p.in_top_statement = true
+    p.parse_statement(0u64)
+    p.in_top_statement = false
+    let names: Vec<Span> = p.root_names(decls_from)
+    let i: u64 = 0u64
+    while i < p.assigned.len() {
+        names.push(p.assigned[i])
+        i += 1u64
+    }
+    if names.is_empty() { return }
+    let first: u32 = p.item_names.len().to_u32()
+    let count: u32 = names.len().to_u32()
+    p.item_names.append_move(move names)
+    p.push_item(TopItemKind.Decl, start, p.last_end, first, count)
+}
+
+priv fn Parser.parse_decorators(mut p: Parser, depth: u64) {
     while p.lex.cur.kind is .At {
-        let d_start: u32 = p.lex.cur.start
         p.bump()
         if p.lex.cur.kind is .LParen {
             p.bump()
@@ -833,9 +1009,7 @@ priv fn Parser.parse_decorators(mut p: Parser, depth: u64) -> Vec<Span> {
             let base = p.parse_primary_or_ident(depth + 1u64)
             let _ = p.parse_postfix(base, depth + 1u64)
         }
-        spans.push(Span { start: d_start, end: p.last_end })
     }
-    spans
 }
 
 priv fn Parser.parse_top_level_item(mut p: Parser) {
@@ -843,8 +1017,8 @@ priv fn Parser.parse_top_level_item(mut p: Parser) {
         p.bump()
         return
     }
-    let dec_spans: Vec<Span> = p.parse_decorators(0u64)
-    let item_start: u32 = if !dec_spans.is_empty() { dec_spans[0u64].start } else { p.lex.cur.start }
+    let item_start: u32 = p.lex.cur.start
+    p.parse_decorators(0u64)
 
     match p.lex.cur.kind {
         .KwImport => {
@@ -853,18 +1027,20 @@ priv fn Parser.parse_top_level_item(mut p: Parser) {
             p.bump()
             if p.lex.cur.kind is .LParen || p.lex.cur.kind is .Dot {
                 p.lex.restore(st)
-                p.parse_statement(0u64)
+                p.parse_top_statement(item_start)
             } else {
                 p.lex.restore(st)
-                p.parse_import_decl()
+                p.parse_import_decl(item_start, false)
             }
         }
-        .KwExport => p.parse_export_decl(item_start, dec_spans.view_of())
+        .KwExport => p.parse_export_decl(item_start)
         .KwFunction => {
-            let (_, _) = p.parse_function_decl(item_start, false, true, 0u64)
+            let nm: Span = p.parse_function_decl(true, 0u64)
+            p.finish_decl(item_start, nm, false)
         }
         .KwClass => {
-            let (_, _) = p.parse_class_decl(item_start, dec_spans.view_of(), true, 0u64)
+            let nm: Span = p.parse_class_decl(true, 0u64)
+            p.finish_decl(item_start, nm, false)
         }
         .KwConst | .KwLet | .KwVar => {
             // Check for `const enum`
@@ -874,17 +1050,18 @@ priv fn Parser.parse_top_level_item(mut p: Parser) {
                 let st = p.lex.save()
                 p.bump()
                 if p.is_ts && p.is_contextual("enum") {
-                    let (_, _) = p.parse_ts_enum_decl(item_start, 0u64)
+                    let nm: Span = p.parse_ts_enum_decl(0u64)
+                    p.finish_decl(item_start, nm, false)
                     return
                 }
                 p.lex.restore(st)
             }
-            let (_, _, _) = p.parse_var_decl(item_start, is_var, 0u64)
+            p.parse_module_vars(item_start, is_var, false)
         }
         _ => {
             if p.at_using_decl(false) {
                 if p.lex.cur.kind is .KwAwait { p.bump() }
-                let (_, _, _) = p.parse_var_decl(item_start, false, 0u64)
+                p.parse_module_vars(item_start, false, false)
                 return
             }
             // Contextual top-level declarations: `async function`, `abstract class`, `declare ...`, `interface`, `type`, `enum`, `namespace`, `module`
@@ -892,7 +1069,8 @@ priv fn Parser.parse_top_level_item(mut p: Parser) {
                 let st = p.lex.save()
                 p.bump()
                 if (p.lex.cur.kind is .KwFunction) && !p.lex.cur.had_newline_before {
-                    let (_, _) = p.parse_function_decl(item_start, true, true, 0u64)
+                    let nm: Span = p.parse_function_decl(true, 0u64)
+                    p.finish_decl(item_start, nm, false)
                     return
                 }
                 p.lex.restore(st)
@@ -901,7 +1079,8 @@ priv fn Parser.parse_top_level_item(mut p: Parser) {
                 let st = p.lex.save()
                 p.bump()
                 if (p.lex.cur.kind is .KwClass) && !p.lex.cur.had_newline_before {
-                    let (_, _) = p.parse_class_decl(item_start, dec_spans.view_of(), true, 0u64)
+                    let nm: Span = p.parse_class_decl(true, 0u64)
+                    p.finish_decl(item_start, nm, false)
                     return
                 }
                 p.lex.restore(st)
@@ -910,7 +1089,7 @@ priv fn Parser.parse_top_level_item(mut p: Parser) {
                 let st = p.lex.save()
                 p.bump()
                 if p.at_declare_body() {
-                    p.parse_declare_body(item_start, item_start, dec_spans.view_of(), false)
+                    p.parse_declare_body(item_start, false)
                     return
                 }
                 p.lex.restore(st)
@@ -919,7 +1098,8 @@ priv fn Parser.parse_top_level_item(mut p: Parser) {
                 let st = p.lex.save()
                 p.bump()
                 if p.lex.is_ident_like() && !p.lex.cur.had_newline_before {
-                    let (_, _) = p.parse_ts_interface_after_kw(item_start, 0u64)
+                    let nm: Span = p.parse_ts_interface_after_kw(0u64)
+                    p.finish_decl(item_start, nm, false)
                     return
                 }
                 p.lex.restore(st)
@@ -933,7 +1113,8 @@ priv fn Parser.parse_top_level_item(mut p: Parser) {
                     let is_alias: bool = (p.lex.cur.kind is .Eq) || (p.lex.cur.kind is .Lt)
                     p.lex.restore(st2)
                     if is_alias {
-                        let (_, _) = p.parse_ts_type_alias_after_kw(item_start, 0u64)
+                        let nm: Span = p.parse_ts_type_alias_after_kw(0u64)
+                        p.finish_decl(item_start, nm, false)
                         return
                     }
                 }
@@ -944,7 +1125,8 @@ priv fn Parser.parse_top_level_item(mut p: Parser) {
                 p.bump()
                 if p.lex.is_ident_like() && !p.lex.cur.had_newline_before {
                     p.lex.restore(st)
-                    let (_, _) = p.parse_ts_enum_decl(item_start, 0u64)
+                    let nm: Span = p.parse_ts_enum_decl(0u64)
+                    p.finish_decl(item_start, nm, false)
                     return
                 }
                 p.lex.restore(st)
@@ -953,85 +1135,73 @@ priv fn Parser.parse_top_level_item(mut p: Parser) {
                 let st = p.lex.save()
                 p.bump()
                 if (p.lex.is_ident_like() || (p.lex.cur.kind is .StrLit)) && !p.lex.cur.had_newline_before {
-                    p.parse_ts_namespace_after_kw(0u64)
+                    let nm: Span = p.parse_ts_namespace_after_kw(0u64)
+                    p.finish_decl(item_start, nm, false)
                     return
                 }
                 p.lex.restore(st)
             }
-            p.parse_statement(0u64)
+            p.parse_top_statement(item_start)
         }
     }
 }
 
-priv fn Parser.parse_declare_body(mut p: Parser, export_start: u32, decl_start: u32, dec_spans: [Span], is_export: bool) {
+/// Parse what follows `declare`. The item starts at `item_start`, with `export` when `is_export`.
+priv fn Parser.parse_declare_body(mut p: Parser, item_start: u32, is_export: bool) {
+    let nm: Span = empty_span()
     if p.lex.cur.kind is .KwFunction {
-        let (nm, end_pos) = p.parse_function_decl(decl_start, false, true, 0u64)
-        if is_export { p.record_export_decl(export_start, end_pos, nm) }
+        nm = p.parse_function_decl(true, 0u64)
     } else if p.lex.cur.kind is .KwClass {
-        let (nm, end_pos) = p.parse_class_decl(decl_start, dec_spans, true, 0u64)
-        if is_export { p.record_export_decl(export_start, end_pos, nm) }
+        nm = p.parse_class_decl(true, 0u64)
     } else if p.is_contextual("abstract") {
         p.bump()
-        if p.lex.cur.kind is .KwClass {
-            let (nm, end_pos) = p.parse_class_decl(decl_start, dec_spans, true, 0u64)
-            if is_export { p.record_export_decl(export_start, end_pos, nm) }
-        }
+        if p.lex.cur.kind is .KwClass { nm = p.parse_class_decl(true, 0u64) }
     } else if p.lex.cur.kind is .KwConst || p.lex.cur.kind is .KwLet || p.lex.cur.kind is .KwVar {
         let is_const: bool = p.lex.cur.kind is .KwConst
         let is_var: bool = p.lex.cur.kind is .KwVar
-        if is_const {
-            let st = p.lex.save()
-            p.bump()
-            if p.is_contextual("enum") {
-                let (nm, end_pos) = p.parse_ts_enum_decl(decl_start, 0u64)
-                if is_export { p.record_export_decl(export_start, end_pos, nm) }
-                return
-            }
+        let st = p.lex.save()
+        if is_const { p.bump() }
+        if is_const && p.is_contextual("enum") {
+            nm = p.parse_ts_enum_decl(0u64)
+        } else {
             p.lex.restore(st)
+            p.parse_module_vars(item_start, is_var, is_export)
+            return
         }
-        let (first_nm, decls, end_pos) = p.parse_var_decl(decl_start, is_var, 0u64)
-        if is_export { p.record_export_var_decl(export_start, end_pos, first_nm, decls.view_of()) }
     } else if p.is_contextual("interface") {
         p.bump()
-        let (nm, end_pos) = p.parse_ts_interface_after_kw(decl_start, 0u64)
-        if is_export { p.record_export_decl(export_start, end_pos, nm) }
+        nm = p.parse_ts_interface_after_kw(0u64)
     } else if p.is_contextual("type") {
         p.bump()
-        let (nm, end_pos) = p.parse_ts_type_alias_after_kw(decl_start, 0u64)
-        if is_export { p.record_export_decl(export_start, end_pos, nm) }
+        nm = p.parse_ts_type_alias_after_kw(0u64)
     } else if p.is_contextual("enum") {
-        let (nm, end_pos) = p.parse_ts_enum_decl(decl_start, 0u64)
-        if is_export { p.record_export_decl(export_start, end_pos, nm) }
+        nm = p.parse_ts_enum_decl(0u64)
     } else if p.is_contextual("namespace") || p.is_contextual("module") || p.is_contextual("global") {
         p.bump()
-        p.parse_ts_namespace_after_kw(0u64)
-        if is_export { p.push_export_named_symbol(export_start, p.last_end, empty_span()) }
+        nm = p.parse_ts_namespace_after_kw(0u64)
     } else if p.is_contextual("async") {
         p.bump()
-        if p.lex.cur.kind is .KwFunction {
-            let (nm, end_pos) = p.parse_function_decl(decl_start, true, true, 0u64)
-            if is_export { p.record_export_decl(export_start, end_pos, nm) }
-        }
+        if p.lex.cur.kind is .KwFunction { nm = p.parse_function_decl(true, 0u64) }
     } else {
         p.parse_statement(0u64)
+        return
     }
+    p.finish_decl(item_start, nm, is_export)
 }
 
-priv fn Parser.record_export_decl(mut p: Parser, start: u32, end: u32, name: Span) {
-    p.push_export_name_span(name)
-    p.push_export_named_symbol(start, end, name)
-}
-
-priv fn Parser.record_export_var_decl(mut p: Parser, start: u32, end: u32, first_name: Span, decls: [Span]) {
+/// Parse a top-level `const` / `let` / `var` declaration.
+priv fn Parser.parse_module_vars(mut p: Parser, item_start: u32, is_var: bool, is_export: bool) {
+    let level: u64 = if is_export { VARS_EXPORTED } else { VARS_TOP }
+    let names: Vec<Span> = p.parse_var_decl(is_var, item_start, level, 0u64)
+    if !is_export { return }
     let i: u64 = 0u64
-    while i < decls.len() {
-        p.push_export_name_span(decls[i])
+    while i < names.len() {
+        p.push_export_name_span(names[i])
         i += 1u64
     }
-    p.push_export_named_symbol(start, end, first_name)
 }
 
-priv fn Parser.parse_import_decl(mut p: Parser) {
+priv fn Parser.parse_import_decl(mut p: Parser, item_start: u32, is_export: bool) {
     // Consume `import`
     p.bump()
     let is_type_only: bool = false
@@ -1090,6 +1260,7 @@ priv fn Parser.parse_import_decl(mut p: Parser) {
                 p.parse_ts_type_name(0u64)
             }
             p.eat_semi()
+            p.finish_decl(item_start, Span { start: def_tok.start, end: def_tok.end }, is_export)
             return
         }
         p.record_decl(def_tok, false)
@@ -1220,61 +1391,47 @@ priv fn Parser.skip_balanced_braces(mut p: Parser) {
     }
 }
 
-priv fn Parser.parse_export_decl(mut p: Parser, item_start: u32, pre_decs: [Span]) {
+priv fn Parser.parse_export_decl(mut p: Parser, item_start: u32) {
     // Consume `export`
     p.bump()
 
     // `export default ...`
     if p.lex.cur.kind is .KwDefault {
         p.bump()
-        let inner_start: u32 = p.lex.cur.start
+        let nm: Span = empty_span()
         // `export default @Dec class Foo {}`
-        let post_decs: Vec<Span> = p.parse_decorators(0u64)
-        let eff_decs: [Span] = if !post_decs.is_empty() { post_decs.view_of() } else { pre_decs }
+        p.parse_decorators(0u64)
+        let st = p.lex.save()
+        let is_async: bool = p.is_contextual("async")
+        let is_abstract: bool = p.is_ts && p.is_contextual("abstract")
+        if is_async || is_abstract {
+            p.bump()
+            let is_decl: bool = !p.lex.cur.had_newline_before
+                && ((is_async && (p.lex.cur.kind is .KwFunction)) || (is_abstract && (p.lex.cur.kind is .KwClass)))
+            if !is_decl { p.lex.restore(st) }
+        }
         if p.lex.cur.kind is .KwFunction {
-            let (_, _) = p.parse_function_decl(inner_start, false, true, 0u64)
-        } else if p.is_contextual("async") {
-            let st = p.lex.save()
-            p.bump()
-            if (p.lex.cur.kind is .KwFunction) && !p.lex.cur.had_newline_before {
-                let (_, _) = p.parse_function_decl(inner_start, true, true, 0u64)
-            } else {
-                p.lex.restore(st)
-                let _ = p.parse_expr(0u64, 0u64)
-                p.eat_semi()
-            }
+            nm = p.parse_function_decl(true, 0u64)
         } else if p.lex.cur.kind is .KwClass {
-            let (_, _) = p.parse_class_decl(inner_start, eff_decs, true, 0u64)
-        } else if p.is_ts && p.is_contextual("abstract") {
-            let st = p.lex.save()
-            p.bump()
-            if (p.lex.cur.kind is .KwClass) && !p.lex.cur.had_newline_before {
-                let (_, _) = p.parse_class_decl(inner_start, eff_decs, true, 0u64)
-            } else {
-                p.lex.restore(st)
-                let _ = p.parse_expr(0u64, 0u64)
-                p.eat_semi()
-            }
+            nm = p.parse_class_decl(true, 0u64)
         } else if p.is_ts && p.is_contextual("interface") {
             p.bump()
-            let (_, _) = p.parse_ts_interface_after_kw(inner_start, 0u64)
+            nm = p.parse_ts_interface_after_kw(0u64)
         } else {
             let _ = p.parse_expr(0u64, 0u64)
             p.eat_semi()
         }
-        let end_pos: u32 = p.last_end
         p.exports.push(domino.Export {
             exported_name: "default",
             local_name: .None,
             re_export_from: .None,
         })
-        p.push_export_default_symbol(item_start, end_pos)
+        p.push_named_item(TopItemKind.Default, item_start, nm)
         return
     }
 
     // `export type ...` (either `export type { ... }`, `export type * from '...'`, or `export type Foo = ...`)
     if p.is_ts && p.is_contextual("type") {
-        let type_start: u32 = p.lex.cur.start
         let st = p.lex.save()
         p.bump()
         if p.lex.cur.kind is .LBrace {
@@ -1284,8 +1441,8 @@ priv fn Parser.parse_export_decl(mut p: Parser, item_start: u32, pre_decs: [Span
             p.parse_export_all()
             return
         } else if p.lex.is_ident_like() && !p.lex.cur.had_newline_before {
-            let (nm, end_pos) = p.parse_ts_type_alias_after_kw(type_start, 0u64)
-            p.record_export_decl(item_start, end_pos, nm)
+            let nm: Span = p.parse_ts_type_alias_after_kw(0u64)
+            p.finish_decl(item_start, nm, true)
             return
         }
         p.lex.restore(st)
@@ -1300,6 +1457,12 @@ priv fn Parser.parse_export_decl(mut p: Parser, item_start: u32, pre_decs: [Span
     // `export { ... } [from '...']`
     if p.lex.cur.kind is .LBrace {
         p.parse_export_specifiers(item_start)
+        return
+    }
+
+    // `export import Foo = Bar.Baz` (TS)
+    if p.lex.cur.kind is .KwImport {
+        p.parse_import_decl(item_start, true)
         return
     }
 
@@ -1322,70 +1485,61 @@ priv fn Parser.parse_export_decl(mut p: Parser, item_start: u32, pre_decs: [Span
 
     // `export declare ...`
     if p.is_ts && p.is_contextual("declare") {
-        let decl_start: u32 = p.lex.cur.start
         p.bump()
-        p.parse_declare_body(item_start, decl_start, pre_decs, true)
+        p.parse_declare_body(item_start, true)
         return
     }
 
     // Inline exported declarations
     // Handle decorators after `export`: `export @Dec class Foo {}`
-    let post_decs: Vec<Span> = p.parse_decorators(0u64)
-    let decl_start: u32 = if !post_decs.is_empty() { post_decs[0u64].start } else { p.lex.cur.start }
-    let eff_decs: [Span] = if !post_decs.is_empty() { post_decs.view_of() } else { pre_decs }
-
+    p.parse_decorators(0u64)
+    let nm: Span = empty_span()
     if p.lex.cur.kind is .KwFunction {
-        let (nm, end_pos) = p.parse_function_decl(decl_start, false, true, 0u64)
-        p.record_export_decl(item_start, end_pos, nm)
+        nm = p.parse_function_decl(true, 0u64)
     } else if p.is_contextual("async") {
         p.bump()
-        if p.lex.cur.kind is .KwFunction {
-            let (nm, end_pos) = p.parse_function_decl(decl_start, true, true, 0u64)
-            p.record_export_decl(item_start, end_pos, nm)
-        }
+        if p.lex.cur.kind is .KwFunction { nm = p.parse_function_decl(true, 0u64) }
     } else if p.lex.cur.kind is .KwClass {
-        let (nm, end_pos) = p.parse_class_decl(decl_start, eff_decs, true, 0u64)
-        p.record_export_decl(item_start, end_pos, nm)
+        nm = p.parse_class_decl(true, 0u64)
     } else if p.is_ts && p.is_contextual("abstract") {
         p.bump()
-        if p.lex.cur.kind is .KwClass {
-            let (nm, end_pos) = p.parse_class_decl(decl_start, eff_decs, true, 0u64)
-            p.record_export_decl(item_start, end_pos, nm)
-        }
+        if p.lex.cur.kind is .KwClass { nm = p.parse_class_decl(true, 0u64) }
     } else if p.lex.cur.kind is .KwConst || p.lex.cur.kind is .KwLet || p.lex.cur.kind is .KwVar {
         let is_const: bool = p.lex.cur.kind is .KwConst
         let is_var: bool = p.lex.cur.kind is .KwVar
-        if is_const {
-            let st = p.lex.save()
-            p.bump()
-            if p.is_ts && p.is_contextual("enum") {
-                let (nm, end_pos) = p.parse_ts_enum_decl(decl_start, 0u64)
-                p.record_export_decl(item_start, end_pos, nm)
-                return
-            }
+        let st = p.lex.save()
+        if is_const { p.bump() }
+        if is_const && p.is_ts && p.is_contextual("enum") {
+            nm = p.parse_ts_enum_decl(0u64)
+        } else {
             p.lex.restore(st)
+            p.parse_module_vars(item_start, is_var, true)
+            return
         }
-        let (first_nm, decls, end_pos) = p.parse_var_decl(decl_start, is_var, 0u64)
-        p.record_export_var_decl(item_start, end_pos, first_nm, decls.view_of())
     } else if p.is_ts && p.is_contextual("interface") {
         p.bump()
-        let (nm, end_pos) = p.parse_ts_interface_after_kw(decl_start, 0u64)
-        p.record_export_decl(item_start, end_pos, nm)
+        nm = p.parse_ts_interface_after_kw(0u64)
     } else if p.is_ts && p.is_contextual("enum") {
-        let (nm, end_pos) = p.parse_ts_enum_decl(decl_start, 0u64)
-        p.record_export_decl(item_start, end_pos, nm)
+        nm = p.parse_ts_enum_decl(0u64)
     } else if p.is_ts && (p.is_contextual("namespace") || p.is_contextual("module")) {
         p.bump()
-        p.parse_ts_namespace_after_kw(0u64)
-        p.push_export_named_symbol(item_start, p.last_end, empty_span())
+        nm = p.parse_ts_namespace_after_kw(0u64)
     }
+    p.finish_decl(item_start, nm, true)
 }
 
 priv fn Parser.parse_export_all(mut p: Parser) {
     p.bump() // consume `*`
+    let ns_name: str = ""
     if p.is_contextual("as") {
         p.bump()
-        if p.lex.is_ident_like() || (p.lex.cur.kind is .StrLit) { p.bump() }
+        if p.lex.cur.kind is .StrLit {
+            ns_name = unquote_string(p.lex.src, p.lex.cur.start, p.lex.cur.end)
+            p.bump()
+        } else if p.lex.is_ident_like() {
+            ns_name = p.lex.tok_text()
+            p.bump()
+        }
     }
     if p.is_contextual("from") { p.bump() }
     if p.lex.cur.kind is .StrLit {
@@ -1393,9 +1547,13 @@ priv fn Parser.parse_export_all(mut p: Parser) {
         let from_mod: str = unquote_string(p.lex.src, p.lex.cur.start, p.lex.cur.end)
         p.bump()
         p.structured_specifier_offsets.push(src_start)
+        // `export * as ns` exports one name, which stands for all of the module: local name `*`
+        let is_namespace: bool = !ns_name.is_empty()
+        let exported: str = if is_namespace { ns_name.clone() } else { "*" }
+        let local: Option<str> = if is_namespace { .Some("*") } else { .None }
         p.exports.push(domino.Export {
-            exported_name: "*",
-            local_name: .None,
+            exported_name: move exported,
+            local_name: move local,
             re_export_from: .Some(move from_mod),
         })
     }
@@ -1480,7 +1638,6 @@ priv fn Parser.parse_export_specifiers(mut p: Parser, item_start: u32) {
     }
     p.skip_import_attributes()
     p.eat_semi()
-    let end_pos: u32 = p.last_end
 
     let i: u64 = 0u64
     while i < exported_names.len() {
@@ -1503,19 +1660,38 @@ priv fn Parser.parse_export_specifiers(mut p: Parser, item_start: u32) {
     }
 
     if !spec_spans.is_empty() {
-        p.push_export_specs_symbol(item_start, end_pos, move spec_spans)
+        let group: u32 = p.export_spec_groups.len().to_u32()
+        p.export_spec_groups.push(move spec_spans)
+        p.push_item(TopItemKind.Specifiers, item_start, p.last_end, group, 0u32)
     }
 }
 
-priv fn Parser.parse_var_decl(mut p: Parser, decl_start: u32, is_var: bool, depth: u64) -> (Span, Vec<Span>, u32) {
+/// Parse a variable declaration. With `VARS_TOP` or `VARS_EXPORTED` its declarators become items, the
+/// first one starting at `item_start`, and all declared names are returned.
+priv fn Parser.parse_var_decl(mut p: Parser, is_var: bool, item_start: u32, level: u64, depth: u64) -> Vec<Span> {
     // Consume `const` / `let` / `var`
     p.bump()
-    let first_name: Span = empty_span()
-    let decls: Vec<Span> = []
+    let names: Vec<Span> = []
+    let is_top: bool = level != VARS_NESTED
+    let start: u32 = item_start
 
     while !(p.lex.cur.kind is .Eof) {
-        let d_start: u32 = p.lex.cur.start
+        let pattern = p.lex.save()
+        let is_pattern: bool = !(p.lex.is_ident_like())
+        let decls_from: u64 = p.decls.len()
+        let first: u32 = p.item_names.len().to_u32()
+        if is_top && is_pattern { p.pattern_depth = depth + 1u64 }
         let simple_span: Span = p.parse_binding_pattern(is_var, depth + 1u64)
+        if is_top { p.pattern_depth = std.u64.MAX }
+        let pattern_end: u32 = p.last_end
+        if is_top {
+            let bound: Vec<Span> = p.root_names(decls_from)
+            let b: u64 = 0u64
+            while b < bound.len() {
+                names.push(bound[b])
+                b += 1u64
+            }
+        }
         // Optional definite assignment `!`
         if p.is_ts && (p.lex.cur.kind is .Bang) { p.bump() }
         // Optional `: Type`
@@ -1523,34 +1699,31 @@ priv fn Parser.parse_var_decl(mut p: Parser, decl_start: u32, is_var: bool, dept
             p.bump()
             p.parse_type(depth + 1u64)
         }
-        let id_end: u32 = p.last_end
-        let init_span: Span = empty_span()
         // Optional `= init`
         if p.lex.cur.kind is .Eq {
             p.bump()
-            let init_start: u32 = p.lex.cur.start
-            let _ = p.parse_expr(2u64, depth + 1u64)
-            init_span = Span { start: init_start, end: p.last_end }
+            let init: ExprInfo = p.parse_expr(2u64, depth + 1u64)
+            if init.is_ident { p.bind_initializer(init, pattern, simple_span, level) }
         }
-        let d_end: u32 = p.last_end
-        if simple_span.end > simple_span.start {
-            if first_name.end == 0u32 {
-                first_name = simple_span
+        let has_more: bool = p.lex.cur.kind is .Comma
+        if !has_more { p.eat_semi() }
+        if is_top {
+            if is_pattern {
+                // The elements are items already. The rest of the declarator counts for all of them.
+                let count: u32 = p.item_names.len().to_u32() - first
+                if count > 0u32 {
+                    p.push_item(TopItemKind.Decl, start, pattern.cur.end, first, count)
+                    p.push_item(TopItemKind.Decl, pattern_end - 1u32, p.last_end, first, count)
+                }
+            } else {
+                p.push_named_item(TopItemKind.Decl, start, simple_span)
             }
-            decls.push(simple_span)
-            let id_span: Span = Span { start: d_start, end: id_end }
-            p.push_named_symbol2(d_start, d_end, simple_span, id_span, init_span)
         }
-        if p.lex.cur.kind is .Comma {
-            p.bump()
-        } else {
-            break
-        }
+        if !has_more { break }
+        p.bump()
+        start = p.lex.cur.start
     }
-    p.eat_semi()
-    let end_pos: u32 = p.last_end
-    p.push_var_decl_symbol(decl_start, end_pos, first_name)
-    (first_name, move decls, end_pos)
+    names
 }
 
 /// Parse binding pattern (`id`, `{ a, b: c = d }`, `[a, ...rest]`), recording all bound identifiers
@@ -1564,6 +1737,7 @@ priv fn Parser.parse_binding_pattern(mut p: Parser, hoisted: bool, depth: u64) -
         p.bump()
         while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
             let before: u32 = p.lex.cur.start
+            let decls_from: u64 = p.decls.len()
             if p.lex.cur.kind is .DotDotDot {
                 p.bump()
                 let _ = p.parse_binding_pattern(hoisted, depth + 1u64)
@@ -1597,6 +1771,7 @@ priv fn Parser.parse_binding_pattern(mut p: Parser, hoisted: bool, depth: u64) -
                 p.bump()
                 let _ = p.parse_expr(2u64, depth + 1u64)
             }
+            if depth == p.pattern_depth { p.push_pattern_element(before, decls_from) }
             if p.lex.cur.kind is .Comma {
                 p.bump()
             } else if p.lex.cur.start == before {
@@ -1611,6 +1786,7 @@ priv fn Parser.parse_binding_pattern(mut p: Parser, hoisted: bool, depth: u64) -
         p.bump()
         while !(p.lex.cur.kind is .RBracket) && !(p.lex.cur.kind is .Eof) {
             let before: u32 = p.lex.cur.start
+            let decls_from: u64 = p.decls.len()
             if p.lex.cur.kind is .Comma {
                 p.bump()
                 continue
@@ -1621,6 +1797,7 @@ priv fn Parser.parse_binding_pattern(mut p: Parser, hoisted: bool, depth: u64) -
                 p.bump()
                 let _ = p.parse_expr(2u64, depth + 1u64)
             }
+            if depth == p.pattern_depth { p.push_pattern_element(before, decls_from) }
             if p.lex.cur.kind is .Comma {
                 p.bump()
             } else if p.lex.cur.start == before {
@@ -1641,7 +1818,8 @@ priv fn Parser.parse_binding_pattern(mut p: Parser, hoisted: bool, depth: u64) -
     empty_span()
 }
 
-priv fn Parser.parse_function_decl(mut p: Parser, decl_start: u32, _is_async: bool, bind_outer: bool, depth: u64) -> (Span, u32) {
+/// Parse a function declaration or expression, from the `function` keyword. Returns its name.
+priv fn Parser.parse_function_decl(mut p: Parser, bind_outer: bool, depth: u64) -> Span {
     // Consume `function`
     p.bump()
     if p.lex.cur.kind is .Star { p.bump() }
@@ -1661,39 +1839,19 @@ priv fn Parser.parse_function_decl(mut p: Parser, decl_start: u32, _is_async: bo
             p.record_decl(nt, false)
         }
     }
-    let tp_span: Span = empty_span()
-    if p.is_ts && (p.lex.cur.kind is .Lt) {
-        let s: u32 = p.lex.cur.start
-        p.parse_ts_type_params(depth + 1u64)
-        tp_span = Span { start: s, end: p.last_end }
-    }
-    let params_span: Span = empty_span()
-    if p.lex.cur.kind is .LParen {
-        let s: u32 = p.lex.cur.start
-        p.parse_params(depth + 1u64)
-        params_span = Span { start: s, end: p.last_end }
-    }
-    let ret_span: Span = empty_span()
+    if p.is_ts && (p.lex.cur.kind is .Lt) { p.parse_ts_type_params(depth + 1u64) }
+    if p.lex.cur.kind is .LParen { p.parse_params(depth + 1u64) }
     if p.is_ts && (p.lex.cur.kind is .Colon) {
-        let s: u32 = p.lex.cur.start
         p.bump()
         p.parse_ts_return_type(depth + 1u64)
-        ret_span = Span { start: s, end: p.last_end }
     }
-    let body_span: Span = empty_span()
     if p.lex.cur.kind is .LBrace {
-        let s: u32 = p.lex.cur.start
         p.parse_block_body(depth + 1u64)
-        body_span = Span { start: s, end: p.last_end }
     } else {
         p.eat_semi()
     }
     p.pop_scope(prev_sc)
-    let end_pos: u32 = p.last_end
-    if name_span.end > name_span.start {
-        p.push_named_symbol5(decl_start, end_pos, name_span, name_span, tp_span, params_span, ret_span, body_span)
-    }
-    (name_span, end_pos)
+    name_span
 }
 
 priv fn Parser.parse_params(mut p: Parser, depth: u64) {
@@ -1701,7 +1859,7 @@ priv fn Parser.parse_params(mut p: Parser, depth: u64) {
     p.bump()
     while !(p.lex.cur.kind is .RParen) && !(p.lex.cur.kind is .Eof) {
         let before: u32 = p.lex.cur.start
-        let _ = p.parse_decorators(depth + 1u64)
+        p.parse_decorators(depth + 1u64)
         // TS parameter modifiers (`public`, `private`, `protected`, `readonly`, `override`)
         while p.is_ts && (p.is_contextual("public") || p.is_contextual("private")
             || p.is_contextual("protected") || p.is_contextual("readonly") || p.is_contextual("override"))
@@ -1837,7 +1995,7 @@ priv fn Parser.try_parse_params_strict(mut p: Parser, depth: u64) -> bool {
     if !(p.lex.cur.kind is .LParen) { return false }
     p.bump()
     while !(p.lex.cur.kind is .RParen) && !(p.lex.cur.kind is .Eof) {
-        let _ = p.parse_decorators(depth + 1u64)
+        p.parse_decorators(depth + 1u64)
         while p.is_ts && (p.is_contextual("public") || p.is_contextual("private")
             || p.is_contextual("protected") || p.is_contextual("readonly") || p.is_contextual("override"))
         {
@@ -1880,19 +2038,13 @@ priv fn Parser.try_parse_params_strict(mut p: Parser, depth: u64) -> bool {
     true
 }
 
-priv fn Parser.parse_class_decl(mut p: Parser, decl_start: u32, dec_spans: [Span], bind_outer: bool, depth: u64) -> (Span, u32) {
+/// Parse a class declaration or expression, from the `class` keyword. Returns its name.
+priv fn Parser.parse_class_decl(mut p: Parser, bind_outer: bool, depth: u64) -> Span {
     p.bump() // consume `class`
     let name_span: Span = empty_span()
-    let ch: Vec<Span> = []
-    let di: u64 = 0u64
-    while di < dec_spans.len() {
-        ch.push(dec_spans[di])
-        di += 1u64
-    }
     if p.lex.is_ident_like() && !(p.lex.cur.kind is .KwExtends) && !(p.is_contextual("implements")) {
         let id_tok: Token = p.lex.cur
         name_span = Span { start: id_tok.start, end: id_tok.end }
-        ch.push(name_span)
         if bind_outer {
             p.record_decl(id_tok, false)
         }
@@ -1900,29 +2052,22 @@ priv fn Parser.parse_class_decl(mut p: Parser, decl_start: u32, dec_spans: [Span
     }
     let prev_sc: u32 = p.push_scope(false)
     if p.is_ts && (p.lex.cur.kind is .Lt) {
-        let s: u32 = p.lex.cur.start
         p.parse_ts_type_params(depth + 1u64)
-        ch.push(Span { start: s, end: p.last_end })
     }
     if p.lex.cur.kind is .KwExtends {
         p.bump()
-        let s: u32 = p.lex.cur.start
         // Parse heritage expression (identifier, member expr, call expr) + optional type args
         let base = p.parse_primary_or_ident(depth + 1u64)
         let _ = p.parse_postfix(base, depth + 1u64)
         if p.is_ts && p.at_type_args() {
             p.parse_ts_type_args(depth + 1u64)
         }
-        ch.push(Span { start: s, end: p.last_end })
     }
     if p.is_ts && p.is_contextual("implements") {
         p.bump()
         while !(p.lex.cur.kind is .LBrace) && !(p.lex.cur.kind is .Eof) {
             let before: u32 = p.lex.cur.start
             p.parse_type(depth + 1u64)
-            if p.last_end > before {
-                ch.push(Span { start: before, end: p.last_end })
-            }
             if p.lex.cur.kind is .Comma {
                 p.bump()
             } else {
@@ -1932,16 +2077,10 @@ priv fn Parser.parse_class_decl(mut p: Parser, decl_start: u32, dec_spans: [Span
         }
     }
     if p.lex.cur.kind is .LBrace {
-        let s: u32 = p.lex.cur.start
         p.parse_class_body(depth + 1u64)
-        ch.push(Span { start: s, end: p.last_end })
     }
     p.pop_scope(prev_sc)
-    let end_pos: u32 = p.last_end
-    if name_span.end > name_span.start {
-        p.push_named_symbol(decl_start, end_pos, name_span, ch.view_of())
-    }
-    (name_span, end_pos)
+    name_span
 }
 
 priv fn Parser.parse_class_body(mut p: Parser, depth: u64) {
@@ -1953,7 +2092,7 @@ priv fn Parser.parse_class_body(mut p: Parser, depth: u64) {
             p.bump()
             continue
         }
-        let _ = p.parse_decorators(depth + 1u64)
+        p.parse_decorators(depth + 1u64)
         // `static { ... }` block
         if p.lex.cur.kind is .KwStatic {
             let st = p.lex.save()
@@ -2050,29 +2189,22 @@ priv fn Parser.parse_class_body(mut p: Parser, depth: u64) {
     if p.lex.cur.kind is .RBrace { p.bump() }
 }
 
-priv fn Parser.parse_ts_interface_after_kw(mut p: Parser, decl_start: u32, depth: u64) -> (Span, u32) {
+priv fn Parser.parse_ts_interface_after_kw(mut p: Parser, depth: u64) -> Span {
     let name_span: Span = empty_span()
-    let ch: Vec<Span> = []
     if p.lex.is_ident_like() {
         p.record_decl(p.lex.cur, false)
         name_span = Span { start: p.lex.cur.start, end: p.lex.cur.end }
-        ch.push(name_span)
         p.bump()
     }
     let prev_sc: u32 = p.push_scope(false)
     if p.lex.cur.kind is .Lt {
-        let s: u32 = p.lex.cur.start
         p.parse_ts_type_params(depth + 1u64)
-        ch.push(Span { start: s, end: p.last_end })
     }
     if p.lex.cur.kind is .KwExtends {
         p.bump()
         while !(p.lex.cur.kind is .LBrace) && !(p.lex.cur.kind is .Eof) {
             let before: u32 = p.lex.cur.start
             p.parse_type(depth + 1u64)
-            if p.last_end > before {
-                ch.push(Span { start: before, end: p.last_end })
-            }
             if p.lex.cur.kind is .Comma {
                 p.bump()
             } else {
@@ -2082,19 +2214,13 @@ priv fn Parser.parse_ts_interface_after_kw(mut p: Parser, decl_start: u32, depth
         }
     }
     if p.lex.cur.kind is .LBrace {
-        let s: u32 = p.lex.cur.start
         p.parse_ts_type_literal(depth + 1u64)
-        ch.push(Span { start: s, end: p.last_end })
     }
     p.pop_scope(prev_sc)
-    let end_pos: u32 = p.last_end
-    if name_span.end > name_span.start {
-        p.push_named_symbol(decl_start, end_pos, name_span, ch.view_of())
-    }
-    (name_span, end_pos)
+    name_span
 }
 
-priv fn Parser.parse_ts_type_alias_after_kw(mut p: Parser, decl_start: u32, depth: u64) -> (Span, u32) {
+priv fn Parser.parse_ts_type_alias_after_kw(mut p: Parser, depth: u64) -> Span {
     let name_span: Span = empty_span()
     if p.lex.is_ident_like() {
         p.record_decl(p.lex.cur, false)
@@ -2102,29 +2228,17 @@ priv fn Parser.parse_ts_type_alias_after_kw(mut p: Parser, decl_start: u32, dept
         p.bump()
     }
     let prev_sc: u32 = p.push_scope(false)
-    let tp_span: Span = empty_span()
-    if p.lex.cur.kind is .Lt {
-        let s: u32 = p.lex.cur.start
-        p.parse_ts_type_params(depth + 1u64)
-        tp_span = Span { start: s, end: p.last_end }
-    }
-    let rhs_span: Span = empty_span()
+    if p.lex.cur.kind is .Lt { p.parse_ts_type_params(depth + 1u64) }
     if p.lex.cur.kind is .Eq {
         p.bump()
-        let s: u32 = p.lex.cur.start
         p.parse_type(depth + 1u64)
-        rhs_span = Span { start: s, end: p.last_end }
     }
     p.eat_semi()
     p.pop_scope(prev_sc)
-    let end_pos: u32 = p.last_end
-    if name_span.end > name_span.start {
-        p.push_named_symbol3(decl_start, end_pos, name_span, name_span, tp_span, rhs_span)
-    }
-    (name_span, end_pos)
+    name_span
 }
 
-priv fn Parser.parse_ts_enum_decl(mut p: Parser, decl_start: u32, depth: u64) -> (Span, u32) {
+priv fn Parser.parse_ts_enum_decl(mut p: Parser, depth: u64) -> Span {
     p.bump() // consume `enum`
     let name_span: Span = empty_span()
     if p.lex.is_ident_like() {
@@ -2132,9 +2246,7 @@ priv fn Parser.parse_ts_enum_decl(mut p: Parser, decl_start: u32, depth: u64) ->
         name_span = Span { start: p.lex.cur.start, end: p.lex.cur.end }
         p.bump()
     }
-    let body_span: Span = empty_span()
     if p.lex.cur.kind is .LBrace {
-        let s: u32 = p.lex.cur.start
         p.bump()
         while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
             let before: u32 = p.lex.cur.start
@@ -2152,20 +2264,19 @@ priv fn Parser.parse_ts_enum_decl(mut p: Parser, decl_start: u32, depth: u64) ->
             }
         }
         if p.lex.cur.kind is .RBrace { p.bump() }
-        body_span = Span { start: s, end: p.last_end }
     }
-    let end_pos: u32 = p.last_end
-    if name_span.end > name_span.start {
-        p.push_named_symbol2(decl_start, end_pos, name_span, name_span, body_span)
-    }
-    (name_span, end_pos)
+    name_span
 }
 
-priv fn Parser.parse_ts_namespace_after_kw(mut p: Parser, depth: u64) {
+/// Parse a namespace after its keyword. Returns its name, the first one of `A.B.C`, and an empty
+/// span for `module 'x'` and `global`.
+priv fn Parser.parse_ts_namespace_after_kw(mut p: Parser, depth: u64) -> Span {
+    let name_span: Span = empty_span()
     if p.lex.cur.kind is .StrLit {
         p.bump()
     } else if p.lex.is_ident_like() {
         p.record_decl(p.lex.cur, false)
+        name_span = Span { start: p.lex.cur.start, end: p.lex.cur.end }
         p.bump()
         while p.lex.cur.kind is .Dot {
             p.bump()
@@ -2175,40 +2286,10 @@ priv fn Parser.parse_ts_namespace_after_kw(mut p: Parser, depth: u64) {
     if p.lex.cur.kind is .LBrace {
         let prev_sc: u32 = p.push_scope(false)
         p.bump()
-        let no_decs: Vec<Span> = []
         while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
             let before: u32 = p.lex.cur.start
-            if p.lex.cur.kind is .KwExport {
-                let exp_start: u32 = p.lex.cur.start
-                p.bump()
-                let inner_start: u32 = p.lex.cur.start
-                if p.lex.cur.kind is .KwConst || p.lex.cur.kind is .KwLet || p.lex.cur.kind is .KwVar {
-                    let is_var: bool = p.lex.cur.kind is .KwVar
-                    let (first_nm, _, end_pos) = p.parse_var_decl(inner_start, is_var, depth + 1u64)
-                    p.push_export_named_symbol(exp_start, end_pos, first_nm)
-                } else if p.lex.cur.kind is .KwFunction {
-                    let (nm, end_pos) = p.parse_function_decl(inner_start, false, true, depth + 1u64)
-                    p.push_export_named_symbol(exp_start, end_pos, nm)
-                } else if p.lex.cur.kind is .KwClass {
-                    let (nm, end_pos) = p.parse_class_decl(inner_start, no_decs.view_of(), true, depth + 1u64)
-                    p.push_export_named_symbol(exp_start, end_pos, nm)
-                } else if p.is_contextual("interface") {
-                    p.bump()
-                    let (nm, end_pos) = p.parse_ts_interface_after_kw(inner_start, depth + 1u64)
-                    p.push_export_named_symbol(exp_start, end_pos, nm)
-                } else if p.is_contextual("type") {
-                    p.bump()
-                    let (nm, end_pos) = p.parse_ts_type_alias_after_kw(inner_start, depth + 1u64)
-                    p.push_export_named_symbol(exp_start, end_pos, nm)
-                } else if p.is_contextual("enum") {
-                    let (nm, end_pos) = p.parse_ts_enum_decl(inner_start, depth + 1u64)
-                    p.push_export_named_symbol(exp_start, end_pos, nm)
-                } else {
-                    p.parse_statement(depth + 1u64)
-                }
-            } else {
-                p.parse_statement(depth + 1u64)
-            }
+            if p.lex.cur.kind is .KwExport { p.bump() }
+            p.parse_statement(depth + 1u64)
             if p.lex.cur.start == before && !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
                 p.bump()
             }
@@ -2218,6 +2299,7 @@ priv fn Parser.parse_ts_namespace_after_kw(mut p: Parser, depth: u64) {
     } else {
         p.eat_semi()
     }
+    name_span
 }
 
 priv fn Parser.parse_block_body(mut p: Parser, depth: u64) {
@@ -2251,18 +2333,14 @@ priv fn Parser.parse_statement(mut p: Parser, depth: u64) {
             p.pop_scope(prev_sc)
         }
         .KwConst | .KwLet | .KwVar => {
-            let decl_start: u32 = p.lex.cur.start
             let is_var: bool = p.lex.cur.kind is .KwVar
-            let (_, _, _) = p.parse_var_decl(decl_start, is_var, depth + 1u64)
+            let _ = p.parse_var_decl(is_var, 0u32, VARS_NESTED, depth + 1u64)
         }
         .KwFunction => {
-            let decl_start: u32 = p.lex.cur.start
-            let (_, _) = p.parse_function_decl(decl_start, false, true, depth + 1u64)
+            let _ = p.parse_function_decl(true, depth + 1u64)
         }
         .KwClass => {
-            let decl_start: u32 = p.lex.cur.start
-            let no_decs: Vec<Span> = []
-            let (_, _) = p.parse_class_decl(decl_start, no_decs.view_of(), true, depth + 1u64)
+            let _ = p.parse_class_decl(true, depth + 1u64)
         }
         .KwReturn => {
             p.bump()
@@ -2339,22 +2417,15 @@ priv fn Parser.parse_statement(mut p: Parser, depth: u64) {
                     if p.lex.cur.kind is .KwConst || p.lex.cur.kind is .KwLet || p.lex.cur.kind is .KwVar
                         || p.at_using_decl(true)
                     {
-                        let vd_start: u32 = p.lex.cur.start
                         let is_var: bool = p.lex.cur.kind is .KwVar
                         if p.lex.cur.kind is .KwAwait { p.bump() }
                         p.bump()
-                        let d_start: u32 = p.lex.cur.start
-                        let first_nm: Span = p.parse_binding_pattern(is_var, depth + 1u64)
+                        let _ = p.parse_binding_pattern(is_var, depth + 1u64)
                         if p.is_ts && (p.lex.cur.kind is .Colon) {
                             p.bump()
                             p.parse_type(depth + 1u64)
                         }
-                        let id_end: u32 = p.last_end
                         if p.lex.cur.kind is .KwIn || p.is_contextual("of") {
-                            if first_nm.end > first_nm.start {
-                                p.push_named_symbol2(d_start, id_end, first_nm, Span { start: d_start, end: id_end }, empty_span())
-                                p.push_var_decl_symbol(vd_start, id_end, first_nm)
-                            }
                             p.bump()
                             let _ = p.parse_expr(0u64, depth + 1u64)
                             if p.lex.cur.kind is .RParen { p.bump() }
@@ -2362,38 +2433,22 @@ priv fn Parser.parse_statement(mut p: Parser, depth: u64) {
                             p.pop_scope(prev_sc)
                             return
                         }
-                        let init_span: Span = empty_span()
                         if p.lex.cur.kind is .Eq {
                             p.bump()
-                            let is_s: u32 = p.lex.cur.start
                             let _ = p.parse_expr(2u64, depth + 1u64)
-                            init_span = Span { start: is_s, end: p.last_end }
-                        }
-                        if first_nm.end > first_nm.start {
-                            p.push_named_symbol2(d_start, p.last_end, first_nm, Span { start: d_start, end: id_end }, init_span)
                         }
                         while p.lex.cur.kind is .Comma {
                             p.bump()
-                            let d2_start: u32 = p.lex.cur.start
-                            let nm2: Span = p.parse_binding_pattern(is_var, depth + 1u64)
+                            let _ = p.parse_binding_pattern(is_var, depth + 1u64)
                             if p.is_ts && (p.lex.cur.kind is .Colon) {
                                 p.bump()
                                 p.parse_type(depth + 1u64)
                             }
-                            let id2_end: u32 = p.last_end
-                            let init2: Span = empty_span()
                             if p.lex.cur.kind is .Eq {
                                 p.bump()
-                                let is_s2: u32 = p.lex.cur.start
                                 let _ = p.parse_expr(2u64, depth + 1u64)
-                                init2 = Span { start: is_s2, end: p.last_end }
-                            }
-                            if nm2.end > nm2.start {
-                                if first_nm.end == 0u32 { first_nm = nm2 }
-                                p.push_named_symbol2(d2_start, p.last_end, nm2, Span { start: d2_start, end: id2_end }, init2)
                             }
                         }
-                        p.push_var_decl_symbol(vd_start, p.last_end, first_nm)
                     } else {
                         let _ = p.parse_expr(0u64, depth + 1u64)
                         if p.lex.cur.kind is .KwIn || p.is_contextual("of") {
@@ -2493,34 +2548,30 @@ priv fn Parser.parse_statement(mut p: Parser, depth: u64) {
         }
         _ => {
             if p.at_using_decl(false) {
-                let decl_start: u32 = p.lex.cur.start
                 if p.lex.cur.kind is .KwAwait { p.bump() }
-                let (_, _, _) = p.parse_var_decl(decl_start, false, depth + 1u64)
+                let _ = p.parse_var_decl(false, 0u32, VARS_NESTED, depth + 1u64)
                 return
             }
             // Check contextual statements inside blocks: `async function`, `interface`, `type`, `enum`, labeled statement
             if p.is_contextual("async") {
-                let decl_start: u32 = p.lex.cur.start
                 let st = p.lex.save()
                 p.bump()
                 if (p.lex.cur.kind is .KwFunction) && !p.lex.cur.had_newline_before {
-                    let (_, _) = p.parse_function_decl(decl_start, true, true, depth + 1u64)
+                    let _ = p.parse_function_decl(true, depth + 1u64)
                     return
                 }
                 p.lex.restore(st)
             }
             if p.is_ts && p.is_contextual("interface") {
-                let decl_start: u32 = p.lex.cur.start
                 let st = p.lex.save()
                 p.bump()
                 if p.lex.is_ident_like() && !p.lex.cur.had_newline_before {
-                    let (_, _) = p.parse_ts_interface_after_kw(decl_start, depth + 1u64)
+                    let _ = p.parse_ts_interface_after_kw(depth + 1u64)
                     return
                 }
                 p.lex.restore(st)
             }
             if p.is_ts && p.is_contextual("type") {
-                let decl_start: u32 = p.lex.cur.start
                 let st = p.lex.save()
                 p.bump()
                 if p.lex.is_ident_like() && !p.lex.cur.had_newline_before {
@@ -2529,19 +2580,18 @@ priv fn Parser.parse_statement(mut p: Parser, depth: u64) {
                     let is_alias: bool = (p.lex.cur.kind is .Eq) || (p.lex.cur.kind is .Lt)
                     p.lex.restore(st2)
                     if is_alias {
-                        let (_, _) = p.parse_ts_type_alias_after_kw(decl_start, depth + 1u64)
+                        let _ = p.parse_ts_type_alias_after_kw(depth + 1u64)
                         return
                     }
                 }
                 p.lex.restore(st)
             }
             if p.is_ts && p.is_contextual("enum") {
-                let decl_start: u32 = p.lex.cur.start
                 let st = p.lex.save()
                 p.bump()
                 if p.lex.is_ident_like() && !p.lex.cur.had_newline_before {
                     p.lex.restore(st)
-                    let (_, _) = p.parse_ts_enum_decl(decl_start, depth + 1u64)
+                    let _ = p.parse_ts_enum_decl(depth + 1u64)
                     return
                 }
                 p.lex.restore(st)
@@ -2592,6 +2642,7 @@ priv fn Parser.parse_expr(mut p: Parser, min_prec: u64, depth: u64) -> ExprInfo 
     }
     if min_prec < 3u64 { p.expr_start = p.lex.cur.start }
     let in_true_branch: bool = p.lex.cur.start == p.true_branch_start
+    let first_tok: Token = p.lex.cur
     let lhs: ExprInfo = p.parse_unary(depth + 1u64)
 
     loop {
@@ -2607,7 +2658,6 @@ priv fn Parser.parse_expr(mut p: Parser, min_prec: u64, depth: u64) -> ExprInfo 
             } else {
                 p.parse_type(depth + 1u64)
             }
-            lhs = expr_none()
             continue
         }
 
@@ -2638,6 +2688,9 @@ priv fn Parser.parse_expr(mut p: Parser, min_prec: u64, depth: u64) -> ExprInfo 
         } else {
             prec + 1u64
         }
+        if prec == 2u64 && p.in_top_statement && (first_tok.kind is .Ident) && p.hoist_scope() == 0u32 {
+            p.assigned.push(Span { start: first_tok.start, end: first_tok.end })
+        }
         // `c ? a = (x) : y => z` is as ambiguous as without the `a =`
         if in_true_branch && prec == 2u64 { p.true_branch_start = p.lex.cur.start }
         let rhs: ExprInfo = p.parse_expr(next_min, depth + 1u64)
@@ -2653,6 +2706,7 @@ priv fn Parser.parse_unary(mut p: Parser, depth: u64) -> ExprInfo {
         .Plus | .Minus | .Bang | .Tilde | .PlusPlus | .MinusMinus
         | .KwTypeof | .KwVoid | .KwDelete | .KwAwait | .KwYield => {
             let is_yield: bool = p.lex.cur.kind is .KwYield
+            let is_await: bool = p.lex.cur.kind is .KwAwait
             p.bump()
             if is_yield && (p.lex.cur.kind is .Star) { p.bump() }
             if is_yield && (p.lex.cur.kind is .Semi || (p.lex.cur.kind is .RBrace)
@@ -2661,8 +2715,10 @@ priv fn Parser.parse_unary(mut p: Parser, depth: u64) -> ExprInfo {
                 return expr_none()
             }
             if is_yield { p.expr_start = p.lex.cur.start }
-            let _ = p.parse_unary(depth + 1u64)
-            expr_none()
+            let operand: ExprInfo = p.parse_unary(depth + 1u64)
+            if !(is_await && operand.is_promise) { return expr_none() }
+            p.record_module_use(operand.ident_start, operand.ident_len, operand.ident_start)
+            ExprInfo { is_ident: true, is_promise: false, is_arrow: false, ident_start: operand.ident_start, ident_len: operand.ident_len }
         }
         .KwNew => {
             while p.lex.cur.kind is .KwNew { p.bump() }
@@ -2699,9 +2755,7 @@ priv fn Parser.parse_postfix(mut p: Parser, initial: ExprInfo, depth: u64) -> Ex
             }
             if p.lex.cur.kind is .LBracket {
                 // Optional computed `obj?.[expr]`
-                p.bump()
-                let _ = p.parse_expr(0u64, depth + 1u64)
-                if p.lex.cur.kind is .RBracket { p.bump() }
+                p.parse_computed_member(cur, depth)
                 cur = expr_none()
                 continue
             }
@@ -2718,6 +2772,9 @@ priv fn Parser.parse_postfix(mut p: Parser, initial: ExprInfo, depth: u64) -> Ex
                     p.record_member(cur.ident_start, cur.ident_len, prop_tok)
                 }
                 p.bump()
+                let is_then: bool = cur.is_promise && (p.lex.cur.kind is .LParen)
+                    && slice_eq_str(p.lex.src, prop_tok.start, prop_tok.end - prop_tok.start, "then")
+                if is_then { p.bind_then_callback(cur) }
                 cur = expr_none()
                 continue
             }
@@ -2725,9 +2782,7 @@ priv fn Parser.parse_postfix(mut p: Parser, initial: ExprInfo, depth: u64) -> Ex
             continue
         }
         if k is .LBracket {
-            p.bump()
-            let _ = p.parse_expr(0u64, depth + 1u64)
-            if p.lex.cur.kind is .RBracket { p.bump() }
+            p.parse_computed_member(cur, depth)
             cur = expr_none()
             continue
         }
@@ -2749,7 +2804,6 @@ priv fn Parser.parse_postfix(mut p: Parser, initial: ExprInfo, depth: u64) -> Ex
         if p.is_ts && (k is .Bang) && !p.lex.cur.had_newline_before {
             // Non-null assertion `expr!`
             p.bump()
-            cur = expr_none()
             continue
         }
         // Speculative TS generic call `foo<A, B>(args)`, tagged template ``foo<A>`...` ``, or
@@ -2778,6 +2832,18 @@ priv fn Parser.parse_postfix(mut p: Parser, initial: ExprInfo, depth: u64) -> Ex
     cur
 }
 
+/// Parse `[expr]` after `obj`. `obj['name']` uses the member `name`.
+priv fn Parser.parse_computed_member(mut p: Parser, obj: ExprInfo, depth: u64) {
+    p.bump()
+    let key: Token = p.lex.cur
+    let _ = p.parse_expr(0u64, depth + 1u64)
+    if !(p.lex.cur.kind is .RBracket) { return }
+    if obj.is_ident && (key.kind is .StrLit) && p.last_end == key.end {
+        p.record_member_at(obj.ident_start, obj.ident_len, key.start + 1u32, key.end - 1u32, obj.ident_start)
+    }
+    p.bump()
+}
+
 priv fn Parser.parse_call_args(mut p: Parser, depth: u64) {
     if !(p.lex.cur.kind is .LParen) { return }
     p.bump()
@@ -2794,16 +2860,14 @@ priv fn Parser.parse_call_args(mut p: Parser, depth: u64) {
     if p.lex.cur.kind is .RParen { p.bump() }
 }
 
-/// Record `import('literal')`, with the literal as the current token.
-priv fn Parser.record_dynamic_import(mut p: Parser) {
-    let from_mod: str = unquote_string(p.lex.src, p.lex.cur.start, p.lex.cur.end)
-    let dyn_name: str = "__dynamic_import_${p.dynamic_count}"
-    p.dynamic_count += 1u64
+/// Record the import of a module by its string `literal`: `import('x')`, `require('x')` or the type
+/// `import('x')`. The literal is also its local name.
+priv fn Parser.record_dynamic_import(mut p: Parser, literal: Token, is_type_only: bool) {
     p.imports.push(domino.Import {
         imported_name: "*",
-        local_name: move dyn_name,
-        from_module: move from_mod,
-        is_type_only: false,
+        local_name: p.lex.src[literal.start.to_u64()..literal.end.to_u64()].clone(),
+        from_module: unquote_string(p.lex.src, literal.start, literal.end),
+        is_type_only: is_type_only,
         is_dynamic: true,
     })
 }
@@ -2822,10 +2886,13 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
     // Dynamic `import('literal')` or `import.meta`
     if k is .KwImport {
         p.bump()
+        let result: ExprInfo = expr_none()
         if p.lex.cur.kind is .LParen {
             p.bump()
             if p.lex.cur.kind is .StrLit {
-                p.record_dynamic_import()
+                let literal: Token = p.lex.cur
+                p.record_dynamic_import(literal, false)
+                result = expr_promise(literal)
                 p.bump()
                 // Skip optional 2nd argument to import(spec, options)
                 if p.lex.cur.kind is .Comma {
@@ -2840,7 +2907,7 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
             p.bump()
             if p.lex.is_ident_like() { p.bump() }
         }
-        return expr_none()
+        return result
     }
 
     // Async arrow or async function expression
@@ -2852,7 +2919,7 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
         if decl_start == p.expr_start { p.expr_start = p.lex.cur.start }
         if !p.lex.cur.had_newline_before {
             if p.lex.cur.kind is .KwFunction {
-                let (_, _) = p.parse_function_decl(decl_start, true, false, depth + 1u64)
+                let _ = p.parse_function_decl(false, depth + 1u64)
                 return expr_none()
             }
             if p.lex.cur.kind is .LParen {
@@ -2882,6 +2949,20 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
             return expr_arrow()
         }
         p.record_ref(id_tok)
+        if (p.lex.cur.kind is .LParen) && slice_eq_str(p.lex.src, id_tok.start, id_tok.end - id_tok.start, "require") {
+            // `require('x')`
+            let st = p.lex.save()
+            p.lex.advance()
+            let literal: Token = p.lex.cur
+            if literal.kind is .StrLit { p.lex.advance() }
+            if (literal.kind is .StrLit) && (p.lex.cur.kind is .RParen) {
+                p.record_dynamic_import(literal, false)
+                p.record_module_use(literal.start, literal.end - literal.start, literal.start)
+                p.bump()
+                return expr_ident(literal)
+            }
+            p.lex.restore(st)
+        }
         return expr_ident(id_tok)
     }
 
@@ -2903,11 +2984,14 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
             return expr_arrow()
         }
         p.bump()
+        let inner: ExprInfo = expr_none()
         if !(p.lex.cur.kind is .RParen) {
-            let _ = p.parse_expr(0u64, depth + 1u64)
+            inner = p.parse_expr(0u64, depth + 1u64)
         }
         if p.lex.cur.kind is .RParen { p.bump() }
-        return expr_none()
+        // `(ns as any).x` still names `ns`, but `(x => y)` does not end the expression
+        if inner.is_arrow { return expr_none() }
+        return inner
     }
 
     if k is .LBracket {
@@ -2936,15 +3020,12 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
     }
 
     if k is .KwFunction {
-        let decl_start: u32 = p.lex.cur.start
-        let (_, _) = p.parse_function_decl(decl_start, false, false, depth + 1u64)
+        let _ = p.parse_function_decl(false, depth + 1u64)
         return expr_none()
     }
 
     if k is .KwClass {
-        let decl_start: u32 = p.lex.cur.start
-        let no_decs: Vec<Span> = []
-        let (_, _) = p.parse_class_decl(decl_start, no_decs.view_of(), false, depth + 1u64)
+        let _ = p.parse_class_decl(false, depth + 1u64)
         return expr_none()
     }
 
@@ -3702,12 +3783,24 @@ priv fn Parser.parse_ts_import_type(mut p: Parser, depth: u64) {
     p.bump() // consume `import`
     if p.lex.cur.kind is .LParen {
         p.bump()
-        if p.lex.cur.kind is .StrLit { p.bump() }
+        let literal: Token = p.lex.cur
+        if literal.kind is .StrLit { p.bump() }
         if p.lex.cur.kind is .Comma {
             p.bump()
             let _ = p.parse_expr(0u64, depth + 1u64)
         }
         if p.lex.cur.kind is .RParen { p.bump() }
+        if literal.kind is .StrLit {
+            p.record_dynamic_import(literal, true)
+            p.record_module_use(literal.start, literal.end - literal.start, literal.start)
+            if p.lex.cur.kind is .Dot {
+                p.bump()
+                if p.lex.is_ident_like() {
+                    p.record_member(literal.start, literal.end - literal.start, p.lex.cur)
+                    p.bump()
+                }
+            }
+        }
     }
     while p.lex.cur.kind is .Dot {
         p.bump()

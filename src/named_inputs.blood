@@ -25,7 +25,7 @@ priv fn has_glob_syntax(path: str) -> bool {
         }
         i += 1u64
     }
-    false
+    has_extglob(path)
 }
 
 priv fn compile_global_pattern(named_input: str, raw_pattern: str, path: str) -> Option<GlobalPattern> {
@@ -63,6 +63,35 @@ pub fn resolve_global_inputs(cwd: str) -> Option<ResolvedNamedInputs> needs { st
     .None
 }
 
+priv fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(field) => field.as_str()
+        .None => .None
+    }
+}
+
+/// The string form of a `namedInputs` entry: `{ "fileset": f }` means `f` and `{ "input": n }`
+/// means `n`. `.None` for entries that name no files, or files of other projects.
+priv fn named_input_entry(item: std.json.Value) -> Option<str> {
+    if item.as_str() is .Some(s) { return .Some(move s) }
+    let of_dependencies: bool = match item.get_view("dependencies") {
+        .Some(d) => match d {
+            .Bool { value } => value
+            _ => false
+        }
+        .None => false
+    }
+    if json_str_field(item, "fileset") is .Some(fileset) {
+        if of_dependencies && fileset.starts_with("!") { return .None }
+        return .Some(move fileset)
+    }
+    if of_dependencies { return .None }
+    if item.get_view("projects") is .Some(projects) {
+        if (projects.as_str() ?? "") != "self" { return .None }
+    }
+    json_str_field(item, "input")
+}
+
 pub fn resolve_from_nx_json(cwd: str) -> Option<ResolvedNamedInputs> needs { std.sys.Fs, std.Log } {
     let content_opt: Option<str> = try { .Some(read_text_lossy(path_join(cwd, "nx.json"))?) } catch {
         std.sys.IoError { .. } => .None
@@ -87,7 +116,7 @@ pub fn resolve_from_nx_json(cwd: str) -> Option<ResolvedNamedInputs> needs { std
                     .List { items } => {
                         let j: u64 = 0u64
                         while j < std.buf.len(items) {
-                            if items[j].as_str() is .Some(s) {
+                            if named_input_entry(items[j]) is .Some(s) {
                                 entries.push(move s)
                             }
                             j += 1u64
@@ -213,7 +242,8 @@ pub fn ResolvedNamedInputs.is_negated(inputs: ResolvedNamedInputs, file_path: st
     let .Some(rel) = strip_prefix_path(file_path, project_root) else { return false }
     let i: u64 = 0u64
     while i < inputs.negation_patterns.len() {
-        if glob_match_cross_sep(inputs.negation_patterns[i], rel) { return true }
+        // Read `*` as Nx does: a wider match would hide a changed file
+        if glob_match_minimatch(inputs.negation_patterns[i], rel) { return true }
         i += 1u64
     }
     false

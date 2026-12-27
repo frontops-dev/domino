@@ -21,8 +21,27 @@ test "asset paths match only between equal quotes" {
     assert count_asset_matches("load('./app.html#top')") == 1u64
 }
 
-test "deleted lines map to the enclosing base symbol" {
-    let src: str = "export const a = 1;\nexport function gone() {\n  return a;\n}\n"
-    let deleted: Vec<u64> = [3u64]
-    assert find_deleted_symbols("lib.ts", src, deleted.view_of()) == ["gone"]
+/// What `compare_with_base` finds between two versions of a file: the symbols, then the changed stars.
+priv fn changes_between(base_source: str, source: str) -> str {
+    let base = domino.oxc.parse_file("lib.ts", base_source)
+    let current = domino.oxc.parse_file("lib.ts", source)
+    let changes: BaseChanges = compare_with_base(base, current, current.imports.view_of(), current.exports.view_of())
+    let symbols: str = std.text.join(changes.symbols, ",")
+    let stars: str = std.text.join(changes.stars, ",")
+    "${symbols}|${stars}"
+}
+
+test "removed and changed declarations are found from the base revision" {
+    let base: str = "export const a = 1;\nexport function f() {\n  return a;\n}\n"
+    assert changes_between(base, base) == "|"
+    assert changes_between(base, "export const a = 1;\nexport function f() {\n}\n") == "f|"
+    assert changes_between("const a = 1;\nf();\n", "f();\n") == "a|"
+    assert changes_between(base, "// moved\r\nexport function f() {\r\n  return a;\r\n}\r\nexport const a = 1;\r\n") == "|"
+}
+
+test "imports and exports that name something else are changes" {
+    assert changes_between("import { a, b } from './x';\n", "import { a } from './x';\nimport { b } from './y';\n") == "b|"
+    assert changes_between("export { a, b } from './x';\n", "export { b } from './x';\n") == "a|"
+    assert changes_between("export { a, b } from './x';\n", "export { b, a } from './y';\n") == "a,b,b,a|"
+    assert changes_between("export * from './x';\nexport * from './y';\n", "export * from './y';\nexport * from './z';\n") == "|./x,./z"
 }

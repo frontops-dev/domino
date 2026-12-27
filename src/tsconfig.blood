@@ -2,50 +2,55 @@ namespace domino
 
 priv const TSCONFIG_MAX_EXTENDS_DEPTH: u64 = 64u64
 
-/// Compiled exclude patterns from a project's tsconfig.
+/// Exclude patterns that apply to a project.
 pub struct TsconfigExcludes {
-    /// With braces escaped, ready for `glob_match_cross_sep`.
+    /// Relative to the workspace root, ready for `glob_match_tsconfig`.
     pub patterns: Vec<str>
-    pub base_dir: str
 }
 
 pub fn TsconfigExcludes.parse(tsconfig_path: str, cwd: str) -> Option<TsconfigExcludes> from {} needs { std.sys.Fs } {
-    let .Some(base_dir) = path_parent(tsconfig_path) else { return .None }
+    let project_dir: str = path_parent(tsconfig_path) ?? ""
     let excludes: Vec<str> = collect_excludes(tsconfig_path)
-    if excludes.is_empty() { return .None }
-
-    let rel_base: str = match strip_prefix_path(base_dir, cwd) {
-        .Some(r) => r
-        .None => base_dir
-    }
     let patterns: Vec<str> = Vec.with_capacity(excludes.len())
     let i: u64 = 0u64
     while i < excludes.len() {
-        patterns.push(escape_braces(excludes[i]))
+        let absolute: str = domino.oxc.substitute_config_dir(excludes[i], project_dir)
+        let pattern: str = workspace_relative_dir(absolute, cwd)
+        // The workspace root itself is never meant: it would exclude every file
+        if !pattern.is_empty() { patterns.push(move pattern) }
         i += 1u64
     }
-    .Some(TsconfigExcludes {
-        patterns: move patterns,
-        base_dir: move rel_base,
-    })
-}
-
-/// Escape what our glob matcher reads as syntax but tsconfig globs do not: `{a,b}` and `\`.
-priv fn escape_braces(pattern: str) -> str {
-    pattern.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+    if patterns.is_empty() { return .None }
+    .Some(TsconfigExcludes { patterns: move patterns })
 }
 
 pub fn TsconfigExcludes.is_excluded(excl: TsconfigExcludes, file_rel_path: str) -> bool {
-    let .Some(relative) = strip_prefix_path(file_rel_path, excl.base_dir) else { return false }
     let i: u64 = 0u64
     let n: u64 = excl.patterns.len()
     while i < n {
-        if glob_match_cross_sep(excl.patterns[i], relative) {
+        if glob_match_tsconfig(excl.patterns[i], file_rel_path) {
             return true
         }
         i += 1u64
     }
     false
+}
+
+/// `patterns` joined to the directory of the config that declares them, which is what they are
+/// relative to, also when another config inherits them. `${configDir}` waits for that config.
+priv fn resolve_excludes(config_dir: str, patterns: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(patterns.len())
+    let i: u64 = 0u64
+    while i < patterns.len() {
+        let pattern: str = patterns[i]
+        if pattern.starts_with("$${configDir}") {
+            out.push(pattern.clone())
+        } else if !pattern.is_empty() {
+            out.push(path_join(config_dir, pattern))
+        }
+        i += 1u64
+    }
+    out
 }
 
 priv fn resolve_extends_path(parent_dir: str, specifier: str) -> Option<str> {
@@ -76,7 +81,7 @@ priv fn collect_excludes_recursive(config_path: str, mut visited: Set<str>, dept
 
     if val.get_view("exclude") is .Some(excl_val) {
         if json_str_list(excl_val) is .Some(list) {
-            return list
+            return resolve_excludes(path_parent(config_path) ?? "", list)
         }
     }
 

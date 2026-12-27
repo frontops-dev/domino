@@ -194,9 +194,10 @@ pub fn changed_aliases(base_text: str, head_text: str) -> Option<Vec<AliasPatter
     .Some(move out)
 }
 
-pub fn changed_aliases_between(cwd: str, merge_base: str, head: Option<str>) -> Option<Vec<AliasPattern>> needs { std.sys.Fs, std.sys.Process } {
+/// `changed_aliases` of the workspace-root config `file` between the two revisions.
+pub fn changed_aliases_between(cwd: str, file: str, merge_base: str, head: Option<str>) -> Option<Vec<AliasPattern>> needs { std.sys.Fs, std.sys.Process } {
     let base_text: str = try {
-        match get_file_at_revision(cwd, merge_base, domino.oxc.ROOT_TSCONFIG_FILE)? {
+        match get_file_at_revision(cwd, merge_base, file)? {
             .Some(t) => t
             .None => return .None
         }
@@ -204,12 +205,12 @@ pub fn changed_aliases_between(cwd: str, merge_base: str, head: Option<str>) -> 
 
     let head_text: str = match head {
         .Some(rev) => try {
-            match get_file_at_revision(cwd, rev, domino.oxc.ROOT_TSCONFIG_FILE)? {
+            match get_file_at_revision(cwd, rev, file)? {
                 .Some(t) => t
                 .None => return .None
             }
         } catch { DominoError { .. } => return .None }
-        .None => try { read_text_lossy(path_join(cwd, domino.oxc.ROOT_TSCONFIG_FILE))? } catch {
+        .None => try { read_text_lossy(path_join(cwd, file))? } catch {
             std.sys.IoError { .. } => return .None
         }
     }

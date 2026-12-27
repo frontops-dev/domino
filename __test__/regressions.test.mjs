@@ -186,6 +186,53 @@ test('package exports: an exact subpath', () => {
   )
 })
 
+// A package with a `src` directory: its name stands for `src`, which has no package.json. Rust 2.2.2
+// never read the one above it and missed `app` in these.
+const SRC_PACKAGE = [
+  ['exports names a subpath', { exports: { './button': './src/parts/button.tsx' } }, 'parts/button.tsx', '/button'],
+  ['exports names the entry', { exports: './src/main.ts' }, 'main.ts', ''],
+  ['main names the entry', { main: './src/main.ts' }, 'main.ts', ''],
+]
+
+for (const [name, fields, file, subpath] of SRC_PACKAGE) {
+  test(`package with src and no index: ${name}`, () => {
+    assertAffected(
+      packageDirWorkspace(
+        JSON.stringify({ name: '@acme/ui', ...fields }),
+        {
+          [`libs/ui/src/${file}`]: X1,
+          'apps/app/src/main.ts': `import {x} from '@acme/ui${subpath}'; console.log(x)\n`,
+        },
+        { paths: {} },
+      ),
+      { [`libs/ui/src/${file}`]: X2 },
+      BOTH,
+    )
+  })
+}
+
+// `ui/button` is a project of its own and an `exports` key of `ui`: the longest name wins.
+const NESTED_NAMES = packageDirWorkspace(
+  JSON.stringify({ name: 'ui', exports: { './button': './src/button-entry.ts' } }),
+  {
+    'libs/ui/src/button-entry.ts': X1,
+    'libs/ui-button/package.json': JSON.stringify({ name: 'ui/button', main: './src/main.ts' }),
+    'libs/ui-button/project.json': project('ui/button', 'libs/ui-button/src'),
+    'libs/ui-button/src/main.ts': X1,
+    'apps/app/src/main.ts': "import {x} from 'ui/button'; console.log(x)\n",
+  },
+  { paths: {} },
+)
+
+// Rust 2.2.2 missed `app` here too.
+test('project names ui and ui/button: the longest name is the one imported', () => {
+  assertAffected(NESTED_NAMES, { 'libs/ui-button/src/main.ts': X2 }, ['app', 'ui/button'])
+})
+
+test('project names ui and ui/button: the shorter name is not', () => {
+  assertAffected(NESTED_NAMES, { 'libs/ui/src/button-entry.ts': X2 }, ['ui'])
+})
+
 test('stale dist named by package exports does not hide the source entry', () => {
   assertAffected(
     packageDirWorkspace('{"name":"@acme/ui","main":"./index.ts","exports":"./dist/index.js"}', {

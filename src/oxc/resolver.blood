@@ -16,6 +16,8 @@ pub struct PathMapping {
 pub struct WorkspaceAlias {
     pub name: str
     pub target_dir: str
+    /// Directory holding the project's `package.json`; `target_dir` may be the `src` below it.
+    pub package_dir: str
 }
 
 /// Pure-Blood TypeScript + Node + workspace module resolver (replaces `oxc_resolver`).
@@ -136,6 +138,15 @@ priv fn alias_directory(cwd: str, proj: domino.Project) -> str needs { std.sys.F
     base
 }
 
+/// Directory of the project's `package.json`: its root, else the parent of a `src` source root.
+priv fn package_directory(cwd: str, proj: domino.Project) -> str needs { std.sys.Fs } {
+    let root: str = domino.path_normalize(absolute_under_cwd(cwd, proj.root))
+    if domino.is_existing_file(domino.path_join(root, "package.json")) { return root }
+    let source: str = domino.path_normalize(absolute_under_cwd(cwd, proj.source_root))
+    if !source.ends_with("/src") { return root }
+    domino.path_parent(source) ?? root
+}
+
 priv fn package_name_at(path: str) -> Option<str> needs { std.sys.Fs } {
     let content: str = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { .. } => return .None
@@ -189,6 +200,7 @@ priv fn build_workspace_aliases(cwd: str, projects: [domino.Project]) -> Vec<Wor
     while i < projects.len() {
         let proj: view domino.Project = projects[i]
         let target: str = alias_directory(cwd, proj)
+        let package_dir: str = package_directory(cwd, proj)
         if distinct_package_name(cwd, proj) is .Some(pkg_name) {
             let exists: bool = false
             let k: u64 = 0u64
@@ -197,17 +209,21 @@ priv fn build_workspace_aliases(cwd: str, projects: [domino.Project]) -> Vec<Wor
                 k += 1u64
             }
             if !exists {
-                pkg_aliases.push(WorkspaceAlias { name: move pkg_name, target_dir: target.clone() })
+                pkg_aliases.push(WorkspaceAlias { name: move pkg_name, target_dir: target.clone(), package_dir: package_dir.clone() })
             }
         }
-        proj_aliases.push(WorkspaceAlias { name: proj.name.clone(), target_dir: move target })
+        proj_aliases.push(WorkspaceAlias { name: proj.name.clone(), target_dir: move target, package_dir: move package_dir })
         i += 1u64
     }
 
     let out: Vec<WorkspaceAlias> = []
     let a: u64 = 0u64
     while a < pkg_aliases.len() {
-        out.push(WorkspaceAlias { name: pkg_aliases[a].name.clone(), target_dir: pkg_aliases[a].target_dir.clone() })
+        out.push(WorkspaceAlias {
+            name: pkg_aliases[a].name.clone(),
+            target_dir: pkg_aliases[a].target_dir.clone(),
+            package_dir: pkg_aliases[a].package_dir.clone(),
+        })
         a += 1u64
     }
     let b: u64 = 0u64
@@ -220,7 +236,11 @@ priv fn build_workspace_aliases(cwd: str, projects: [domino.Project]) -> Vec<Wor
             c += 1u64
         }
         if !exists {
-            out.push(WorkspaceAlias { name: move nm, target_dir: proj_aliases[b].target_dir.clone() })
+            out.push(WorkspaceAlias {
+                name: move nm,
+                target_dir: proj_aliases[b].target_dir.clone(),
+                package_dir: proj_aliases[b].package_dir.clone(),
+            })
         }
         b += 1u64
     }
@@ -325,7 +345,8 @@ pub fn substitute_config_dir(value: str, root_dir: str) -> str {
     if !value.starts_with(template) { return value.clone() }
     let at: u64 = template.len()
     while at < value.len() && value.byte(at) == 47u8 { at += 1u64 }
-    domino.path_join(root_dir, value[at..value.len()]).clone()
+    let rest: str = value[at..value.len()].clone()
+    domino.path_join(root_dir, rest)
 }
 
 /// Merge `paths` and `baseUrl` along `extends`. `active` holds the configs being loaded right now,
@@ -666,27 +687,39 @@ pub fn WorkspaceResolver.resolve_in_dir(
         }
         i += 1u64
     }
-    r.resolve_subpath_export(specifier)
+    r.resolve_from_package_json(specifier)
 }
 
-/// Last resort for `<package>/<sub>`: an exact `"./<sub>"` key in the package's `exports`.
-priv fn WorkspaceResolver.resolve_subpath_export(r: WorkspaceResolver, specifier: str) -> Option<str> needs { std.sys.Fs } {
-    let s: u64 = specifier.len()
-    while s > 1u64 {
-        s -= 1u64
-        if specifier.byte(s) == 47u8 {
+/// Last resort for `<package>` and `<package>/<sub>`: the `package.json` of the alias target, then
+/// the one of the package itself, which the target skips when it is `<package>/src`.
+/// The longest package name wins.
+priv fn WorkspaceResolver.resolve_from_package_json(r: WorkspaceResolver, specifier: str) -> Option<str> needs { std.sys.Fs } {
+    let n: u64 = specifier.len()
+    let s: u64 = n
+    while s > 0u64 {
+        if s == n || specifier.byte(s) == 47u8 {
             if r.aliases_map.get_cloned_str(specifier[0u64..s]) is .Some(ai) {
-                let dir: str = r.aliases[ai].target_dir.clone()
-                if read_package_json(dir) is .Some(pkg) {
-                    let sub: str = specifier[s..specifier.len()].clone()
-                    let targets: Vec<str> = exports_targets(pkg, ".${sub}")
-                    if r.resolve_covered_target(dir, targets) is .Some(p) { return .Some(move p) }
-                    if r.resolve_disk_target(dir, targets) is .Some(p) { return .Some(move p) }
+                let alias: view WorkspaceAlias = r.aliases[ai]
+                let sub: str = specifier[s..n].clone()
+                if r.resolve_package_entry(alias.target_dir, sub) is .Some(p) { return .Some(move p) }
+                if alias.package_dir != alias.target_dir {
+                    if r.resolve_package_entry(alias.package_dir, sub) is .Some(p) { return .Some(move p) }
                 }
             }
         }
+        s -= 1u64
     }
     .None
+}
+
+/// Resolve the package in `dir`: its main entry when `sub` is empty, else the exact `exports` key
+/// `".<sub>"` (`sub` starts with `/`).
+priv fn WorkspaceResolver.resolve_package_entry(r: WorkspaceResolver, dir: str, sub: str) -> Option<str> needs { std.sys.Fs } {
+    if sub.is_empty() { return r.resolve_directory(dir) }
+    let .Some(pkg) = read_package_json(dir) else { return .None }
+    let targets: Vec<str> = exports_targets(pkg, ".${sub}")
+    if r.resolve_covered_target(dir, targets) is .Some(p) { return .Some(move p) }
+    r.resolve_disk_target(dir, targets)
 }
 
 priv fn substitute_star(target: str, star_val: str) -> str {

@@ -1086,7 +1086,8 @@ pub fn normalize_workspace_patterns(patterns: Vec<str>) -> Vec<str> {
     while i < patterns.len() {
         let pat: str = patterns[i]
         let start: u64 = if pat.starts_with("./") { 2u64 } else { 0u64 }
-        out.push(trim_trailing_slash(pat[start..pat.len()]).clone())
+        let rest: str = pat[start..pat.len()].clone()
+        out.push(trim_trailing_slash(rest))
         i += 1u64
     }
     out

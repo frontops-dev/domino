@@ -257,12 +257,15 @@ export interface Handlers {
 }
 export type Mapped<T> = { [BRAND in keyof T]: T[BRAND] };
 export type Index = { [BRAND: string]: number };
+export type Copy<T> = { [Key in keyof T]: T[Key] };
 """
     let parsed = parse_file("keys.ts", src)
-    assert parsed.exports.len() == 3u64
+    assert parsed.exports.len() == 4u64
     assert parsed.find_local_ref_offsets("Events").len() == 1u64
     assert parsed.find_member_access_offsets("Events", "Login").len() == 1u64
-    assert parsed.find_local_ref_offsets("BRAND").len() == 1u64
+    // `[BRAND]?` and `T[BRAND]`: uses under a shadowing declaration count, the declaring keys do not.
+    assert parsed.find_local_ref_offsets("BRAND").len() == 2u64
+    assert parsed.find_local_ref_offsets("Key").len() == 1u64
 }
 
 test "abstract constructor types keep the enclosing declaration intact" {

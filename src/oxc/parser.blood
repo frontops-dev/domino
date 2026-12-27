@@ -408,6 +408,7 @@ priv fn Parser.try_skip_deep(mut p: Parser, what: u64, allow_jsx: bool) -> bool 
         let after_dot: bool = (prev is .Dot) || (prev is .QuestionDot)
         let is_name: bool = p.lex.is_ident_like()
         let had_angles: bool = angles > 0u64
+        let may_be_type: bool = (prev is .Colon) || (prev is .Pipe) || (prev is .Amp) || (prev is .Eq)
         if top == OPEN_NONE {
             if k is .Semi || ((k is .Comma) && what != SKIP_SEQUENCE && angles == 0u64 && !in_implements) { return true }
             if what == SKIP_TYPE && (is_gt || (k is .Eq) || ((k is .LBrace) && after_operand)) { return true }
@@ -469,7 +470,7 @@ priv fn Parser.try_skip_deep(mut p: Parser, what: u64, allow_jsx: bool) -> bool 
             {
                 stack.push(OPEN_ANGLE)
             } else if top == OPEN_JSX_TAG || (allow_jsx && what != SKIP_TYPE && !after_operand
-                && !(prev is .RBrace) && p.at_jsx_element())
+                && !(prev is .RBrace) && p.at_jsx_element(may_be_type))
             {
                 stack.push(OPEN_JSX_TAG)
             } else if top == OPEN_NONE && p.is_ts {
@@ -502,10 +503,12 @@ priv fn ends_operand(k: TokenKind) -> bool {
 }
 
 /// Whether `<` in operand position of a JSX file starts an element, not type parameters as in
-/// `<T,>(x: T) => ...` or `<T>(x: T) => ...`.
-priv fn Parser.at_jsx_element(mut p: Parser) -> bool {
+/// `<T,>(x: T) => ...` or, where a type can start, `<T>(x: T) => ...`. Elsewhere `<b>(a): ...` is
+/// an element with text.
+priv fn Parser.at_jsx_element(mut p: Parser, may_be_type: bool) -> bool {
     if !p.is_ts { return true }
     if p.at_jsx_generic_arrow() { return false }
+    if !may_be_type { return true }
     let st = p.lex.save()
     let is_fn: bool = false
     p.lex.advance()

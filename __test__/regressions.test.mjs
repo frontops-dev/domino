@@ -1227,6 +1227,12 @@ const SYNTAX_CASES = [
     'probe',
     'tsx',
   ],
+  [
+    '20 nested JSX map calls around text that looks like a signature',
+    `${HELPER}${F}export const page = () => ${nested(20, '<label>(optional): {f}</label>', (s) => `<ul>{f.map((x: any) => (${s}))}</ul>`)};\nexport const probe = () => helper();\n`,
+    'probe',
+    'tsx',
+  ],
 
   // JSX attributes
   [

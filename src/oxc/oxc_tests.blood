@@ -386,6 +386,26 @@ test "failed arrows below the depth limit terminate quickly" {
     assert parsed.exports.len() == 1u64
 }
 
+test "arrow functions are recognised in every expression position" {
+    let src: str = """
+import { helper, Item } from './lib';
+export const v1 = async (helper) => helper;
+export const v2 = c ? 1 : (helper) => helper;
+export function* g() { yield (helper) => helper; }
+export class A {
+  a = c ? 1 : () => {}
+  *m() { yield Item; }
+  b = x = () => {}
+  *n() { yield Item; }
+}
+"""
+    let parsed = parse_file("arrows.ts", src)
+    assert parsed.exports.len() == 4u64
+    // Only the bodies count: a parameter read as a call argument would add one each
+    assert parsed.find_local_ref_offsets("helper").len() == 3u64
+    assert parsed.find_local_ref_offsets("Item").len() == 2u64
+}
+
 test "new.target and new new continue as ordinary expressions" {
     let src: str = """
 import { helper } from './lib';
@@ -567,6 +587,11 @@ test "references below the depth limit are recorded and the parse stays in sync"
     assert jsx_parsed.find_local_ref_offsets("Widget").len() == 1u64
     assert jsx_parsed.find_local_ref_offsets("Item").len() == 1u64
     assert jsx_parsed.find_local_ref_offsets("helper").len() == 2u64
+
+    let label: str = nest("<ul>{f.map((x) => (", "<label>(optional): {helper}</label>", "))}</ul>", 40u64)
+    let label_parsed = parse_file("deep-label.tsx", "import { helper } from './lib';\nexport const A = () => ${label};\nexport const after = helper;\n")
+    assert label_parsed.exports.len() == 2u64
+    assert label_parsed.find_local_ref_offsets("helper").len() == 2u64
 
     let types: str = nest("{ a: ", "Map<Item, Item>", " }", 100u64)
     let type_parsed = parse_file("deep-type.ts", "import { helper, Item } from './lib';\nexport type A = ${types};\nexport const after = helper;\n")

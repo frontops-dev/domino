@@ -78,6 +78,8 @@ pub fn discover_projects(cwd: str) -> Vec<domino.Project> needs { std.sys.Fs, st
     if is_rush_workspace(cwd) {
         return get_rush_projects(cwd)?
     }
+    // Fails when package.json is unreadable: "no projects" would look like "nothing affected"
+    let _ = get_workspace_patterns(cwd)?
     []
 }
 

@@ -343,6 +343,17 @@ test('--json without any project prints an empty array and warns on stderr', () 
   }
 })
 
+test('an unreadable root package.json is an error, not an empty result', () => {
+  const root = tempdir()
+  write(join(root, 'package.json'), '{"name": "root", "workspaces": [')
+  for (const args of [[], ['--all'], ['--json'], ['--json', '--all']]) {
+    const { status, stdout, stderr } = runCli(root, ['affected', ...args])
+    assert.notEqual(status, 0, `${args}`)
+    assert.equal(stdout, '')
+    assert.match(stderr, /Failed to parse package\.json/)
+  }
+})
+
 test('report escapes project names', () => {
   const name = '</script><script>alert(1)</script><img src=x> & "q" \\ \u2028'
   const branch = new TestBranch('test-report-escaping')

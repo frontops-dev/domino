@@ -517,12 +517,33 @@ pub struct FileChanges {
     pub has_same_exports: bool
 }
 
-/// Where the files of the base revision are now.
+/// How the modules of the base revision differ from the current ones.
 pub struct BaseModules {
     /// New path of each renamed file by its old one.
     pub renames: Map<str, str>
-    /// Resolves specifiers as if the renamed files were at their old paths too. `.None` without renames.
+    /// Source files that are gone.
+    pub deleted: Vec<str>
+    /// Source files at paths that had none, renamed files included.
+    pub added: Set<str>
+    /// A tsconfig or `package.json` changed: what an alias or package named at the base is unknown.
+    pub has_config_changes: bool
+    /// Resolves against the source files of the base revision. Built when first needed.
     pub resolver: Option<domino.oxc.WorkspaceResolver>
+}
+
+pub fn BaseModules.new(
+    move renames: Map<str, str>,
+    move deleted: Vec<str>,
+    move added: Set<str>,
+    has_config_changes: bool,
+) -> BaseModules {
+    BaseModules {
+        renames: move renames,
+        deleted: move deleted,
+        added: move added,
+        has_config_changes: has_config_changes,
+        resolver: .None,
+    }
 }
 
 priv fn spans_by_name(parsed: domino.oxc.ParsedFile) -> Map<str, Vec<domino.oxc.Span>> {
@@ -689,18 +710,29 @@ priv fn exports_name(exports: [domino.Export], name: str) -> bool {
     false
 }
 
-/// Prepare for `find_changes_since_base` with the `renames` of the diff (old path -> new path).
-pub fn WorkspaceAnalyzer.base_modules(a: WorkspaceAnalyzer, move renames: Map<str, str>) -> BaseModules needs { std.sys.Fs } {
-    if renames.is_empty() { return BaseModules { renames: move renames, resolver: .None } }
+/// Build the resolver of `modules`, when any source file came, went or moved.
+priv fn WorkspaceAnalyzer.prepare_base_resolver(a: WorkspaceAnalyzer, mut modules: BaseModules) needs { std.sys.Fs } {
+    if modules.resolver.is_some() { return }
+    if modules.renames.is_empty() && modules.deleted.is_empty() && modules.added.is_empty() { return }
     let known_files: Set<str> = a.resolver.known_files.clone()
-    insert_source_files(mut known_files, renames.keys_view())
+    remove_files(mut known_files, modules.added.items_view())
+    insert_source_files(mut known_files, modules.deleted.view_of())
+    insert_source_files(mut known_files, modules.renames.keys_view())
     let resolver: domino.oxc.WorkspaceResolver = domino.oxc.WorkspaceResolver.new_with_pkg_dirs(
         a.cwd,
         a.projects.view_of(),
         move known_files,
         a.resolver.pkg_json_dirs.clone(),
     )
-    BaseModules { renames: move renames, resolver: .Some(move resolver) }
+    modules.resolver = .Some(move resolver)
+}
+
+priv fn remove_files(mut files: Set<str>, paths: [str]) {
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let _ = files.remove(paths[i])
+        i += 1u64
+    }
 }
 
 priv fn insert_source_files(mut files: Set<str>, paths: [str]) {
@@ -734,16 +766,19 @@ priv fn spelled_path(file_path: str, specifier: str) -> Option<str> {
     .Some(domino.path_normalize(domino.path_join(dir, specifier)))
 }
 
-/// The file that each of the `specifiers` of `file_path` names, or the path it spells.
+/// The file that each of the `specifiers` of `file_path` names, or the path it spells. With
+/// `only_relative` the others stand for themselves.
 priv fn WorkspaceAnalyzer.module_ids(
     a: WorkspaceAnalyzer,
     file_path: str,
     specifiers: Set<str>,
+    only_relative: bool,
 ) -> Map<str, str> needs { std.sys.Fs } {
     let out: Map<str, str> = Map.new()
     let names: [str] = specifiers.items_view()
     let n: u64 = 0u64
     while n < names.len() {
+        if only_relative && !names[n].starts_with(".") { n += 1u64; continue }
         if a.resolve_workspace_specifier(file_path, names[n]) is .Some(target) {
             out.insert(names[n].clone(), move target)
         } else if spelled_path(file_path, names[n]) is .Some(path) {
@@ -755,29 +790,30 @@ priv fn WorkspaceAnalyzer.module_ids(
 }
 
 /// Like `module_ids`, for the content that a file had at `base_path`. Files that moved since count
-/// by their new path. A specifier that names nothing is what it is in `ids`, those of the current
-/// content, when that has it as well.
+/// by their new path.
 priv fn WorkspaceAnalyzer.base_module_ids(
     a: WorkspaceAnalyzer,
     base_path: str,
     specifiers: Set<str>,
     modules: BaseModules,
-    ids: Map<str, str>,
 ) -> Map<str, str> needs { std.sys.Fs } {
     let out: Map<str, str> = Map.new()
     let names: [str] = specifiers.items_view()
     let n: u64 = 0u64
     while n < names.len() {
+        if modules.has_config_changes && !names[n].starts_with(".") { n += 1u64; continue }
         let resolved: Option<str> = match modules.resolver {
             .Some(resolver) => resolver.resolve_from_file(a.projects.view_of(), base_path, names[n])
             .None => a.resolve_workspace_specifier(base_path, names[n])
         }
-        let spelled: Option<str> = if resolved.is_some() { .None } else { spelled_path(base_path, names[n]) }
         if resolved is .Some(target) {
-            out.insert(names[n].clone(), current_path(modules.renames, target))
-        } else if ids.get_view(names[n]) is .Some(id) {
-            out.insert(names[n].clone(), id.clone())
-        } else if spelled is .Some(path) {
+            if modules.added.contains(target) && !modules.renames.contains(target) {
+                // Found on disk only: at the base this named something else
+                out.insert(names[n].clone(), "new:${target}")
+            } else {
+                out.insert(names[n].clone(), current_path(modules.renames, target))
+            }
+        } else if spelled_path(base_path, names[n]) is .Some(path) {
             out.insert(names[n].clone(), current_path(modules.renames, path))
         }
         n += 1u64
@@ -796,7 +832,7 @@ pub fn WorkspaceAnalyzer.find_changes_since_base(
     file_path: str,
     base_path: str,
     base_source: str,
-    modules: BaseModules,
+    mut modules: BaseModules,
 ) -> FileChanges needs { std.sys.Fs } {
     let none: FileChanges = FileChanges { names: [], exported: [], removed_private: [], has_same_exports: false }
     let .Some(current) = a.files.get_view(file_path) else { return none }
@@ -810,9 +846,11 @@ pub fn WorkspaceAnalyzer.find_changes_since_base(
     let links: LinkChanges = changed_links(base, as_text, imports.view_of(), exports.view_of(), as_text)
     let differs: bool = !links.imports.is_empty() || !links.exports.is_empty() || !links.stars.is_empty()
     if differs || base_path != file_path {
-        let ids: Map<str, str> = a.module_ids(file_path, static_specifiers(imports.view_of(), exports.view_of()))
+        a.prepare_base_resolver(mut modules)
+        let specifiers: Set<str> = static_specifiers(imports.view_of(), exports.view_of())
+        let ids: Map<str, str> = a.module_ids(file_path, specifiers, modules.has_config_changes)
         let base_specifiers: Set<str> = static_specifiers(base.imports.view_of(), base.exports.view_of())
-        let base_ids: Map<str, str> = a.base_module_ids(base_path, base_specifiers, modules, ids)
+        let base_ids: Map<str, str> = a.base_module_ids(base_path, base_specifiers, modules)
         links = changed_links(base, base_ids, imports.view_of(), exports.view_of(), ids)
     }
 
@@ -825,11 +863,12 @@ pub fn WorkspaceAnalyzer.find_changes_since_base(
     push_unseen(links.imports, mut seen, mut names)
     push_unseen(exported, mut seen, mut names)
 
+    let had_private: bool = !base.is_commonjs && !base.exports.is_empty() && !domino.oxc.is_declaration_file(base_path)
     let removed_private: Vec<str> = []
     let d: u64 = 0u64
     while d < declarations.len() {
         let name: str = declarations[d]
-        if !base.is_commonjs && !base.exports.is_empty() && !current.is_declared(name)
+        if had_private && base.is_declared(name) && !current.is_declared(name)
             && !exports_name(base.exports.view_of(), name) && !exported.contains(name)
         {
             removed_private.push(name.clone())
@@ -881,7 +920,13 @@ priv fn WorkspaceAnalyzer.push_star_changes(
     let st: u64 = 0u64
     while st < stars.len() {
         let provided: Set<str> = Set.new()
-        if !a.collect_star_names(stars[st], mut provided) { is_open = true }
+        if !a.collect_star_names(stars[st], mut provided) {
+            is_open = true
+            // An alias or package that is compared by its text
+            if a.resolve_workspace_specifier(file_path, stars[st]) is .Some(target) {
+                let _ = a.collect_star_names(target, mut provided)
+            }
+        }
         push_unseen(provided.items(), mut seen, mut out)
         st += 1u64
     }
@@ -992,10 +1037,12 @@ pub fn WorkspaceAnalyzer.is_commonjs(a: WorkspaceAnalyzer, file_path: str) -> bo
 }
 
 /// Whether `name` is an import or a declaration of `file_path` that no other file can import by that
-/// name. Without any export the file may export in a way we do not see.
+/// name. Without any export the file may export in a way we do not see, and a declaration file exports
+/// what it declares with or without `export`.
 pub fn WorkspaceAnalyzer.is_private_name(a: WorkspaceAnalyzer, file_path: str, name: str) -> bool {
     let .Some(exports) = a.exports.get_view(file_path) else { return false }
     let .Some(parsed) = a.files.get_view(file_path) else { return false }
+    if domino.oxc.is_declaration_file(file_path) { return false }
     !exports.is_empty() && !parsed.is_commonjs && !exports_name(exports.view_of(), name) && parsed.is_declared(name)
 }
 

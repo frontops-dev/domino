@@ -268,3 +268,112 @@ test('an import that names another file than the moved one is a change', () => {
     ['app', 'ui'],
   )
 })
+
+// ---------------------------------------------------------------------------
+// What a specifier named at the base revision
+// ---------------------------------------------------------------------------
+
+test('a file deleted in favour of the index of the directory with its name', () => {
+  check(
+    {
+      'libs/ui/src/button.ts': button('./size'),
+      'libs/ui/src/size.ts': 'export const size = 1;\n',
+      'libs/ui/src/size/index.ts': 'export const size = 2;\n',
+    },
+    { 'libs/ui/src/button.ts': button('./size/index'), 'libs/ui/src/size.ts': null },
+    ['app', 'ui'],
+  )
+})
+
+test('a new file next to the directory with its name', () => {
+  check(
+    { 'libs/ui/src/button.ts': button('./size'), 'libs/ui/src/size/index.ts': 'export const size = 1;\n' },
+    { 'libs/ui/src/button.ts': button('./size.js'), 'libs/ui/src/size.ts': 'export const size = 2;\n' },
+    ['app', 'ui'],
+  )
+})
+
+test('a file moved next to another file with the name that it imports', () => {
+  const card = `${PADDING}import { size } from './size';\nexport const Card = size;\n`
+  const barrel = (dir) => `export * from './${dir}/card';\nexport * from './button';\n`
+  check(
+    {
+      [INDEX]: barrel('a'),
+      [CARD]: 'export const unused = 1;\n',
+      'libs/ui/src/a/card.ts': card,
+      'libs/ui/src/a/size.ts': 'export const size = 1;\n',
+      'libs/ui/src/b/size.ts': 'export const size = "a different file";\nexport const more = 1;\n',
+    },
+    {
+      [INDEX]: barrel('b'),
+      'libs/ui/src/a/card.ts': null,
+      'libs/ui/src/a/size.ts': null,
+      'libs/ui/src/b/card.ts': card,
+    },
+    ['other', 'ui'],
+  )
+})
+
+test('an alias that is repointed while its importer switches to a relative path', () => {
+  const tsconfig = (theme) =>
+    json({ compilerOptions: { baseUrl: '.', paths: { '@a/ui': [INDEX], '@a/theme': [`libs/ui/src/${theme}.ts`] } } })
+  const card = (from) => `import { color } from '${from}';\nexport const Card = color;\n`
+  check(
+    {
+      'tsconfig.base.json': tsconfig('light'),
+      [CARD]: card('@a/theme'),
+      'libs/ui/src/light.ts': 'export const color = 1;\n',
+      'libs/ui/src/dark.ts': 'export const color = 2;\n',
+    },
+    { 'tsconfig.base.json': tsconfig('dark'), [CARD]: card('./dark') },
+    ['other', 'ui'],
+  )
+})
+
+// ---------------------------------------------------------------------------
+// Names that are not private, and names that are not declared
+// ---------------------------------------------------------------------------
+
+for (const [name, changed] of [
+  ['edited', 'interface Card {\n  a: 2;\n}\n'],
+  ['removed', ''],
+]) {
+  test(`a declaration without export ${name} in a .d.ts file`, () => {
+    const types = (card) => `${card}export interface Bar {\n  b: 1;\n}\n`
+    check(
+      {
+        [INDEX]: `export * from './types';\nexport * from './button';\n`,
+        [CARD]: 'export const unused = 1;\n',
+        'libs/ui/src/types.d.ts': types('interface Card {\n  a: 1;\n}\n'),
+        'libs/other/src/main.ts': `import type { Card } from '@a/ui';\nexport const other: Card | null = null;\n`,
+      },
+      { 'libs/ui/src/types.d.ts': types(changed) },
+      ['other', 'ui'],
+    )
+  })
+}
+
+test('a changed assignment to a global does not mark what else uses the global', () => {
+  const card = (title) => `document.title = '${title}';\nexport const Card = () => document.body;\n`
+  check({ [CARD]: card('a') }, { [CARD]: card('b') }, ['ui'])
+})
+
+// ---------------------------------------------------------------------------
+// Ways to write the name of a module that is loaded at run time
+// ---------------------------------------------------------------------------
+
+for (const [name, load] of [
+  ['require() with a template', 'const { a } = require(`../../ui/src/cjs`);'],
+  ['require() with a trailing comma', `const { a } = require(\n  '../../ui/src/cjs',\n);`],
+  ['import() with a template', 'const { a } = await import(`../../ui/src/cjs`);'],
+  ['import() with a trailing comma', `const { a } = await import(\n  '../../ui/src/cjs',\n);`],
+  ['import() with options', `const { a } = await import('../../ui/src/cjs', { with: {} });`],
+]) {
+  test(name, () => {
+    check(
+      { 'libs/ui/src/cjs.js': 'exports.a = 1;\n', 'libs/app/src/main.ts': `${load}\nexport const app = a;\n` },
+      { 'libs/ui/src/cjs.js': 'exports.a = 2;\n' },
+      ['app', 'ui'],
+    )
+  })
+}

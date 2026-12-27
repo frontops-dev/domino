@@ -845,3 +845,22 @@ test "mentions of a name that is no longer declared belong to their symbols" {
     assert parsed.symbols_using_undeclared("helper") == ["a"]
     assert parsed.symbols_using_undeclared("b").is_empty()
 }
+
+test "module names in templates and before a trailing comma are recorded" {
+    let src: str = "const a = require(\n  './a',\n);\nconst b = require(`./b`);\nf(import('./c',));\nf(import(`./d`, { with: {} },));\nf(import(`./${x}`), import('./' + x), require('./' + x));\nexport const after = 1;\n"
+    let parsed = parse_file("wrapped.js", src)
+    assert parsed.imports.len() == 4u64
+    assert parsed.imports[0u64].from_module == "./a"
+    assert parsed.imports[1u64].from_module == "./b"
+    assert parsed.imports[2u64].from_module == "./c"
+    assert parsed.imports[3u64].from_module == "./d"
+    assert parsed.exports.len() == 1u64
+
+    let used = parse_file("used.js", "const { x } = require(`./l`);\nconst m = require(`./m`);\nm.x;\n")
+    assert used.find_namespace_use_offsets("`./l`", "x").len() == 1u64
+    assert used.find_namespace_use_offsets("`./l`", "other").len() == 0u64
+    assert used.find_namespace_use_offsets("`./m`", "other").len() == 0u64
+
+    let body: str = nest("f(() => { ", "g(require(`./l`,), import(`./m`));", " });", 120u64)
+    assert parse_file("deep.js", body).imports.len() == 2u64
+}

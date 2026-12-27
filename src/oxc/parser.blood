@@ -337,20 +337,32 @@ priv fn Parser.skip_deep(mut p: Parser, what: u64) {
     let _ = p.try_skip_deep(what, false)
 }
 
+/// Whether a token of kind `k` can name a module in `import()` and `require()`: a string or a
+/// template without substitutions.
+priv fn is_module_text(k: TokenKind) -> bool {
+    (k is .StrLit) || (k is .NoSubTemplate)
+}
+
+/// The module that a `require` call names, from its `(`. On success the current token is the `)`,
+/// otherwise the caller restores the lexer.
+priv fn Parser.require_literal(mut p: Parser) -> Option<Token> {
+    if !(p.lex.cur.kind is .LParen) { return .None }
+    p.lex.advance()
+    let literal: Token = p.lex.cur
+    if !is_module_text(literal.kind) { return .None }
+    p.lex.advance()
+    if p.lex.cur.kind is .Comma { p.lex.advance() }
+    if !(p.lex.cur.kind is .RParen) { return .None }
+    .Some(literal)
+}
+
 /// Record `require('x')` at the current token without moving.
 priv fn Parser.record_skipped_require(mut p: Parser) {
     let st = p.lex.save()
     p.lex.advance()
-    if p.lex.cur.kind is .LParen {
-        p.lex.advance()
-        let literal: Token = p.lex.cur
-        if literal.kind is .StrLit {
-            p.lex.advance()
-            if p.lex.cur.kind is .RParen {
-                p.record_dynamic_import(literal, false)
-                p.record_module_use(literal.start, literal.end - literal.start, literal.start)
-            }
-        }
+    if p.require_literal() is .Some(literal) {
+        p.record_dynamic_import(literal, false)
+        p.record_module_use(literal.start, literal.end - literal.start, literal.start)
     }
     p.lex.restore(st)
 }
@@ -494,7 +506,7 @@ priv fn Parser.try_skip_deep(mut p: Parser, what: u64, allow_jsx: bool) -> bool 
                 stack.push(OPEN_BRACKET)
                 prev = TokenKind.LParen
                 p.bump()
-                if p.lex.cur.kind is .StrLit {
+                if is_module_text(p.lex.cur.kind) {
                     let literal: Token = p.lex.cur
                     p.record_dynamic_import(literal, false)
                     p.record_module_use(literal.start, literal.end - literal.start, literal.start)
@@ -817,7 +829,7 @@ priv fn Parser.simple_pattern_keys(mut p: Parser) -> Option<Vec<Token>> {
 /// span of a plain identifier.
 priv fn Parser.bind_initializer(mut p: Parser, init: ExprInfo, pattern: LexerState, name: Span, level: u64) {
     let first_byte: u8 = p.lex.src.byte(init.ident_start.to_u64())
-    let is_module: bool = first_byte == 34u8 || first_byte == 39u8
+    let is_module: bool = is_module_quote(first_byte)
     if pattern.cur.kind is .LBrace {
         let after = p.lex.save()
         p.lex.restore(pattern)
@@ -2976,15 +2988,24 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
         let result: ExprInfo = expr_none()
         if p.lex.cur.kind is .LParen {
             p.bump()
-            if p.lex.cur.kind is .StrLit {
-                let literal: Token = p.lex.cur
+            let literal: Token = p.lex.cur
+            let is_literal: bool = false
+            if is_module_text(literal.kind) {
+                // Not `import('./' + name)`
+                let st = p.lex.save()
+                p.lex.advance()
+                is_literal = (p.lex.cur.kind is .Comma) || (p.lex.cur.kind is .RParen)
+                p.lex.restore(st)
+            }
+            if is_literal {
                 p.record_dynamic_import(literal, false)
                 result = expr_promise(literal)
                 p.bump()
-                // Skip optional 2nd argument to import(spec, options)
-                if p.lex.cur.kind is .Comma {
-                    p.bump()
-                    let _ = p.parse_expr(0u64, depth + 1u64)
+                // Optional second argument `import(spec, options)`, and trailing commas
+                if p.lex.cur.kind is .Comma { p.bump() }
+                if !(p.lex.cur.kind is .RParen) {
+                    let _ = p.parse_expr(2u64, depth + 1u64)
+                    if p.lex.cur.kind is .Comma { p.bump() }
                 }
             } else if !(p.lex.cur.kind is .RParen) {
                 let _ = p.parse_expr(0u64, depth + 1u64)
@@ -3039,10 +3060,7 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
         if (p.lex.cur.kind is .LParen) && slice_eq_str(p.lex.src, id_tok.start, id_tok.end - id_tok.start, "require") {
             // `require('x')`
             let st = p.lex.save()
-            p.lex.advance()
-            let literal: Token = p.lex.cur
-            if literal.kind is .StrLit { p.lex.advance() }
-            if (literal.kind is .StrLit) && (p.lex.cur.kind is .RParen) {
+            if p.require_literal() is .Some(literal) {
                 p.record_dynamic_import(literal, false)
                 p.record_module_use(literal.start, literal.end - literal.start, literal.start)
                 p.bump()

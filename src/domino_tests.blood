@@ -488,7 +488,13 @@ priv fn affected_names(joined: str) -> AffectedDependencies {
         let _ = names.insert(parts[i].clone())
         i += 1u64
     }
-    AffectedDependencies { names: move names, moved: Map.new(), declared: Map.new() }
+    AffectedDependencies {
+        names: move names,
+        moved: Map.new(),
+        moved_names: Set.new(),
+        repointed: Set.new(),
+        declared: Map.new(),
+    }
 }
 
 /// The direct dependencies affected by `before` -> `after`, sorted and joined with `|`. One that
@@ -505,7 +511,9 @@ priv fn affected_by_lock(pm: PackageManager, before: str, after: str, manifests:
         let moved: Vec<str> = sets[i].items()
         let j: u64 = 0u64
         while j < moved.len() {
-            names.push("${dirs[i]}:${moved[j]}")
+            if !affected.names.contains(moved[j]) {
+                names.push("${dirs[i]}:${moved[j]}")
+            }
             j += 1u64
         }
         i += 1u64
@@ -816,6 +824,19 @@ test "a moved dependency is matched by the nearest importer that declares it" {
     assert(match_affected_dependency("a", root, "libs/y/index.ts") == .Some("a"))
     assert(match_affected_dependency("a", root, "index.ts") == .Some("a"))
     assert(match_affected_dependency("a", root, "apps/x/src/index.ts").is_none())
+}
+
+test "an importer that starts or stops declaring a package gets another copy" {
+    let without: str = two_copies_lock("1.0.0(react@17.0.0)").replace("      a:\n        specifier: ^1\n        version: 1.0.0(react@17.0.0)\n      top:", "      top:")
+    let own: str = two_copies_lock("1.0.0(react@18.0.0)")
+    assert(affected_by_lock(PackageManager.Pnpm, without, own, [])? == "apps/x:a")
+    assert(affected_by_lock(PackageManager.Pnpm, own, without, [])? == "apps/x:a")
+
+    let previous: LockfileData = parse_lockfile(own, PackageManager.Pnpm, [])?
+    let current: LockfileData = parse_lockfile(without, PackageManager.Pnpm, [])?
+    let dropped: AffectedDependencies = affected_direct_dependencies(current, previous)
+    assert(match_affected_dependency("a", dropped, "apps/x/src/index.ts") == .Some("a"))
+    assert(match_affected_dependency("a", dropped, "libs/y/index.ts").is_none())
 }
 
 test "only typescript and @types are skipped as optional peers" {

@@ -116,11 +116,12 @@ priv fn parse_u64_strict(s: str) -> Option<u64> {
     .Some(val)
 }
 
-/// Read a file at `file_path` from a git revision with MAX_LOCKFILE_BYTES guard.
+/// Read the file at `file_path`, relative to `repo_path`, from a git revision with MAX_LOCKFILE_BYTES guard.
 /// Returns `.None` when the object does not exist at that revision.
 pub fn get_file_from_revision(repo_path: str, revision: str, file_path: str) -> Option<str> needs { std.sys.Process } fails { DominoError } {
     validate_git_ref(revision)?
-    let revision_path: str = "${revision}:${file_path}"
+    // Without `./` git reads the path from the root of the repository, which may be above `repo_path`
+    let revision_path: str = "${revision}:./${file_path}"
 
     // Phase 1: check size via `git cat-file -s` without materializing content.
     let size_out = run_git(repo_path, ["cat-file", "-s", revision_path.clone()])?
@@ -128,6 +129,7 @@ pub fn get_file_from_revision(repo_path: str, revision: str, file_path: str) -> 
         let stderr: str = size_out.stderr
         if stderr.contains("Not a valid object name")
             || stderr.contains("does not exist")
+            || stderr.contains("exists on disk, but not in")
             || stderr.contains("bad file")
         {
             return .None
@@ -1423,7 +1425,6 @@ priv fn moved_direct_edges(current: LockGraph, previous: LockGraph) -> Vec<str> 
     let targets: [DirectTarget] = current.direct_targets.values_view()
     let e: u64 = 0u64
     while e < edges.len() {
-        // An importer that is only in one revision says nothing about the others
         if previous.direct_targets.get_view(edges[e]) is .Some(before) {
             let after: view DirectTarget = targets[e]
             if after.node < NOT_INSTALLED && before.node < NOT_INSTALLED {
@@ -1480,9 +1481,13 @@ priv fn moved_direct_edges(current: LockGraph, previous: LockGraph) -> Vec<str> 
 pub struct AffectedDependencies {
     /// Names whose installed content changed, their own or that of anything below them.
     pub names: Set<str>
-    /// Importer directory -> names that resolve to another copy there, both copies being installed
-    /// before and after.
+    /// Importer directory -> names that resolve to another copy there although nothing new was
+    /// installed, or that it started or stopped declaring.
     pub moved: Map<str, Set<str>>
+    /// Every name in `moved`.
+    pub moved_names: Set<str>
+    /// The names in `moved` that an importer declares in both revisions.
+    pub repointed: Set<str>
     /// Importer directory -> the names it declares.
     pub declared: Map<str, Set<str>>
 }
@@ -1492,32 +1497,73 @@ pub fn AffectedDependencies.is_empty(affected: AffectedDependencies) -> bool {
 }
 
 /// Whether the package `name` is affected for an import in `file`. As in Node's lookup, the nearest
-/// directory above the file that declares the package decides which copy it gets.
+/// directory above the file that declares the package decides which copy it gets. A directory that
+/// stopped declaring it is in `moved`, so it is found before the ones above.
 priv fn AffectedDependencies.affects(affected: AffectedDependencies, name: str, file: str) -> bool {
     if affected.names.contains(name) { return true }
-    let moved_somewhere: bool = false
-    let sets: [Set<str>] = affected.moved.values_view()
-    let i: u64 = 0u64
-    while i < sets.len() && !moved_somewhere {
-        moved_somewhere = sets[i].contains(name)
-        i += 1u64
-    }
-    if !moved_somewhere { return false }
+    if !affected.moved_names.contains(name) { return false }
 
     let dir: str = path_parent(file) ?? ""
     loop {
+        if affected.moved.get_view(dir) is .Some(moved) {
+            if moved.contains(name) { return true }
+        }
         if affected.declared.get_view(dir) is .Some(declared) {
-            if declared.contains(name) {
-                if affected.moved.get_view(dir) is .Some(moved) { return moved.contains(name) }
-                return false
-            }
+            if declared.contains(name) { return false }
         }
         if dir.is_empty() { break }
         let outer: str = path_parent(dir) ?? ""
         dir = outer
     }
     // Declared nowhere above the file, so any of the copies may be the one it gets
-    true
+    affected.repointed.contains(name)
+}
+
+/// Add `value` to the set of `key`.
+priv fn add_to_set(mut sets: Map<str, Set<str>>, move key: str, move value: str) {
+    let slot: u64 = sets.ensure(move key, Set.new())
+    let values: [Set<str>] = sets.values_view_mut()
+    let _ = values[slot].insert(move value)
+}
+
+/// Importer directory -> the names it declares.
+priv fn declared_names(importers: Vec<Importer>) -> Map<str, Set<str>> {
+    let out: Map<str, Set<str>> = Map.new()
+    let i: u64 = 0u64
+    while i < importers.len() {
+        // Also when it declares nothing: it still exists in this revision
+        let _ = out.ensure(importers[i].dir.clone(), Set.new())
+        let deps: [str] = importers[i].dependencies.keys_view()
+        let d: u64 = 0u64
+        while d < deps.len() {
+            add_to_set(mut out, importers[i].dir.clone(), deps[d].clone())
+            d += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Add to `moved` what an importer in both revisions declares only in `declared`: its files get
+/// another copy than the one of a directory above. An importer that is only in one revision says
+/// nothing about the others.
+priv fn add_one_sided(declared: Map<str, Set<str>>, other: Map<str, Set<str>>, mut moved: Map<str, Set<str>>) {
+    let dirs: [str] = declared.keys_view()
+    let sets: [Set<str>] = declared.values_view()
+    let i: u64 = 0u64
+    while i < dirs.len() {
+        if other.get_view(dirs[i]) is .Some(other_names) {
+            let names: [str] = sets[i].items_view()
+            let j: u64 = 0u64
+            while j < names.len() {
+                if !other_names.contains(names[j]) {
+                    add_to_set(mut moved, dirs[i].clone(), names[j].clone())
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
 }
 
 pub fn affected_direct_dependencies(current: LockfileData, previous: LockfileData) -> AffectedDependencies {
@@ -1528,36 +1574,40 @@ pub fn affected_direct_dependencies(current: LockfileData, previous: LockfileDat
     collect_affected_direct(previous, previous_graph, current, current_graph, mut names)
 
     let moved: Map<str, Set<str>> = Map.new()
+    let repointed: Set<str> = Set.new()
     let edges: Vec<str> = moved_direct_edges(current_graph, previous_graph)
     let i: u64 = 0u64
     while i < edges.len() {
         if split_nul_pair(edges[i]) is .Some((dir, name)) {
-            if !names.contains(name) {
-                let slot: u64 = moved.ensure(move dir, Set.new())
-                let sets: [Set<str>] = moved.values_view_mut()
-                let _ = sets[slot].insert(move name)
-            }
+            let _ = repointed.insert(name.clone())
+            add_to_set(mut moved, move dir, move name)
         }
         i += 1u64
     }
 
-    let declared: Map<str, Set<str>> = Map.new()
-    let m: u64 = 0u64
-    while m < current.importers.len() {
-        let slot: u64 = declared.ensure(current.importers[m].dir.clone(), Set.new())
-        let sets: [Set<str>] = declared.values_view_mut()
-        let deps: [str] = current.importers[m].dependencies.keys_view()
-        let d: u64 = 0u64
-        while d < deps.len() {
-            let _ = sets[slot].insert(deps[d].clone())
-            d += 1u64
+    let declared: Map<str, Set<str>> = declared_names(current.importers)
+    let declared_before: Map<str, Set<str>> = declared_names(previous.importers)
+    add_one_sided(declared, declared_before, mut moved)
+    add_one_sided(declared_before, declared, mut moved)
+
+    let moved_names: Set<str> = Set.new()
+    let sets: [Set<str>] = moved.values_view()
+    let s: u64 = 0u64
+    while s < sets.len() {
+        let members: [str] = sets[s].items_view()
+        let m: u64 = 0u64
+        while m < members.len() {
+            let _ = moved_names.insert(members[m].clone())
+            m += 1u64
         }
-        m += 1u64
+        s += 1u64
     }
 
     AffectedDependencies {
         names: move names,
         moved: move moved,
+        moved_names: move moved_names,
+        repointed: move repointed,
         declared: move declared,
     }
 }

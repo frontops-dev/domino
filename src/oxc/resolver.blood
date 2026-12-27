@@ -1026,7 +1026,7 @@ priv fn WorkspaceResolver.first_source_target(r: WorkspaceResolver, alias: Works
     .None
 }
 
-priv fn is_declaration_file(path: str) -> bool {
+pub fn is_declaration_file(path: str) -> bool {
     path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts")
 }
 

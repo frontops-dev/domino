@@ -238,6 +238,23 @@ priv fn find_affected_internal(
         }
     }
 
+    // Which modules the base revision had, from the whole diff
+    let renames: Map<str, str> = Map.new()
+    let deleted_sources: Vec<str> = []
+    let has_config_changes: bool = false
+    let rci: u64 = 0u64
+    while rci < raw_changed_files.len() {
+        let raw_path: str = raw_changed_files[rci].file_path
+        if raw_changed_files[rci].old_path is .Some(old_path) {
+            renames.insert(old_path.clone(), raw_path.clone())
+        }
+        if is_module_config(raw_path) { has_config_changes = true }
+        if is_source_file(raw_path) && !path_exists(path_join(cwd, raw_path)) {
+            deleted_sources.push(raw_path.clone())
+        }
+        rci += 1u64
+    }
+
     let changed_files: Vec<ChangedFile> = match resolved_inputs {
         .Some(inputs) => filter_negated_files(inputs, move raw_changed_files, projects.view_of())
         .None => move raw_changed_files
@@ -318,15 +335,22 @@ priv fn find_affected_internal(
         }
     }
 
-    let renames: Map<str, str> = Map.new()
-    let rni: u64 = 0u64
-    while rni < changed_files.len() {
-        if changed_files[rni].old_path is .Some(old_path) {
-            renames.insert(old_path.clone(), changed_files[rni].file_path.clone())
+    let added_sources: Set<str> = Set.new()
+    let adi: u64 = 0u64
+    while adi < source_files.len() {
+        // Nothing was at this path; the content of a renamed file is under its old one
+        let is_new: bool = !base_sources.contains(source_files[adi].file_path)
+        if is_new && analyzer.files.contains(source_files[adi].file_path) {
+            let _ = added_sources.insert(source_files[adi].file_path.clone())
         }
-        rni += 1u64
+        adi += 1u64
     }
-    let base_modules: domino.semantic.BaseModules = analyzer.base_modules(move renames)
+    let base_modules: domino.semantic.BaseModules = domino.semantic.BaseModules.new(
+        move renames,
+        move deleted_sources,
+        move added_sources,
+        has_config_changes,
+    )
     let same_exports: Set<str> = Set.new()
     let changes_by_file: Map<str, Vec<str>> = Map.new()
     let chf: u64 = 0u64
@@ -339,7 +363,7 @@ priv fn find_affected_internal(
                     changed_path,
                     base_path,
                     base_source,
-                    base_modules,
+                    mut base_modules,
                 )
                 if changes.has_same_exports { let _ = same_exports.insert(changed_path.clone()) }
                 insert_name_keys(mut state.exported_names, changed_path, changes.exported)
@@ -1207,6 +1231,12 @@ priv fn mark_path_alias_user(
         }
         i += 1u64
     }
+}
+
+/// Whether the file at `path` can change what an alias or a package name stands for.
+priv fn is_module_config(path: str) -> bool {
+    let .Some(name) = path_file_name(path) else { return false }
+    name == "package.json" || name == "jsconfig.json" || (name.starts_with("tsconfig") && name.ends_with(".json"))
 }
 
 priv fn base_path_of(cf: ChangedFile) -> str {

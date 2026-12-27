@@ -126,10 +126,16 @@ priv fn scope_reaches_any(scopes: [ScopeNode], start_scope: u32, target_scopes: 
     false
 }
 
+/// Whether `b` opens a string literal or a template.
+@inline
+pub fn is_module_quote(b: u8) -> bool {
+    b == 34u8 || b == 39u8 || b == 96u8
+}
+
 /// Whether `name` is the string literal that stands for a module loaded by `import()` or `require()`.
 @inline
 priv fn is_module_literal(name: str) -> bool {
-    !name.is_empty() && (name.byte(0u64) == 34u8 || name.byte(0u64) == 39u8)
+    !name.is_empty() && is_module_quote(name.byte(0u64))
 }
 
 /// Find all local reference byte offsets for `symbol_name` in `file` (matches `oxc_semantic`).

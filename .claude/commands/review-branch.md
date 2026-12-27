@@ -50,10 +50,10 @@ Commits: N ahead of main
 Changed files: M (+additions, -deletions)
 
 Files:
-  A  src/new_file.rs
-  M  src/core.rs
-  M  src/git.rs
-  D  src/old_file.rs
+  A  src/new_file.blood
+  M  src/core.blood
+  M  src/git.blood
+  D  src/old_file.blood
 ```
 
 ## Step 5: Spawn Analysis Agent
@@ -73,8 +73,8 @@ Based on the analysis agent's recommendations, spawn the appropriate specialists
 
 | Specialist | When to Invoke |
 |---|---|
-| `rust-specialist` | Any `.rs` or `Cargo.toml` changes |
-| `security-specialist` | Files with `unsafe`, FFI boundaries, new dependencies |
+| `blood-specialist` | Any `.blood`, `napi/` or `package.blood` changes |
+| `security-specialist` | FFI boundaries, C code, new dependencies |
 | `test-specialist` | Test files changed, or source files changed without corresponding test changes |
 | `ai-specialist` | Changes in `.claude/` directory |
 
@@ -99,33 +99,21 @@ Present the structured report using the severity-grouped format from the shared 
 After presenting the review, run the quality checks:
 
 ```bash
-cargo fmt --all -- --check 2>&1
+blood check 2>&1
+blood lint 2>&1
+blood test 2>&1
+npm run build 2>&1 && npm test 2>&1
+python3 bench/parity_test.py --blood ./domino 2>&1
 ```
-
-```bash
-cargo clippy --all-targets --all-features -- -D warnings 2>&1
-```
-
-```bash
-cargo test --lib 2>&1
-```
-
-```bash
-cargo test --test integration_test -- --test-threads=1 2>&1
-```
-
-```bash
-cargo audit 2>&1
-```
-If `cargo-audit` is not installed, note it as skipped.
+If the Blood toolchain is not installed, note these as skipped.
 
 Present results alongside the review:
 ```
 Quality checks:
-  [PASS]  cargo fmt -- Passed
-  [FAIL]  cargo clippy -- 2 warnings
-  [PASS]  Unit tests -- 45 passed
-  [PASS]  Integration tests -- 12 passed
+  [PASS]  blood check -- Passed
+  [FAIL]  blood lint -- 2 warnings
+  [PASS]  Blood tests -- 45 passed
+  [PASS]  npm test -- 120 passed
 ```
 
 ## Step 9: Post-Review Options
@@ -139,6 +127,6 @@ Offer the user these options:
 
 If user chooses to fix issues:
 - Apply each fix using the Edit tool
-- Run `cargo clippy` and `cargo fmt` after Rust file changes
+- Run `blood check` and `blood lint` after Blood file changes
 - Present a summary of changes made
 - Offer to commit the fixes

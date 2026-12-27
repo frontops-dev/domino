@@ -19,39 +19,35 @@ You are a specialist selector/router. You receive a baseSha or branch context, a
 
 1. Get changed files: `git diff --name-status ${baseSha}...HEAD`
 2. For each file, check extension and path patterns against the selection matrix below.
-3. For each non-deleted `.rs` file (i.e., status is not `D`), scan the first 100 lines for content-pattern keywords (see below). Deleted files cannot be read from the working tree. This step is **required** for readable `.rs` files to ensure correct specialist routing.
+3. For each non-deleted `.blood` file (i.e., status is not `D`), scan the first 100 lines for content-pattern keywords (see below). Deleted files cannot be read from the working tree. This step is **required** for readable `.blood` files to ensure correct specialist routing.
 4. Return JSON recommendation.
 
 ## Selection Matrix
 
-| File Pattern               | Specialists                                                  |
-| -------------------------- | ------------------------------------------------------------ |
-| `src/**/*.rs`              | rust-specialist, security-specialist, performance-specialist |
-| `tests/**/*.rs`            | test-specialist, rust-specialist                             |
-| `__test__/**/*.ts`         | test-specialist                                              |
-| `.claude/**`, `CLAUDE.md`  | ai-specialist                                                |
-| `Cargo.toml`, `Cargo.lock` | rust-specialist, security-specialist, performance-specialist |
-| `.github/**/*.yml`         | rust-specialist                                              |
-| `*.md` (non-CLAUDE)        | (skip or handle directly)                                    |
-| `*.toml` (non-Cargo)       | rust-specialist                                              |
-| `benches/**`               | performance-specialist, rust-specialist                      |
+| File Pattern | Specialists |
+| --- | --- |
+| `src/**/*.blood`, `napi/**` | blood-specialist, security-specialist, performance-specialist |
+| `tests/**`, `__test__/**` | test-specialist |
+| `.claude/**`, `CLAUDE.md` | ai-specialist |
+| `package.blood`, `package.lock` | blood-specialist, security-specialist, performance-specialist |
+| `.github/**/*.yml`, `scripts/**` | blood-specialist, security-specialist |
+| `*.md` (non-CLAUDE) | (skip or handle directly) |
+| `bench/**` | performance-specialist, test-specialist |
 
 ### Implicit test-specialist routing
 
-If any `src/**/*.rs` files changed but no corresponding test files (`tests/**/*.rs`, `__test__/**`) changed, add `test-specialist` to verify test coverage for the new/modified code.
+If any `src/**/*.blood` files changed but no corresponding tests (`src/**/*_tests.blood`, `tests/**`, `__test__/**`) changed, add `test-specialist` to verify test coverage for the new/modified code.
 
 ### Implicit performance-specialist routing
 
-The performance-specialist is **always** included when any `src/**/*.rs` or `Cargo.toml` files change. Every PR must be checked for performance regressions. This is not optional — domino's 3-5x speed advantage over traf must be preserved.
+The performance-specialist is **always** included when any `src/**/*.blood` or `package.blood` files change. Every PR must be checked for performance regressions. This is not optional —
 
 ## Content-Pattern Routing
 
 Scan the first 100 lines of each changed file for these patterns:
 
-- Contains `unsafe` → add security-specialist
-- Contains `#[test]` or `#[cfg(test)]` → add test-specialist
-- Contains `async fn` or `tokio` → ensure rust-specialist included
-- Contains `napi` or `#[napi]` → ensure rust-specialist included (FFI)
+- Contains `unsafe`, `extern` or `@export` → add security-specialist
+- Contains `test "` → add test-specialist
 
 ## Output Format
 
@@ -61,17 +57,17 @@ Return a JSON object with the following structure:
 {
   "specialists": [
     {
-      "name": "rust-specialist",
-      "reason": "Modified .rs source files in src/",
+      "name": "blood-specialist",
+      "reason": "Modified .blood source files in src/",
       "files": [
-        { "path": "src/core.rs", "status": "M" },
-        { "path": "src/git.rs", "status": "M" }
+        { "path": "src/core.blood", "status": "M" },
+        { "path": "src/git.blood", "status": "M" }
       ]
     },
     {
       "name": "security-specialist",
-      "reason": "unsafe blocks detected in src/semantic/analyzer.rs",
-      "files": [{ "path": "src/semantic/analyzer.rs", "status": "M" }]
+      "reason": "C ABI export in src/ffi.blood",
+      "files": [{ "path": "src/ffi.blood", "status": "M" }]
     }
   ],
   "summary": {

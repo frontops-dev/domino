@@ -1,7 +1,7 @@
 {
   "version": "0.2",
   "language": "en",
-  "words": ["frontops", "msvc", "napi", "turborepo"],
+  "words": ["domino", "frontops", "msvc", "musl", "napi", "nodelete", "oxc", "turborepo"],
   "ignoreWords": [],
-  "ignorePaths": ["node_modules", "target", "dist", "build", "*.lock", "*.log", "Cargo.lock"]
+  "ignorePaths": ["node_modules", "dist", "build", ".blood", "*.lock", "*.log"]
 }

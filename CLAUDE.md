@@ -4,146 +4,66 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-domino is a high-performance Rust implementation of **True Affected** - semantic change detection for monorepos. It's a drop-in replacement for the TypeScript version of traf, using the Oxc parser for 3-5x faster performance. The tool analyzes actual code changes at the AST level (not just file changes) and follows symbol references across the entire workspace to determine which projects are truly affected by changes.
+domino is an implementation of **True Affected** - semantic change detection for monorepos - written
+in [Blood](https://github.com/anomalyco/blood). It's a drop-in replacement for the TypeScript version
+of traf. The tool analyzes actual code changes at the AST level (not just file changes) and follows
+symbol references across the entire workspace to determine which projects are truly affected.
 
-This is a dual-purpose project:
+It ships as:
 
-- A standalone CLI binary (`domino`) built with Cargo
-- An npm package with N-API bindings for Node.js integration
+- A standalone CLI binary (`domino`)
+- An npm package with a Node-API addon (a C shim in `napi/` over the Blood code)
+
+Blood is early pre-alpha. Its docs and source are the reference for the language; do not assume
+Rust semantics. The toolchain version is `toolchain` in `package.blood` and is pinned with SHA-256
+checksums in `.github/actions/setup-blood/action.yml`.
 
 ## Build and Development Commands
 
-### Rust Binary Development
-
 ```bash
-# Build debug binary
-cargo build
+blood pkg fetch                # fetch the dependencies in package.blood
+blood check                    # type-check
+blood lint
+blood test                     # Blood unit tests (src/**/*_tests.blood)
 
-# Build release binary (optimized)
-cargo build --release
+npm run build                  # CLI (./domino) and addon (domino.<platform>.node), release
+npm run build:debug            # same, debug
+npm run build:cli              # CLI only
+npm run build:napi             # addon only
 
-# Run from source
-cargo run -- affected --all
-
-# Run unit tests
-# (--no-default-features skips the napi-bindings feature: N-API symbols only
-# resolve inside a Node process, so test binaries can't link with it)
-cargo test --lib --no-default-features
-
-# Run integration tests (MUST be serial due to git state)
-cargo test --no-default-features --test integration_test -- --test-threads=1
-
-# Format code
-cargo fmt
-
-# Lint code
-cargo clippy
-
-# Enable debug logging
-RUST_LOG=domino=debug cargo run -- affected
+npm test                       # __test__/*.test.mjs (Node test runner); build first
+python3 bench/parity_test.py --blood ./domino   # end-to-end CLI scenarios
+node --test tests/*.test.js    # release and packaging scripts
 ```
 
-### Node.js Package Development
+Build through `scripts/build-napi.js` for anything you ship or compare: it sets the portability
+defaults (`BLOOD_CPU=generic`, `BLOOD_NO_RELR=1`, `MACOSX_DEPLOYMENT_TARGET=15.0`).
 
-```bash
-# Build N-API bindings (release)
-yarn build
+Which builds the tests use:
 
-# Build N-API bindings (debug)
-yarn build:debug
+- `DOMINO_BIN` - the CLI under test (default `./domino`)
+- `NAPI_RS_NATIVE_LIBRARY_PATH` - absolute path of the addon `index.js` loads instead of the default
 
-# Run JavaScript tests (using ava)
-yarn test
-
-# Format all code (Rust + JS + TOML)
-yarn format
-
-# Lint JavaScript/TypeScript
-yarn lint
-```
-
-### Running Tests
-
-**Important**: Integration tests modify git state and MUST run serially. Test
-binaries must be built with `--no-default-features` (the napi-bindings feature
-references N-API symbols that only resolve inside a Node process, so test
-executables fail to link with it):
-
-```bash
-cargo test --no-default-features --test integration_test -- --test-threads=1
-```
-
-Unit tests can run in parallel:
-
-```bash
-cargo test --lib --no-default-features
-```
-
-The `tests/fixtures/monorepo` fixture is generated from scratch by
-`tests/common/mod.rs` on first use (it is gitignored — it contains its own
-`.git`, so committing it would turn it into a gitlink). Delete the directory
-to force a clean regeneration.
+`npm test` passes its arguments to `node --test`, e.g. `npm test -- --test-name-pattern=rename`.
 
 When changing code, always check for related tests and adjust them accordingly.
 
 ### Reproducing CI Failures Locally
 
-**Default to a local Linux container, not CI.** Pushing diagnostic commits to
-read CI output costs minutes per iteration and pollutes PR history. A container
-reproduces Linux-only and timing-dependent failures in seconds and gives an
-iteration loop you can run hundreds of times.
+**Default to a local Linux container, not CI.** Pushing diagnostic commits to read CI output costs
+minutes per iteration and pollutes PR history. Use the images `CI.yml` uses: `almalinux:8` for the
+glibc builds, and the `node:*` images of `test-linux-binding` for the addon and CLI tests.
 
-```bash
-colima start --cpu 6 --memory 10   # once per machine
-unset DOCKER_HOST                  # DOCKER_HOST overrides the colima context
+- A git worktree's `.git` is a file pointing at a host path that does not exist in the container.
+  Copy the tree and give it a real repository first.
+- Set `git config --global user.email`/`user.name` in the container.
+- For a flaky failure, loop the single test. Put diagnostics only in the failing branch, and confirm
+  a fix with the loop, never a single green run.
+- To read one job's log while the run is still in progress:
+  `gh api repos/<owner>/<repo>/actions/jobs/<job-id>/logs`
 
-docker --context colima run --rm \
-  -v "$PWD":/src -w /src \
-  -v domino-cargo-reg:/usr/local/cargo/registry \
-  -v domino-target-linux:/tmp/t -e CARGO_TARGET_DIR=/tmp/t \
-  rust:1.95-bookworm \
-  bash -c 'cargo test --lib --no-default-features'
-```
-
-Use the image tag matching `rust-toolchain.toml`. The named volumes cache the
-crate registry and Linux artifacts, so only the first run is slow.
-
-`Cargo.lock` is gitignored, so CI resolves dependencies fresh — rule version drift
-in or out early by comparing `cargo tree` against the CI log's "Locking" lines.
-
-To read one job's log while the run is still in progress (`gh run view --log-failed`
-refuses): `gh api repos/<owner>/<repo>/actions/jobs/<job-id>/logs`
-
-Three gotchas, each producing failures that look unrelated to your change:
-
-- **Git worktrees**: a worktree's `.git` is a *file* pointing at an absolute host
-  path that does not exist in the container, so every fixture-based test fails
-  with `fatal: not a git repository`. Copy the tree and give it a real repo:
-  `cp -a /src/. /work/ && cd /work && rm -f .git && git init -q . && git add -A && git commit -qm base`
-- **`tests/cli_test.rs` ignores `CARGO_TARGET_DIR`** — it resolves the binary at
-  `CARGO_MANIFEST_DIR/target/...`. If a host `target/` is visible in the
-  container it execs the macOS binary and fails with `Exec format error`. Remove
-  `target/` and let Cargo build in-tree for CLI tests.
-- Set `git config --global user.email`/`user.name` in the container. Tests that
-  build their own repos configure themselves, but ad-hoc `git commit` will not.
-
-For a flaky failure, loop the prebuilt test binary instead of `cargo test`:
-
-```bash
-BIN=$(ls -t /tmp/t/debug/deps/integration_test-* | grep -v '\.d$' | head -1)
-for i in $(seq 1 200); do
-  $BIN some_test_name --test-threads=1 >/dev/null 2>&1 || echo "fail on run $i"
-done
-```
-
-**Instrument only inside the failing branch.** Memory-safety and timing bugs are
-often Heisenbugs: adding output before the failure point shifts stack layout or
-timing and makes them vanish. Put diagnostics in the error path only, and
-confirm a fix with the loop, never a single green run.
-
-Reach for CI only when the failure genuinely needs the real runner environment —
-cross-compiled targets (musl, Windows), N-API artifact packaging, the npm
-publish flow, or a failure that survives a clean local Linux reproduction.
+Reach for CI only when the failure needs the real runner: cross-compiled targets (macOS x64,
+Windows), artifact packaging or the npm publish flow.
 
 ## CLI Usage
 
@@ -169,9 +89,6 @@ domino affected --debug
 # CI mode: suppress all logs, output results only
 domino affected --ci
 
-# Explicit root tsconfig
-domino affected --ts-config tsconfig.base.json
-
 # Performance profiling (equivalent to DOMINO_PROFILE=1)
 domino affected --profile
 
@@ -189,109 +106,78 @@ domino affected --root-tsconfig-strategy all
 domino affected --cwd /path/to/monorepo
 ```
 
-Three things the flag list does not show:
-
-- `--base` defaults to `origin/main` only as a clap placeholder. When it is left at that
-  default, `git::detect_default_branch` overrides it with the repository's actual default
-  branch — so the literal string is not what gets compared.
-- `include` and `ignored_paths` exist in `TrueAffectedConfig` and are exposed to Node as
-  `include` / `ignoredPaths` (see `index.d.ts`), but have **no CLI flags**: `cli.rs` hardcodes
-  `include: vec![]` and a fixed ignore list (`node_modules`, `dist`, `build`, `.git`).
-- `--ts-config` is parsed into `TrueAffectedConfig::root_ts_config` and then **never read** —
-  nothing in `core.rs` consumes it, so passing it silently changes nothing. Resolution always
-  uses `<cwd>/tsconfig.base.json` (`resolve_options.rs`). Same for the `rootTsConfig` /
-  `include` / `ignoredPaths` options on the Node API.
+`--base` left at its `origin/main` default is replaced by `detect_default_branch` (`git.blood`),
+which picks `origin/main` or `origin/master`. The Node API uses `base` as given.
+Arguments are parsed by hand in `cli.blood`, help text included: update both for a new flag.
 
 ## Architecture
 
 ### Core Algorithm Flow
 
-The true-affected detection follows this pipeline (see `src/core.rs`):
+The true-affected detection follows this pipeline (see `src/core.blood`):
 
 1. **Git Diff Analysis** → Parse git diffs to identify changed files and specific changed lines
-2. **Named Inputs** → Apply Nx `namedInputs` global-invalidation patterns (e.g. `sharedGlobals`): a matching workspace-root file invalidates every project regardless of the semantic result
-3. **Semantic Parsing** → Parse all TypeScript/JavaScript files using Oxc to build AST and semantic model
+2. **Global Invalidation** → Apply Nx `namedInputs` patterns (e.g. `sharedGlobals`) or Turborepo `globalDependencies`: a matching workspace-root file invalidates every project regardless of the semantic result
+3. **Semantic Parsing** → Parse all TypeScript/JavaScript files with the parser in `src/oxc/` to index symbols, scopes and references
 4. **Symbol Resolution** → Identify which symbols (functions, classes, constants, etc.) were actually modified based on changed line ranges
 5. **Reference Finding** → Recursively find all cross-file references to those symbols using the import/export graph
 6. **Asset References** → Changed _non-source_ files (HTML templates, stylesheets, JSON, images) are matched back to the source files that reference them, which then re-enter reference finding
 7. **Lockfile Changes** → Diff the lockfile to find changed direct dependencies, expand them transitively, and mark the source files importing them
-7b. **Root tsconfig path aliases** → With the default `aliases` strategy, a `tsconfig.base.json` change limited to `compilerOptions.paths` is not global (decided in step 2): files mentioning a changed alias are marked. A binding import of it is traced as a changed symbol (private helpers included), a named re-export by name, an `export *` by every name importers take from the barrel except names the barrel exports explicitly, and a file reaching it without a binding (`require()`, `import()`, side-effect import, `export {} from`) has every export traced. The project-root scan skips `.git`, `node_modules`, files whose first 8 KiB are not UTF-8 and workspace-root project roots (walking such a project's `sourceRoot` instead, when it has one); the report gets one cause per project and alias (Step 5d in `core.rs`)
-8. **Implicit Dependencies** → Pull in projects declared as implicit dependents of an affected project
+7b. **Root tsconfig path aliases** → With the default `aliases` strategy, a `tsconfig.base.json` change limited to `compilerOptions.paths` is not global (decided in step 2): files mentioning a changed alias are marked. A binding import of it is traced as a changed symbol (private helpers included), a named re-export by name, an `export *` by every name importers take from the barrel except names the barrel exports explicitly, and a file reaching it without a binding (`require()`, `import()`, side-effect import, `export {} from`) has every export traced. The project-root scan skips `.git`, `node_modules`, files whose first 8 KiB are not UTF-8 and workspace-root project roots (walking such a project's `sourceRoot` instead, when it has one); the report gets one cause per project and alias (Step 5d in `core.blood`)
+8. **Implicit Dependencies** → Pull in projects declared as implicit or target-config dependents of an affected project
 9. **Project Mapping & Union** → Map affected files back to their owning projects, and union the semantic result with the global-invalidation result from step 2
 
-The inline `// Step N` comments in `core.rs` are **not** a reliable ordering guide — they
+The inline `// Step N` comments in `core.blood` are **not** a reliable ordering guide — they
 reflect the order features were added, not execution order (`Step 6` appears twice,
 `Step 5c` runs after `Step 6b`, and there is no `Step 7`).
 
 ### Key Components
 
-- **`src/core.rs`**: Main algorithm orchestration - implements the pipeline above
-- **`src/git.rs`**: Git integration - parses diffs to identify changed files and line ranges
-- **`src/semantic/analyzer.rs`**: Workspace-wide semantic analysis using Oxc
-  - Parses all files and builds AST
-  - Tracks imports/exports for each file
-  - Builds reverse import index: `(source_file, symbol_name) -> [(importing_file, local_name)]`
-- **`src/semantic/reference_finder.rs`**: Cross-file reference tracking
-  - Uses `oxc_resolver` for module resolution (same as Rolldown/Nova)
-  - Maintains resolution cache for performance
-  - Recursively follows import chains to find all affected files
-- **`src/semantic/resolve_options.rs`**: Shared `oxc_resolver` configuration used by **both**
-  resolution paths (import-index builder and reference finder) - deliberately centralised to
-  prevent the two from drifting. Also home of `is_workspace_specifier` (see pitfall below)
-- **`src/semantic/assets.rs`**: Finds source-file references to non-source assets, so a changed
-  template or stylesheet can be traced to the code that uses it
-- **`src/lockfile.rs`**: Lockfile diffing for npm/yarn/pnpm/bun - detects changed direct
-  dependencies, builds a reverse dependency graph for transitive impact, then maps results to the
-  source files importing them. Refuses lockfiles over 256 MB to avoid OOM on constrained CI runners
-- **`src/path_aliases.rs`**: Diffs the root `tsconfig.base.json` between merge base and head and,
-  when only `compilerOptions.paths` changed, returns the added / removed / re-targeted aliases as
-  specifier matchers (`None` means "not narrowable, affect everything")
-- **`src/named_inputs.rs`**: Parses Nx `namedInputs` into compiled global-invalidation and negation
-  glob patterns. Each pattern retains the `namedInput` name it came from so reports can echo the
-  term the user actually wrote in `nx.json`
-- **`src/tsconfig.rs`**: tsconfig loading - follows `extends` chains (depth-capped) and strips
-  comments before parsing
-- **`src/utils.rs`**: Source-file predicate, plus the pre-built sourceRoot→project index that makes
-  project lookup O(unique_roots) rather than O(projects) per call, and per-project tsconfig
-  `exclude` patterns (so an excluded `*.spec.ts` does not mark its project affected)
-- **`src/workspace/`**: Project discovery for different monorepo tools
-  - `nx.rs`: Nx workspace support (nx.json, project.json)
-  - `turbo.rs`: Turborepo detection only - a 17-line shim that checks for `turbo.json` then
-    delegates to `workspaces.rs`; `turbo.json` itself is never parsed
-  - `rush.rs`: Rush support (`rush.json` `projects` array)
-  - `workspaces.rs`: Generic npm/yarn/pnpm/bun workspaces
-- **`src/cli.rs`**: CLI interface using clap
-- **`src/lib.rs`**: N-API bindings for Node.js integration
-- **`src/types.rs`**: Shared config and result types (`TrueAffectedConfig`, `Project`, `ChangedFile`, `LockfileStrategy`)
-- **`src/profiler.rs`**: Performance profiling utilities
-- **`src/report.rs`**: Detailed analysis reports showing why projects are affected
+- **`src/main.blood`** / **`src/cli.blood`**: CLI entry point, argument parsing and output
+- **`src/ffi.blood`**: the C ABI the Node-API shim calls; options and results cross as JSON
+- **`src/core.blood`**: main algorithm orchestration (the pipeline above)
+- **`src/types.blood`**: shared config, result and report types, and `VERSION`
+- **`src/git.blood`**: runs git, parses diffs into changed files and line ranges, validates refs
+- **`src/semantic/analyzer.blood`**: reads and parses all project files (in parallel), builds the
+  import and re-export indexes, symbol lookups
+- **`src/semantic/reference_finder.blood`**: follows imports, namespaces and barrel re-exports
+- **`src/semantic/assets.blood`**: finds source references to changed non-source assets
+- **`src/oxc/lexer.blood`**, **`parser.blood`**, **`ast.blood`**: hand-written TS/TSX/JS/JSX lexer,
+  parser and the flat symbol/scope/reference tables
+- **`src/oxc/resolver.blood`**: module resolution and the specifier filter
+- **`src/lockfile.blood`**: npm/yarn/pnpm/bun lockfile diffing and transitive impact; refuses files
+  over 256 MB
+- **`src/path_aliases.blood`**: diffs root `tsconfig.base.json` `paths` (`.None` means "not
+  narrowable, affect everything")
+- **`src/named_inputs.blood`**: Nx `namedInputs` and Turborepo `globalDependencies` patterns
+- **`src/tsconfig.blood`**: per-project tsconfig `exclude` patterns, following `extends`
+- **`src/jsonc.blood`**: JSON with comments
+- **`src/utils.blood`**: paths, globs, line index, the sourceRoot→project index
+- **`src/workspace/workspace.blood`**: project discovery, in this order: Nx, Turborepo, generic
+  npm/yarn/pnpm/bun workspaces, Rush
+- **`src/report.blood`**: HTML report
+- **`src/profiler.blood`**: `--profile` counters
+- **`src/domino_tests.blood`**, **`src/oxc/oxc_tests.blood`**, **`src/semantic/semantic_tests.blood`**: unit tests
 
 ### Critical Data Structures
 
-**Re-export Index** (`WorkspaceAnalyzer::reexport_index`): maps resolved source file → `[(reexporting_file, export)]`, built once at construction alongside the import index. Replaces the per-lookup scan of all workspace exports when tracing barrel-file re-export chains; `find_refs_recursive` does a single map lookup instead.
-
-**Import Index** (`WorkspaceAnalyzer::import_index`):
-
-- Maps `(source_file, symbol_name)` to all locations that import it
-- Key for efficient reverse lookup when finding references
-- Example: `(utils.ts, "formatDate")` → `[(app.ts, "formatDate", "./utils"), (helper.ts, "format", "./utils")]`
-
-**Resolution Cache** (`ReferenceFinder::resolution_cache`):
-
-- Caches module resolution results: `(from_file, specifier)` → `resolved_path`
-- Uses `RefCell` for interior mutability (not thread-safe currently)
-- Critical for performance when following import chains
+- **Import index** (`WorkspaceAnalyzer.import_index`): `(source_file, symbol_name)` (a string key
+  from `make_index_key`) → the files importing it, for O(1) reverse lookup
+- **Re-export index** (`WorkspaceAnalyzer.reexport_index`): resolved source file → the barrels
+  re-exporting from it
+- **Resolution cache** (`ReferenceFinder.resolution_cache`): caches module resolution during
+  reference finding
 
 ### Module Resolution
 
-Uses `oxc_resolver` with TypeScript-aware configuration:
+`src/oxc/resolver.blood` (our own resolver, following `oxc_resolver` behavior):
 
-- Looks for `tsconfig.base.json` in workspace root for path mappings
-- Supports extensions: `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.d.ts`, `.d.mts`, `.d.cts`
-- TypeScript variants are preferred over their JS counterparts, and `.mjs`/`.cjs`
-  specifiers resolve to `.mts`/`.cts` sources respectively (via `extension_alias`),
-  matching TypeScript's "import with output extension" convention
-- Handles both relative imports and workspace path aliases
+- Reads `tsconfig.base.json` in the workspace root for `paths` and `baseUrl`
+- Tries `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.d.ts`, `.d.mts`, `.d.cts`
+- Prefers TypeScript files over their JS counterparts, and maps `.js`/`.jsx`/`.mjs`/`.cjs`
+  specifiers to TypeScript sources ("import with output extension")
+- Handles relative imports, tsconfig path aliases and workspace package names
+- Resolves against the in-memory file index first and falls back to disk
 
 ### Workspace Specifier Matching (Known Pitfall)
 
@@ -303,127 +189,93 @@ the npm package name or the tsconfig path alias used in import statements. For e
 | `ui-widgets` | `@acme/shared-ui-widgets` |
 | `my-lib` | `@acme/my-lib` |
 
-The `is_workspace_specifier` function (in `resolve_options.rs`) is a performance guard
-that short-circuits the resolver for external packages. It MUST check **both** project
-names **and** tsconfig path alias keys. If it only checks project names, imports using
-tsconfig aliases will be silently classified as external and dropped from the import
-index — completely breaking cross-project affected detection.
+`WorkspaceResolver.is_internal_specifier` (`src/oxc/resolver.blood`) is a performance guard
+that skips resolution for external packages. It looks the specifier up in `known_prefixes`,
+which MUST hold project names, package names **and** tsconfig path alias keys. A missing entry
+means imports are silently treated as external and dropped from the import index, which
+completely breaks cross-project affected detection.
 
-Any performance optimization that filters import specifiers must account for this
-name mismatch. Always add an integration test covering the "project name != import
-specifier" scenario when touching resolution or specifier filtering logic.
+This includes scope-level wildcards: `@acme/*` and `@/*` are stored as `@acme` and `@`, and
+`has_known_prefix` must match them at a `/` boundary (`@acme/ui`, `@/ui`, but not `@acme-other/ui`).
+
+Any performance optimization that filters import specifiers must account for this. Always add a
+test where the project name differs from the import specifier, and one with a scope-level
+wildcard, when touching resolution or specifier filtering.
 
 ### Testing Strategy
 
-- **Unit tests** (`cargo test --lib`): Test individual components in isolation
-- **Integration tests** (`tests/integration_test.rs`): End-to-end tests with real git repos
-  - Uses `tempfile` for isolated test directories
-  - Creates git repos programmatically
-  - Must run serially (`--test-threads=1`) due to git state
-- **CLI tests** (`tests/cli_test.rs`): Test CLI interface using `assert_cmd`
-- **JavaScript tests** (`__test__/index.spec.ts`): Test N-API bindings using ava
-- Prefer a per-test `TempDir` repo for new tests (`scaffold_lib_app_repo`, `TempNxRepo`) over the shared `tests/fixtures/monorepo` + `TestBranch` fixture — that shared mutable fixture is why `--test-threads=1` is required
-- To assert on or dump analyzer state: `WorkspaceAnalyzer::new(projects, &cwd, Arc::new(Profiler::new(false)))`; its `files`/`imports`/`exports`/`import_index` fields are `pub`
+- **Blood tests** (`blood test`): unit tests for individual functions
+- **JavaScript tests** (`__test__/*.test.mjs`): end-to-end tests of the CLI and the Node API. Each
+  builds its own temporary git repository (`__test__/helpers.mjs`)
+- **Parity scenarios** (`bench/parity_test.py`): expected results for real git repositories;
+  `--rust <binary>` also compares against the last Rust release
+- **Script tests** (`tests/*.test.js`): release and packaging scripts
 
 ## Important Technical Details
 
-### Oxc Integration
+### The Parser Is Hand-Written
 
-This project is built on the Oxc parser ecosystem:
+There is no upstream parser to lean on. A construct the parser mishandles can desync it and drop
+symbols or imports, which silently under-reports affected projects.
 
-- `oxc_parser`: Fast JavaScript/TypeScript parsing
-- `oxc_semantic`: Semantic analysis and symbol table
-- `oxc_resolver`: Module resolution (same engine as Rolldown and Nova)
-- `oxc_allocator`: Arena allocator for AST nodes (lifetime management)
+- Every new syntax construct needs a test (`src/oxc/oxc_tests.blood`), including what follows it
+  in the same file.
+- Speculative parses (arrow functions, generic arrows, type arguments, function types, `infer`
+  constraints) must record failures in `spec_failures` (`is_known_failure` / `record_failure`).
+  Without that, nested input is exponential.
+- Recursion is capped by `MAX_PARSE_DEPTH` (256). Past it the parser gives up on that part of the
+  file **without any warning**, so results degrade silently. New recursive paths must pass `depth`
+  and check `too_deep`.
 
-### Lifetime Management
+### Node-API Shim
 
-The `WorkspaceAnalyzer` uses `'static` lifetimes for Oxc semantic data via memory transmutation. This is safe because:
+`napi/domino_napi.c` turns JavaScript values into JSON, calls the exports in `ffi.blood`, and
+parses the JSON result. Blood writes into a C buffer through `domino_ffi_write` (`napi/ffi_buf.c`).
 
-- Allocators are stored alongside their semantic data in `FileSemanticData`
-- Data is never accessed after its allocator is dropped
-- All access is contained within the analyzer's lifetime
-
-**Every parse helper that returns `FileSemanticData` must arena-allocate the AST
-root** — `let program = &*allocator.alloc(parse_result.program);` before
-`SemanticBuilder::build(program)`. `Parser::parse` returns `Program` *by value on
-the stack*, and the builder records it as the root `AstKind::Program` node, so
-building from `&parse_result.program` leaves the root dangling into a dead frame
-once the parsing function returns. The symptom is subtle and intermittent: the
-Program node reads back a garbage span (typically `0..0`), which still contains
-offset 0 with span size 0, so it beats the real declaration in
-`find_top_level_symbols`' smallest-enclosing-node search and symbols on line 1
-silently stop resolving — dependents are then never marked affected.
-
-### Performance Considerations
-
-- Import index enables O(1) reverse lookup instead of scanning all files
-- Resolution cache prevents redundant module resolution
-- Oxc parser is 3-5x faster than TypeScript compiler
-- Release builds use aggressive optimizations: `lto=true`, `codegen-units=1`
-
-### N-API Bindings
-
-The crate is configured as both `cdylib` (for Node.js) and `rlib` (for Rust):
-
-```toml
-[lib]
-crate-type = ["cdylib", "rlib"]
-```
-
-This allows:
-
-- Building native Node.js modules with `napi-rs`
-- Running Rust unit tests that import the library code
+- Linux and macOS arm64 link the Blood code statically into the addon. macOS x64 and Windows build
+  it as a separate library (`libdomino_core.dylib` / `domino_core.dll`) that the addon loads.
+- The addon must never be unloaded (`pin_module`, plus `-z nodelete` on Linux). Node unloads an
+  addon when the last `worker_threads` worker using it is torn down, before its thread exits, and
+  the Blood per-thread exit hook would then run in unmapped memory.
+  `scripts/check-binary-floor.js` checks the Linux flag.
+- A new option or project field must be added to `OPTION_FIELDS` / `PROJECT_FIELDS` in the shim,
+  to `ffi.blood` and to `index.d.ts`.
+- `index.js` and `index.d.ts` were generated by napi-rs and are now maintained in the repository.
 
 ## Workspace Types Supported
 
-1. **Nx**: Detects via `nx.json`, reads project configuration from `project.json` files
-2. **Turborepo**: Detects via `turbo.json`, then delegates entirely to generic workspace
-   discovery — `turbo.json` contents are never read, so Turbo-specific config (pipelines,
-   `globalDependencies`) has no effect on detection
-3. **Rush**: Detects via `rush.json`, reads its `projects` array
-4. **Generic workspaces**: Falls back to npm/yarn/pnpm/bun workspace detection from `package.json`
+1. **Nx**: detected by `nx.json`, reads `project.json` files
+2. **Turborepo**: detected by `turbo.json` / `turbo.jsonc`; projects come from generic workspace
+   discovery, and only `globalDependencies` is read from the Turbo config
+3. **Generic workspaces**: npm/yarn/pnpm/bun workspaces
+4. **Rush**: detected by `rush.json`, reads its `projects` array
 
 ## Repo Mechanics
 
-- The toolchain is pinned to 1.95.0 in `rust-toolchain.toml`; `Cargo.toml` declares a lower
-  `rust-version` (1.89.0) as the supported MSRV. Use the pinned version for local containers.
-- **`Cargo.lock` is gitignored**, so CI resolves dependencies fresh on every run. Dependency
-  version drift can therefore appear in CI with no local change to reproduce it.
-- `.husky/pre-commit` already enforces `cargo fmt --all -- --check` and
-  `cargo clippy --all-targets --all-features -- -D warnings`, so steps 2 and 3 of the checklist
-  below are automatic. **Tests are not run by the hook.** The same hook runs `lint-staged`, which
-  applies `prettier --write` to staged `js/ts/tsx/yml/yaml/md/json` and `taplo format` to `.toml` —
-  so editing this file and committing it will also normalise its existing Markdown formatting.
-- Version bumps go through `yarn version` → `napi version` + `scripts/sync-version.js`,
-  which keeps `Cargo.toml` and the native-binding version checks in `index.js` in sync with
-  `package.json` (covered by `tests/sync-version.test.js`, run in the CI `lint` job).
-- The release version is decided by the `release-version` CI job, before `build`, because the
-  binaries compile it in (`--version`, JSON output, report headers). `build` sets it in
-  `package.json`, `Cargo.toml` and `index.js` before compiling. `publish` checks it again in its
-  serialized queue and refuses to claim the tag unless the linux-x64 gnu and musl binaries (the
-  two the runner can execute) report exactly that version (`scripts/check-binary-version.js`,
-  covered by `tests/check-binary-version.test.js`).
-  Because the version is decided before a run waits for earlier releases, two releasing merges
-  in quick succession can plan the same version, and with three the middle one's pending publish
-  is cancelled outright (a concurrency group keeps one pending job). A run that loses the tag
-  claim publishes nothing and fails, since its commits are left unreleased: "Re-run all jobs"
-  plans a fresh version and releases them, or the next release includes them. "Re-run failed
-  jobs" keeps the old plan and artifacts, so it fails the same way, after a lost claim or a
-  binary version mismatch alike.
-- A release that published but failed to push its version commit can be re-run safely: a
-  release tag already on the commit makes the publish job reuse that version instead of bumping.
-  The newest release tag (prereleases aside, unless the commit's own tag is one) must be the
-  commit itself or one of its ancestors; otherwise a newer release has shipped since and the run
-  skips publishing instead of moving `latest` backwards. That also covers re-running an untagged
-  commit whose own run never published (`scripts/release-rerun.js`, covered by
-  `tests/release-rerun.test.js`).
-- Every push to `main` publishes a release unless the commit message contains `[skip release]`.
-  Put it in the squash message to batch several merges into one release: CI still runs on each,
-  and the next unmarked merge releases them all, bumping from every commit since the last tag.
-- Preview releases are published by `scripts/publish-preview.js`, covered by
-  `tests/publish-preview.test.js` (run in the CI `lint` job, not by `cargo test`).
+- `package.blood` is the Blood package manifest and **`package.lock` is Blood's lockfile** - not
+  npm's. It is tracked.
+- There is no git pre-commit hook: run the checklist below yourself.
+- `scripts/sync-version.js` copies the `package.json` version into `package.blood`,
+  `src/types.blood` (compiled into `--version` and reports) and the version checks in `index.js`
+  (covered by `tests/sync-version.test.js`).
+- Every push to `main` that runs CI publishes a release unless the commit message contains
+  `[skip release]` (pushes touching only docs and Markdown do not run CI). Put the marker in the
+  squash message to batch merges: the next unmarked push releases them all. The bump is major for a
+  `!:` subject or a `BREAKING CHANGE:` footer, minor for `feat:`, otherwise patch, counted from the
+  last non-prerelease tag.
+- The `release-version` job decides the version before `build`, because the binaries compile it in.
+  `publish` confirms it in a serialized queue, checks that the linux-x64 gnu and musl binaries
+  report it (`scripts/check-binary-version.js`), then claims the tag before publishing. A run that
+  loses the claim publishes nothing and fails: use "Re-run all jobs" to plan a new version ("Re-run
+  failed jobs" keeps the old plan and artifacts).
+- Re-runs (`scripts/release-rerun.js`): a release tag already on the commit is reused. If the newest
+  release is not the commit or one of its ancestors, the run skips publishing instead of moving
+  `latest` backwards. Prerelease tags are ignored.
+- Alpha releases (`alpha-release.yml`): a `v*-alpha.*` tag or a manual run. Never published as
+  `latest`, and the tag is claimed before `npm publish`.
+- Every built binary must pass `scripts/check-binary-floor.js` (glibc ≤ 2.28, musl without glibc,
+  macOS ≤ 15.0, addon without the Visual C++ runtime).
+- Preview releases are published by `scripts/publish-preview.js`.
 
 ## Pre-Commit Checklist
 
@@ -436,65 +288,33 @@ Before committing changes, opening PRs, or pushing code, **ALWAYS** complete the
 - Use generic names like "app-client", "Component.tsx", "getHelperValue()" instead of real names
 - Check commit messages, PR descriptions, code comments, and test data
 
-### 2. Run Linting
+### 2. Check and Lint
 
 ```bash
-cargo clippy --all-targets --all-features
+blood check
+blood lint
 ```
 
-Fix any warnings or errors before committing.
+Fix any errors or warnings before committing.
 
-### 3. Run Formatting
-
-```bash
-cargo fmt --all
-```
-
-Ensure all code follows Rust formatting standards.
-
-### 4. Run Tests
+### 3. Run Tests
 
 ```bash
-# Run unit tests
-cargo test --lib --no-default-features
-
-# Run integration tests (must be serial due to git state)
-cargo test --no-default-features --test integration_test -- --test-threads=1
-cargo test --no-default-features --test cli_test -- --test-threads=1
-
-# Run doc-tests. ALWAYS pass --no-default-features. With `napi-bindings` on, a
-# doctest binary cannot link the host-provided `napi_*` symbols, and rustdoc
-# counts that link failure as the expected compile failure. Any `compile_fail`
-# doctest (e.g. the FileSemanticData soundness guard) therefore still reports
-# "ok" even when the snippet it is supposed to reject compiles again — i.e. the
-# regression it exists to catch is silently masked.
-cargo test --doc --no-default-features
-
-# For JavaScript/Node.js bindings
-yarn test
-
-# Publish-preview script (run by the CI lint job, not by cargo test)
-# NOTE: this rewrites the tracked files under tests/fixtures/test-repo/ with
-# machine-local absolute paths — `git checkout -- tests/fixtures/test-repo/`
-# afterwards so they are not committed.
-node --test tests/publish-preview.test.js
-node --test tests/sync-version.test.js
-node --test tests/release-rerun.test.js
-node --test tests/wait-for-npm.test.js
-node --test tests/check-binary-version.test.js
+blood test
+npm run build
+npm test
+python3 bench/parity_test.py --blood ./domino
+# NOTE: publish-preview.test.js rewrites tracked files under tests/fixtures/test-repo/.
+# Run `git checkout -- tests/fixtures/test-repo/` afterwards.
+node --test tests/*.test.js
 ```
 
 All tests must pass before committing.
 
-### 5. Rust Code Quality Review
+### 4. Blood Code Review
 
-Use the `@agent-rust-specialist` to review:
-
-- Memory safety and ownership patterns
-- Error handling and Result usage
-- Performance considerations
-- API design and documentation
-- Rust best practices and idioms
+Use the `@agent-blood-specialist` to review ownership and clone costs, effects and error handling,
+parser and resolver behavior, and performance.
 
 ## PR Requirements
 
@@ -512,7 +332,7 @@ When creating pull requests:
 
 3. **Code must**:
    - Pass all automated checks (lint, format, tests)
-   - Be reviewed by rust-specialist agent
+   - Be reviewed by the blood-specialist agent
    - Include tests for new functionality
    - Update documentation if APIs changed
 

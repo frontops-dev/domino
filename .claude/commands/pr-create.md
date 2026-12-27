@@ -74,10 +74,10 @@ Use this template:
 - [Key changes organized by file or area]
 
 ## Testing
-- [ ] Unit tests pass (`cargo test --lib`)
-- [ ] Integration tests pass (`cargo test --test integration_test -- --test-threads=1`)
-- [ ] Clippy clean (`cargo clippy --all-targets --all-features`)
-- [ ] Formatted (`cargo fmt --all`)
+- [ ] Blood check and lint clean (`blood check`, `blood lint`)
+- [ ] Unit tests pass (`blood test`)
+- [ ] CLI and Node tests pass (`npm run build && npm test`)
+- [ ] Parity scenarios pass (`python3 bench/parity_test.py --blood ./domino`)
 ```
 
 Add additional testing notes if relevant (e.g., "Tested against a monorepo with 200+ projects").
@@ -109,15 +109,14 @@ PR Description:
 - Symbols re-exported via barrel files now correctly propagate affected status
 
 ## Changes
-- src/semantic/reference_finder.rs: Added barrel file traversal logic
-- src/semantic/analyzer.rs: Extended import index to track re-exports
-- tests/integration_test.rs: Added test for barrel file scenarios
+- src/semantic/reference_finder.blood: Added barrel file traversal logic
+- src/semantic/analyzer.blood: Extended import index to track re-exports
+- __test__/barrels.test.mjs: Added test for barrel file scenarios
 
 ## Testing
+- [ ] Check and lint clean
 - [ ] Unit tests pass
-- [ ] Integration tests pass
-- [ ] Clippy clean
-- [ ] Formatted
+- [ ] CLI and Node tests pass
 
 Base branch: main
 ```

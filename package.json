@@ -41,7 +41,7 @@
     "build:debug": "node scripts/build-napi.js --dev",
     "build:napi": "node scripts/build-napi.js --release --napi-only",
     "build:cli": "node scripts/build-napi.js --release --cli-only",
-    "test": "node --test __test__/napi.test.mjs"
+    "test": "node scripts/run-tests.js"
   },
   "optionalDependencies": {
     "@front-ops/domino-darwin-arm64": "2.2.2",

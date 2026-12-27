@@ -28,8 +28,12 @@ name: Alpha Release
         type: boolean
 
 concurrency:
-  group: alpha-release-${{ github.ref }}
+  # Per version, not per ref: a tag push and a manual run can ask for the same one.
+  group: alpha-release-${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
   cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   prepare:
@@ -42,6 +46,8 @@ jobs:
       dry_run: ${{ steps.meta.outputs.dry_run }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
@@ -50,20 +56,22 @@ jobs:
         uses: ./.github/actions/setup-blood
       - name: Validate version and dist-tag
         id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DIST_TAG: ${{ inputs.dist_tag || 'alpha' }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "push" ]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-            VERSION="${TAG#v}"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
             DIST_TAG="alpha"
             DRY_RUN="false"
           else
-            VERSION="${{ inputs.version }}"
-            VERSION="${VERSION#v}"
-            TAG="v${VERSION}"
-            DIST_TAG="${{ inputs.dist_tag || 'alpha' }}"
-            DRY_RUN="${{ inputs.dry_run }}"
+            VERSION="${INPUT_VERSION#v}"
+            DIST_TAG="$INPUT_DIST_TAG"
+            DRY_RUN="$INPUT_DRY_RUN"
           fi
+          TAG="v${VERSION}"
 
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9A-Za-z.-]+$ ]]; then
             echo "::error::Alpha version must match X.Y.Z-alpha.<id>, got '${VERSION}'"
@@ -85,7 +93,7 @@ jobs:
           blood lint
           blood test
       - name: Release script tests
-        run: node --test tests/check-binary-version.test.js tests/publish-preview.test.js tests/release-rerun.test.js tests/sync-version.test.js tests/wait-for-npm.test.js
+        run: node --test tests/*.test.js
 
   build:
     name: Build ${{ matrix.settings.target }}
@@ -94,13 +102,19 @@ jobs:
       fail-fast: false
       matrix:
         settings:
+          # The glibc builds run in AlmaLinux 8, whose glibc 2.28 is the oldest that the
+          # official Node.js 18+ binaries support. Built on the runner itself, the binaries
+          # would need the runner's glibc. It is also the system Blood's own releases are
+          # built for, and it packages the Clang 16+ that Blood requires.
           - host: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             musl: false
+            container: almalinux:8
             ext: ''
           - host: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             musl: false
+            container: almalinux:8
             ext: ''
           - host: ubuntu-latest
             target: x86_64-unknown-linux-musl
@@ -123,8 +137,19 @@ jobs:
             musl: false
             ext: '.exe'
     runs-on: ${{ matrix.settings.host }}
+    # Empty for the targets that build on the runner itself.
+    container: ${{ matrix.settings.container }}
     steps:
+      # Before the checkout, which needs git to leave a repository behind.
+      - name: Install build tools (AlmaLinux)
+        if: matrix.settings.container != ''
+        run: |
+          dnf install -y clang lld llvm gcc glibc-devel binutils git tar gzip findutils
+          clang --version
+          ld.lld --version
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
@@ -133,7 +158,7 @@ jobs:
         uses: ./.github/actions/setup-blood
       - name: Setup MSVC
         if: matrix.settings.host == 'windows-latest'
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
       - name: Install musl toolchain
         if: matrix.settings.musl
         run: sudo apt-get update && sudo apt-get install -y musl-dev musl-tools
@@ -149,6 +174,8 @@ jobs:
           --target ${{ matrix.settings.target }}
           --cli-name domino-${{ matrix.settings.target }}${{ matrix.settings.ext }}
           --out-dir dist-artifacts
+      - name: Check minimum system requirements
+        run: node scripts/check-binary-floor.js dist-artifacts
       - name: Upload artifacts
         uses: actions/upload-artifact@v6
         with:
@@ -156,6 +183,7 @@ jobs:
           path: dist-artifacts/*
           if-no-files-found: error
 
+  # The same checks as the binding tests in CI.yml, on one Node.js version.
   test-bindings:
     name: Test ${{ matrix.settings.target }}
     needs: [prepare, build]
@@ -165,24 +193,32 @@ jobs:
         settings:
           - host: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            musl: false
-          - host: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            musl: true
+            image: node:20-bullseye
           - host: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            musl: false
-          - host: macos-latest
+            image: node:20-bullseye
+          - host: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            image: node:22-alpine
+          - host: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            image: node:22-alpine
+          - host: macos-15
             target: aarch64-apple-darwin
-            musl: false
+          - host: macos-15-intel
+            target: x86_64-apple-darwin
           - host: windows-latest
             target: x86_64-pc-windows-msvc
-            musl: false
+            ext: '.exe'
     runs-on: ${{ matrix.settings.host }}
+    env:
+      DOMINO_BIN: ${{ github.workspace }}/domino-${{ matrix.settings.target }}${{ matrix.settings.ext }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Setup Node
-        if: '!matrix.settings.musl'
+        if: '!matrix.settings.image'
         uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -191,17 +227,25 @@ jobs:
         with:
           name: bindings-${{ matrix.settings.target }}
           path: .
-      - name: Run N-API tests (native)
-        if: '!matrix.settings.musl'
+      # Artifacts do not keep file modes.
+      - name: Make the CLI executable
+        if: runner.os != 'Windows'
+        run: chmod +x "$DOMINO_BIN"
+      - name: Test N-API addon and CLI
+        if: '!matrix.settings.image'
         run: npm test
-      - name: Run N-API tests (Alpine musl)
-        if: matrix.settings.musl
+      - name: Test N-API addon and CLI in a container
+        if: matrix.settings.image
+        env:
+          IMAGE: ${{ matrix.settings.image }}
+          TARGET: ${{ matrix.settings.target }}
         run: |
-          docker run --rm \
-            -v "${{ github.workspace }}:/work" \
-            -w /work \
-            node:22-alpine \
-            sh -c "apk add --no-cache git && npm test"
+          SETUP="true"
+          case "$IMAGE" in
+            *-alpine) SETUP="apk add --no-cache git python3" ;;
+          esac
+          docker run --rm -v "$PWD:/work" -w /work -e "DOMINO_BIN=/work/domino-${TARGET}" "$IMAGE" \
+            sh -c "$SETUP && npm test && python3 bench/parity_test.py --blood \"\$DOMINO_BIN\""
 
   publish-alpha:
     name: Publish Alpha to npm
@@ -238,6 +282,30 @@ jobs:
         run: node scripts/generate-packages.js
       - name: List generated packages
         run: ls -R ./npm
+      # Before npm publish, the one step that cannot be undone, as in CI.yml. Creating the
+      # remote tag is atomic, so two runs cannot publish different commits as one version. A
+      # tag that is already there must be on this commit: a tag push that started this run,
+      # or an earlier attempt.
+      - name: Claim version
+        if: needs.prepare.outputs.dry_run != 'true'
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA=$(git rev-parse HEAD)
+          if git push origin "HEAD:refs/tags/${TAG}"; then
+            echo "Claimed ${TAG} for ${HEAD_SHA}"
+            exit 0
+          fi
+          # An annotated tag is an object of its own, so pushing the commit is refused even
+          # when the tag points at it.
+          git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          TAG_SHA=$(git rev-parse "refs/tags/${TAG}^{commit}")
+          if [ "$TAG_SHA" != "$HEAD_SHA" ]; then
+            echo "::error::${TAG} is on ${TAG_SHA}, not on ${HEAD_SHA}; choose another version"
+            exit 1
+          fi
+          echo "${TAG} is already on ${HEAD_SHA}"
       - name: Publish packages to npm (--tag ${{ needs.prepare.outputs.dist_tag }})
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -256,10 +324,6 @@ jobs:
           TAG="${{ needs.prepare.outputs.tag }}"
           VERSION="${{ needs.prepare.outputs.version }}"
           DIST_TAG="${{ needs.prepare.outputs.dist_tag }}"
-          if ! git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; then
-            git tag "${TAG}" HEAD
-            git push origin "refs/tags/${TAG}"
-          fi
           NOTES=$(printf '%s\n' \
             "## Blood Rewrite Alpha (${TAG})" \
             "" \
@@ -279,5 +343,5 @@ jobs:
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --prerelease --title "${TAG}" --notes "${NOTES}"
           else
-            gh release create "${TAG}" --prerelease --title "${TAG}" --notes "${NOTES}"
+            gh release create "${TAG}" --verify-tag --prerelease --title "${TAG}" --notes "${NOTES}"
           fi

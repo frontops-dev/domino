@@ -9,8 +9,8 @@ Generates realistic synthetic TypeScript/TSX Nx monorepos at three scales:
   - Large  : 200 projects, ~2,500 files (~420k LOC)
 
 For every benchmark case, verifies 100% identical JSON affected-project output
-between Rust and Blood, then runs interleaved timed trials + `/usr/bin/time -v`
-peak RSS measurements.
+between Rust and Blood, then runs interleaved timed trials and separate peak RSS
+measurements.
 """
 
 import argparse
@@ -280,7 +280,8 @@ def generate_monorepo(root: Path, num_projects: int, files_per_project: int) -> 
     git(root, "init")
     git(root, "config", "user.email", "bench@example.com")
     git(root, "config", "user.name", "Bench")
-    git(root, "branch", "-M", "main")
+    # Before Git 2.30, `branch -M` fails in a repository without commits.
+    git(root, "symbolic-ref", "HEAD", "refs/heads/main")
     git(root, "add", ".")
     git(root, "commit", "-m", "Initial monorepo")
 
@@ -292,18 +293,46 @@ def generate_monorepo(root: Path, num_projects: int, files_per_project: int) -> 
     }
 
 
+# Runs a command and prints its wait status and peak RSS.
+RSS_HELPER = """
+import os, sys
+pid = os.fork()
+if pid == 0:
+    null = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(null, 1)
+    os.dup2(null, 2)
+    try:
+        os.execv(sys.argv[1], sys.argv[1:])
+    finally:
+        os._exit(127)
+_, status, usage = os.wait4(pid, 0)
+print(status, usage.ru_maxrss)
+"""
+
+
 def measure_peak_rss_kb(cmd: list[str], cwd: Path, env: dict[str, str]) -> int:
-    proc = subprocess.Popen(
-        cmd,
+    """Peak RSS of `cmd`, which must succeed.
+
+    The kernel counts the memory of the process that forked in the peak of the command it then
+    executes, so measuring from this process would report at least its own size, which grows
+    with the generated repositories. A bare interpreter in between lowers that floor to its
+    own few megabytes, the same for both binaries. A result at the floor (what `/bin/true`
+    gives) means "no more than this".
+    """
+    out = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", RSS_HELPER, *cmd],
         cwd=cwd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
         env=env,
+        capture_output=True,
+        text=True,
+        check=True,
     )
-    _, status, rusage = os.wait4(proc.pid, 0)
-    if os.WIFEXITED(status) and os.WEXITSTATUS(status) != 0:
-        raise RuntimeError(f"Command failed with exit code {os.WEXITSTATUS(status)}: {cmd}")
-    return int(rusage.ru_maxrss)
+    status, max_rss = (int(field) for field in out.stdout.split())
+    exit_code = os.waitstatus_to_exitcode(status)
+    if exit_code != 0:
+        raise RuntimeError(f"Command failed with exit code {exit_code}: {cmd}")
+    # Linux reports kilobytes, macOS bytes.
+    return max_rss // 1024 if sys.platform == "darwin" else max_rss
 
 
 def bench_case(

@@ -7,6 +7,8 @@
 // stop instead. The same holds without a tag on HEAD: the newest release must be an
 // ancestor of HEAD, or HEAD is a stale commit (say, one whose run was cancelled while
 // queued) and bumping from its own last tag would publish a version below the newest.
+// Prerelease tags are ignored throughout: alpha-release.yml owns them and publishes under
+// its own dist-tag, so reusing one here would move `latest` onto a prerelease.
 // Prints `<action> [version] [newest]` for the workflow to read, with `-` as the
 // version of a superseded HEAD that carries no release tag.
 
@@ -58,20 +60,18 @@ function compareVersions(a, b) {
   return leftIds.length - rightIds.length
 }
 
-function newestVersion(tags, { prereleases = true } = {}) {
+function newestRelease(tags) {
   const versions = tags
     .map(parseTag)
-    .filter((tag) => tag && (prereleases || !tag.prerelease))
+    .filter((tag) => tag && !tag.prerelease)
     .map((tag) => tag.version)
   return versions.sort(compareVersions).pop()
 }
 
 // `isAncestor(tag)` says whether the tag's commit is an ancestor of HEAD.
 function decideRerun(headTags, allTags, isAncestor) {
-  const version = newestVersion(headTags)
-  // A prerelease never supersedes a release, but one on HEAD competes with the
-  // prereleases that followed it.
-  const newest = newestVersion(allTags, { prereleases: Boolean(version && parseTag(`v${version}`).prerelease) })
+  const version = newestRelease(headTags)
+  const newest = newestRelease(allTags)
   if (version) {
     if (compareVersions(version, newest) < 0) {
       return { action: 'superseded', version, newest }

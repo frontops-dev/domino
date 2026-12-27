@@ -71,9 +71,11 @@ runs:
         echo "Downloading ${URL}"
         curl -fsSL --retry 3 --retry-delay 2 "$URL" -o "$ARCHIVE"
         if command -v sha256sum >/dev/null 2>&1; then
-          ACTUAL_SHA=$(sha256sum "$ARCHIVE" | awk '{print $1}')
+          # From stdin: given a path with a backslash (RUNNER_TEMP on Windows), sha256sum
+          # escapes the name and puts a backslash in front of the hash.
+          ACTUAL_SHA=$(sha256sum < "$ARCHIVE" | awk '{print $1}')
         elif command -v shasum >/dev/null 2>&1; then
-          ACTUAL_SHA=$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')
+          ACTUAL_SHA=$(shasum -a 256 < "$ARCHIVE" | awk '{print $1}')
         else
           WIN_ARCHIVE=$(cygpath -w "$ARCHIVE" 2>/dev/null || echo "$ARCHIVE")
           ACTUAL_SHA=$(powershell.exe -NoProfile -Command "(Get-FileHash -Algorithm SHA256 -LiteralPath '${WIN_ARCHIVE}').Hash.ToLowerInvariant()" | tr -d '\r\n')

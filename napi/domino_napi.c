@@ -1,5 +1,5 @@
 #define NAPI_VERSION 6
-#if defined(DOMINO_USE_CDYLIB) && !defined(_WIN32) && !defined(_GNU_SOURCE)
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
 #include <node_api.h>
@@ -10,14 +10,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(DOMINO_USE_CDYLIB)
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
 #include <dlfcn.h>
 #endif
-#else
+#if !defined(DOMINO_USE_CDYLIB)
 #include "domino_ffi.h"
 #endif
 
@@ -28,7 +27,7 @@ typedef struct {
 } DominoFfiBuf;
 
 #if defined(DOMINO_USE_CDYLIB)
-typedef void (*fn_blood_thread_enter)(void);
+typedef int32_t (*fn_blood_thread_enter)(void);
 typedef int32_t (*fn_blood_last_trap_code)(void);
 typedef const char *(*fn_blood_last_trap_msg)(void);
 typedef int32_t (*fn_domino_discover_projects_json)(const uint8_t *, size_t, uint64_t);
@@ -150,6 +149,27 @@ static bool ensure_cdylib_loaded(napi_env env) {
 #define CALL_DOMINO_AFFECTED(p, l, c) domino_find_affected_json((p), (l), (c))
 #endif
 
+/* Keep this module mapped until the process ends. Node unloads an addon when the last
+ * environment using it is torn down, which for a worker_threads worker is before its thread
+ * exits; the exit hook blood_thread_enter registered would then run in unmapped memory.
+ * Linux builds are also linked with -z nodelete. The separate engine library needs no pin:
+ * nothing ever closes its handle. */
+static void pin_module(void) {
+#if defined(_WIN32)
+    HMODULE self = NULL;
+    (void)GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        (LPCWSTR)&pin_module,
+        &self);
+#else
+    Dl_info info;
+    if (dladdr((void *)&pin_module, &info) && info.dli_fname) {
+        /* The handle is dropped on purpose: RTLD_NODELETE outlives it. */
+        (void)dlopen(info.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+    }
+#endif
+}
+
 #if defined(_MSC_VER)
 static __declspec(thread) bool g_blood_thread_entered = false;
 #else
@@ -207,6 +227,64 @@ static bool json_stringify_value(napi_env env, napi_value val, char **out_str, s
         return false;
     }
     return get_utf8_string(env, str_val, out_str, out_len);
+}
+
+/* Copy the listed properties from `src` to `dst` with plain property reads, so getters
+ * and inherited properties count. JSON.stringify alone only sees own enumerable ones and
+ * would drop, say, the fields of a class instance with accessors. Absent (undefined)
+ * properties are left out; any other value is passed on for the engine to validate. */
+static bool copy_properties(napi_env env, napi_value src, napi_value dst, const char *const *names, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        napi_value val;
+        napi_valuetype t;
+        if (napi_get_named_property(env, src, names[i], &val) != napi_ok) return false;
+        if (napi_typeof(env, val, &t) != napi_ok) return false;
+        if (t == napi_undefined) continue;
+        if (napi_set_named_property(env, dst, names[i], val) != napi_ok) return false;
+    }
+    return true;
+}
+
+/* The fields of FindAffectedOptions and NapiProject in index.d.ts. */
+static const char *const OPTION_FIELDS[] = {
+    "cwd", "base", "head", "projects", "enableProfiling", "lockfileStrategy", "rootTsconfigStrategy",
+};
+static const char *const PROJECT_FIELDS[] = {
+    "name", "root", "sourceRoot", "tsConfig", "implicitDependencies", "configDependencies", "targets",
+};
+#define COUNT_OF(a) (sizeof(a) / sizeof((a)[0]))
+
+static bool plain_project(napi_env env, napi_value projects, napi_value plain, uint32_t index) {
+    napi_value item, copy;
+    napi_valuetype t;
+    if (napi_get_element(env, projects, index, &item) != napi_ok) return false;
+    if (napi_typeof(env, item, &t) != napi_ok) return false;
+    if (t != napi_object) return napi_set_element(env, plain, index, item) == napi_ok;
+    if (napi_create_object(env, &copy) != napi_ok) return false;
+    if (!copy_properties(env, item, copy, PROJECT_FIELDS, COUNT_OF(PROJECT_FIELDS))) return false;
+    return napi_set_element(env, plain, index, copy) == napi_ok;
+}
+
+/* `options` as a plain object holding only declared fields, ready for JSON.stringify. */
+static bool plain_options(napi_env env, napi_value options, napi_value *out) {
+    napi_value projects, plain_projects;
+    bool is_array = false;
+    uint32_t count = 0;
+    if (napi_create_object(env, out) != napi_ok) return false;
+    if (!copy_properties(env, options, *out, OPTION_FIELDS, COUNT_OF(OPTION_FIELDS))) return false;
+    if (napi_get_named_property(env, *out, "projects", &projects) != napi_ok) return false;
+    if (napi_is_array(env, projects, &is_array) != napi_ok) return false;
+    if (!is_array) return true;
+    if (napi_get_array_length(env, projects, &count) != napi_ok) return false;
+    if (napi_create_array_with_length(env, count, &plain_projects) != napi_ok) return false;
+    for (uint32_t i = 0; i < count; i++) {
+        napi_handle_scope scope;
+        if (napi_open_handle_scope(env, &scope) != napi_ok) return false;
+        bool ok = plain_project(env, projects, plain_projects, i);
+        napi_close_handle_scope(env, scope);
+        if (!ok) return false;
+    }
+    return napi_set_named_property(env, *out, "projects", plain_projects) == napi_ok;
 }
 
 static void throw_blood_error(napi_env env, const DominoFfiBuf *buf, int32_t trap_code, const char *fallback) {
@@ -267,7 +345,7 @@ static napi_value napi_discover_projects(napi_env env, napi_callback_info info) 
     }
 
     napi_value result = NULL;
-    bool ok = json_parse_value(env, out.data ? out.data : "[]", out.len, &result);
+    bool ok = json_parse_value(env, out.data ? out.data : "[]", out.data ? out.len : 2, &result);
     free(out.data);
     return ok ? result : NULL;
 }
@@ -296,7 +374,13 @@ static napi_value napi_find_affected(napi_env env, napi_callback_info info) {
 
     char *opts_json = NULL;
     size_t opts_len = 0;
-    if (!json_stringify_value(env, argv[0], &opts_json, &opts_len)) {
+    napi_value options;
+    if (!plain_options(env, argv[0], &options) || !json_stringify_value(env, options, &opts_json, &opts_len)) {
+        /* An exception from a getter is already pending and is what the caller should see. */
+        bool pending = false;
+        if (napi_is_exception_pending(env, &pending) == napi_ok && !pending) {
+            napi_throw_type_error(env, NULL, "Failed to read options");
+        }
         return NULL;
     }
 
@@ -317,7 +401,8 @@ static napi_value napi_find_affected(napi_env env, napi_callback_info info) {
     }
 
     napi_value result = NULL;
-    bool ok = json_parse_value(env, out.data ? out.data : "{\"affectedProjects\":[]}", out.len, &result);
+    const char *json = out.data ? out.data : "{\"affectedProjects\":[]}";
+    bool ok = json_parse_value(env, json, out.data ? out.len : strlen(json), &result);
     free(out.data);
     return ok ? result : NULL;
 }
@@ -325,6 +410,8 @@ static napi_value napi_find_affected(napi_env env, napi_callback_info info) {
 NAPI_MODULE_INIT() {
     napi_value fn_discover = NULL;
     napi_value fn_affected = NULL;
+
+    pin_module();
 
     if (napi_create_function(env, "discoverProjects", NAPI_AUTO_LENGTH, napi_discover_projects, NULL, &fn_discover) != napi_ok) {
         return NULL;

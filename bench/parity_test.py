@@ -4,7 +4,12 @@ End-to-end Rust-vs-Blood parity test harness for domino.
 Runs both binaries side-by-side across 46 real git monorepo scenarios and
 asserts identical exit codes, identical affected-project JSON arrays, and
 deep JSON equality on the HTML report `#domino-meta` payload.
+
+Without `--rust` only the expected values written in this file are checked. CI runs it
+that way on the released binaries.
 """
+
+from __future__ import annotations
 
 import argparse
 import json
@@ -43,7 +48,8 @@ def init_repo(root: Path, files: dict[str, str]):
     git(root, "init")
     git(root, "config", "user.email", "test@example.com")
     git(root, "config", "user.name", "Test User")
-    git(root, "branch", "-M", "main")
+    # Before Git 2.30, `branch -M` fails in a repository without commits.
+    git(root, "symbolic-ref", "HEAD", "refs/heads/main")
     git(root, "add", ".")
     git(root, "commit", "-m", "Initial commit")
 
@@ -68,51 +74,58 @@ def run_bin(binary: Path, cwd: Path, args: list[str]) -> subprocess.CompletedPro
 
 
 def make_checker(rust_bin: Path | None, blood_bin: Path):
-    def assert_parity(name: str, cwd: Path, args: list[str], expect_projects: list[str] | None = None, expect_nonzero: bool = False):
+    def assert_parity(
+        name: str,
+        cwd: Path,
+        args: list[str],
+        expect_projects: list[str] | None = None,
+        expect_exit: int = 0,
+        expect_stdout: str | None = None,
+        expect_stderr: str | None = None,
+    ):
         global passed, failed
         b = run_bin(blood_bin, cwd, args)
         r = run_bin(rust_bin, cwd, args) if rust_bin else None
 
-        if expect_nonzero:
-            ok = b.returncode != 0 and (r is None or r.returncode != 0)
-            if ok:
-                passed += 1
-                print(f"  [PASS] {name}")
-            else:
-                failed += 1
-                msg = f"  [FAIL] {name}: expected non-zero, blood={b.returncode}, rust={r.returncode if r else 'n/a'}"
-                print(msg)
-                failures.append(msg)
-            return
-
-        if b.returncode != 0 or (r is not None and r.returncode != b.returncode):
+        def fail(reason: str):
+            global failed
             failed += 1
-            msg = f"  [FAIL] {name}: exit code blood={b.returncode} rust={r.returncode if r else 'n/a'}\n    blood stderr: {b.stderr.strip()}"
+            msg = f"  [FAIL] {name}: {reason}"
             print(msg)
             failures.append(msg)
+
+        # An exact code: a crash (negative here, 128+n through a shell) is never an expected failure.
+        if b.returncode != expect_exit or (r is not None and r.returncode != expect_exit):
+            fail(
+                f"exit code blood={b.returncode} rust={r.returncode if r else 'n/a'}, expected {expect_exit}\n"
+                f"    blood stderr: {b.stderr.strip()}"
+            )
             return
+        # The pattern has to match all of stdout, but only somewhere in stderr.
+        for who, res in (("blood", b), ("rust", r)):
+            if res is None:
+                continue
+            if expect_stdout is not None and not re.fullmatch(expect_stdout, res.stdout):
+                fail(f"{who} stdout {res.stdout!r} does not match {expect_stdout!r}")
+                return
+            if expect_stderr is not None and not re.search(expect_stderr, res.stderr):
+                fail(f"{who} stderr {res.stderr!r} does not match {expect_stderr!r}")
+                return
 
         if "--json" in args:
             bj = sorted(json.loads(b.stdout))
             if r is not None:
                 rj = sorted(json.loads(r.stdout))
                 if rj != bj:
-                    failed += 1
-                    msg = f"  [FAIL] {name}: JSON mismatch rust={rj} blood={bj}"
-                    print(msg)
-                    failures.append(msg)
+                    fail(f"JSON mismatch rust={rj} blood={bj}")
                     return
             if expect_projects is not None and bj != sorted(expect_projects):
-                failed += 1
-                msg = f"  [FAIL] {name}: got {bj}, expected {sorted(expect_projects)}"
-                print(msg)
-                failures.append(msg)
+                fail(f"got {bj}, expected {sorted(expect_projects)}")
                 return
-            passed += 1
             print(f"  [PASS] {name} -> {bj}")
         else:
-            passed += 1
             print(f"  [PASS] {name} (rc={b.returncode})")
+        passed += 1
 
     return assert_parity
 
@@ -207,8 +220,8 @@ def run_all_tests(rust_bin: Path | None, blood_bin: Path):
         init_repo(r1, BASE_MONOREPO)
         assert_parity("no-changes", r1, ["affected", "--base", "main", "--json"], [])
         assert_parity("all-flag", r1, ["affected", "--all", "--json"], ["proj1", "proj2", "proj3"])
-        assert_parity("version-flag", r1, ["--version"])
-        assert_parity("invalid-lockfile-strategy", r1, ["affected", "--lockfile-strategy", "bogus"], expect_nonzero=True)
+        assert_parity("version-flag", r1, ["--version"], expect_stdout=r"domino \d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?\n")
+        assert_parity("invalid-lockfile-strategy", r1, ["affected", "--lockfile-strategy", "bogus"], expect_exit=2, expect_stderr="bogus")
 
         git(r1, "checkout", "-b", "t-unused")
         commit_changes(r1, {"proj1/index.ts": BASE_MONOREPO["proj1/index.ts"].replace("'unusedFn'", "'unusedFn-mod'")})

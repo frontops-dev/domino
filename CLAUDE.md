@@ -223,9 +223,9 @@ symbols or imports, which silently under-reports affected projects.
 - Speculative parses (arrow functions, generic arrows, type arguments, function types, `infer`
   constraints) must record failures in `spec_failures` (`is_known_failure` / `record_failure`).
   Without that, nested input is exponential.
-- Recursion is capped by `MAX_PARSE_DEPTH` (256). Past it the parser gives up on that part of the
-  file **without any warning**, so results degrade silently. New recursive paths must pass `depth`
-  and check `too_deep`.
+- Recursion is capped by `MAX_PARSE_DEPTH` (256). Past it `skip_deep` skips that part by tokens and
+  records every identifier in it as a reference, so results err towards too many projects. New
+  recursive paths must pass `depth`, check `too_deep` and then call `skip_deep`, never just return.
 
 ### Node-API Shim
 

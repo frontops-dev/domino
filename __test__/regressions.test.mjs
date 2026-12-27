@@ -951,12 +951,16 @@ const LIB = `export enum Events { Login = 'a' }
 export interface Opts { a: 1 }
 export const helper = () => 1;
 export const Widget = () => null;
+export const Über = () => null;
+export const declare = (...a: any[]) => 1;
 `
 const LIB_CHANGE = {
   'libs/ui/src/index.ts': `export enum Events { Login = 'b' }
 export interface Opts { a: 2 }
 export const helper = () => 2;
 export const Widget = () => 3;
+export const Über = () => 3;
+export const declare = (...a: any[]) => 2;
 `,
 }
 
@@ -1064,6 +1068,239 @@ const SYMBOL_CASES = [
 
 for (const [name, source, options, expected = BOTH] of SYMBOL_CASES) {
   test(name, () => assertAffected(symbolWorkspace(source, options), LIB_CHANGE, expected))
+}
+
+const HELPER = "import { helper } from '@r/ui';\n"
+const OPTS = "import { Opts } from '@r/ui';\n"
+const EVENTS = "import { Events } from '@r/ui';\n"
+const C = 'declare const c: any;\n'
+const F = 'declare const f: any;\n'
+/** A project importing `name` from the app file. */
+const consumer = (name) =>
+  name === 'default'
+    ? "import probe from '@r/app';\nexport const z = probe;\n"
+    : `import { ${name} } from '@r/app';\nexport type Z = typeof ${name};\nexport const z = ${name};\n`
+const PROBE = 'export const probe = () => helper();\n'
+
+const nested = (depth, inner, wrap) => {
+  let out = inner
+  for (let i = 0; i < depth; i++) out = wrap(out)
+  return out
+}
+
+/** [name, source, name that `second` imports from the app file (optional), extension, expected]. */
+const SYNTAX_CASES = [
+  // new.target
+  [
+    'new.target.name in a template literal',
+    `${HELPER}export abstract class A {\n  constructor() {\n    if (new.target === A) throw new Error(\`\${new.target.name} is abstract\`);\n  }\n}\n${PROBE}`,
+    'probe',
+  ],
+  [
+    'new.target.name as a left operand',
+    `${HELPER}export function probe(this: any) {\n  return new.target.name + helper();\n}\n`,
+    'probe',
+  ],
+  ['new new in a template literal', `${HELPER}${C}export const s = \`\${new new c()()} b\`;\n${PROBE}`, 'probe'],
+
+  // Type arguments without a call
+  [
+    'instantiation expression before export default',
+    `${HELPER}${C}export const ctx = c<string>\nexport default () => helper()\n`,
+    'default',
+  ],
+  [
+    'new without parentheses before export default',
+    `${HELPER}const cache = new Set<string>\nexport default function () { return helper() }\n`,
+    'default',
+  ],
+  [
+    'new without parentheses before an import',
+    `const cache = new Set<string>\n${HELPER}export const probe = helper()\n`,
+    'probe',
+  ],
+  [
+    'new without parentheses before a renaming export',
+    `${HELPER}const p = () => helper()\nconst cache = new Set<string>\nexport { p as probe }\n`,
+    'probe',
+  ],
+  [
+    'new without parentheses before export *',
+    "const cache = new Set<string>\nexport * from '@r/ui'\n",
+    'helper',
+    'ts',
+    ['second', 'ui'],
+  ],
+  [
+    'new without parentheses in a class field before a static block',
+    `${HELPER}export class A {\n  seen = new Set<string>\n  static { helper() }\n}\n`,
+  ],
+  [
+    'new without parentheses in a class field before a decorator',
+    `${HELPER}export class A {\n  seen = new Set<string>\n  @helper() b\n}\n`,
+  ],
+
+  // Arrow function or parenthesised value in a conditional
+  ...['c && (helper)', '!(helper)', 'c ?? (helper)', 'c + (helper)', 'c.d = (helper)', 'c && ({ helper })'].map(
+    (branch) => [
+      `parenthesised value inside a true branch: ${branch}`,
+      `${HELPER}${C}export const f = c ? ${branch} : x => x;\n`,
+    ],
+  ),
+  ['parenthesised value as a true branch', `${HELPER}${C}export const f = c ? (helper) : x => x;\n`],
+  ['parenthesised values as nested true branches', `${HELPER}${C}export const f = c ? c ? (c) : (helper) : x => x;\n`],
+
+  // A block-bodied arrow function ends its expression
+  [
+    'arrow field without a semicolon before a computed method',
+    `${HELPER}${C}export class A {\n  a = () => { }\n  [c]() { return helper() }\n}\n`,
+  ],
+  [
+    'arrow field without a semicolon before a generator',
+    `${HELPER}export class A {\n  a = () => { }\n  *g() { yield helper() }\n}\n`,
+  ],
+
+  // `declare` as a name
+  ['an imported function named declare, called', "import { declare } from '@r/ui';\ndeclare('x');\n"],
+  ['an imported function named declare, as a tag', "import { declare } from '@r/ui';\ndeclare`x`;\n"],
+
+  [
+    'decorator with arguments after export default',
+    `${HELPER}${C}export default @c({ a: helper }) class A {}\n`,
+    'default',
+  ],
+
+  // `<<` that opens type arguments
+  ['<< in a type alias', `${OPTS}export type probe = Array<<X>(x: X) => Opts>;\n`, 'probe'],
+  ['<< in a variable annotation', `${OPTS}export let probe: Array<<X>(x: X) => Opts>;\n`, 'probe'],
+  ['<< in a parameter', `${OPTS}export function probe(a: Array<<X>(x: X) => Opts>): void {}\n`, 'probe'],
+  ['<< in a call', `${OPTS}${C}export const probe = c<<X>(x: X) => Opts>(1);\n`, 'probe'],
+
+  // JSX names
+  [
+    'attribute name with a digit after the dash, trailing backslash',
+    `${HELPER}export const probe = <a data-1="C:\\" title={helper()} />;\n`,
+    'probe',
+    'tsx',
+  ],
+  [
+    'attribute name with a digit after the dash, multiline value',
+    `${HELPER}export const probe = <a data-2xl="it's\n  flex" title={helper()} />;\n`,
+    'probe',
+    'tsx',
+  ],
+  [
+    'component name that starts with a non-ASCII letter',
+    "import { \u00dcber } from '@r/ui';\nexport const P = () => <\u00dcber />;\n",
+    undefined,
+    'tsx',
+  ],
+
+  // Unicode escapes in identifiers
+  [
+    'unicode escape in an identifier inside a template',
+    `${HELPER}const abc = 1;\nconst s = \`\${a\\u0062c} it\`;\n${PROBE}`,
+    'probe',
+  ],
+  [
+    'unicode escape in an import specifier',
+    "import { \\u0068elper as h } from '@r/ui';\nexport const probe = h();\n",
+    'probe',
+  ],
+
+  [
+    'a type named infer in implements',
+    "import { Opts as infer } from '@r/ui';\nexport class A implements infer { a: any }\n",
+  ],
+
+  // Nesting below the parser's depth limit
+  ['30 nested callbacks', `${HELPER}${F}f(${nested(30, 'helper()', (s) => `() => { f(${s}); }`)});\n`],
+  [
+    '40 nested callbacks around a template, a regex and a namespace member',
+    `import * as ui from '@r/ui';\n${F}f(${nested(40, "f(/[)'}]/, `it's ${f(1)}`, ui.helper())", (s) => `(a: Map<string, number>) => { f(${s}); }`)});\nexport const probe = () => ui.helper();\n`,
+    'probe',
+  ],
+  ['60 nested if statements', `${HELPER}${F}${nested(60, 'helper();', (s) => `if (f) { ${s} }`)}\n`],
+  [
+    '20 nested JSX map calls',
+    `${WIDGET}${F}export const probe = () => ${nested(20, "<p>don't<Widget /></p>", (s) => `<a>{f.map((x: any) => (${s}))}</a>`)};\n`,
+    'probe',
+    'tsx',
+  ],
+
+  // JSX attributes
+  [
+    'attribute callback whose body has two arrow functions',
+    `${HELPER}${F}export const probe = () => <a b={f(() => { helper(); }, () => f)} />;\n`,
+    'probe',
+    'tsx',
+  ],
+  [
+    'generic component with a multiline attribute',
+    `${WIDGET}declare const Table: any;\nexport const probe = () => (\n  <Table<string, number> className="it's\n    flex">\n    <Widget />\n  </Table>\n);\n`,
+    'probe',
+    'tsx',
+  ],
+
+  // Computed keys in types
+  ...[
+    ['optional property', 'interface M { [Events.Login]?: string }'],
+    ['readonly property', 'interface M { readonly [Events.Login]: string }'],
+    ['method', 'interface M { [Events.Login](): void }'],
+    ['getter', 'interface M { get [Events.Login](): string }'],
+    ['setter', 'interface M { set [Events.Login](v: string) }'],
+    ['type literal in a union', "type M = 'a' | { [Events.Login]?: string }"],
+  ].map(([name, declaration]) => [`computed key: ${name}`, `${EVENTS}export ${declaration}\n`]),
+
+  ['abstract new in a union', `${OPTS}export type probe = string | (abstract new (o: Opts) => object);\n`, 'probe'],
+  [
+    'abstract new in a conditional type',
+    `${OPTS}export type probe<T> = T extends abstract new (...a: infer P) => any ? P : Opts;\n`,
+    'probe',
+  ],
+
+  // Comments and line ends
+  [
+    'block comment that ends right before the newline before an arrow',
+    `${HELPER}export const probe = (\n  x: any /* a */,\n) /* b */ => {\n  return helper();\n};\n`,
+    'probe',
+  ],
+  ['line comment ended by U+2028', `${HELPER}const a = 1; // it's\u2028${PROBE}`, 'probe'],
+  [
+    'line continuation in a module specifier',
+    "import { helper } from '@r/u\\\ni';\nexport const probe = helper();\n",
+    'probe',
+  ],
+]
+
+for (const [name, source, probe, ext = 'ts', expected = probe ? ALL : BOTH] of SYNTAX_CASES) {
+  test(`syntax: ${name}`, () => {
+    assertAffected(symbolWorkspace(source, { ext, second: probe && consumer(probe) }), LIB_CHANGE, expected)
+  })
+}
+
+// The changed line (`OLD`) is in the app file itself.
+for (const [name, source, probe = 'probe'] of [
+  ['line after new without parentheses', 'export const other = new Set<Date>\nexport const probe = OLD\n'],
+  [
+    'default export after new without parentheses',
+    'const s = new Set<Date>\nexport default {\n  a: OLD\n}\n',
+    'default',
+  ],
+  ['decorator arguments after export default', `${C}export default @c({\n  a: OLD,\n})\nclass A {}\n`, 'default'],
+  [
+    'field after a generator that follows an arrow field',
+    'class P {\n  a = () => {}\n  *g() {\n    return 1\n  }\n  z = OLD\n}\nexport { P as probe }\n',
+  ],
+  ['using declaration', `${F}using p = f(OLD);\nexport const probe = () => p;\n`],
+]) {
+  test(`changed line: ${name}`, () => {
+    assertAffected(
+      symbolWorkspace(source.replace('OLD', '1'), { ext: 'ts', second: consumer(probe) }),
+      { 'apps/app/src/main.ts': source.replace('OLD', '2') },
+      ['app', 'second'],
+    )
+  })
 }
 
 test('asset reference after an apostrophe inside a string', () => {

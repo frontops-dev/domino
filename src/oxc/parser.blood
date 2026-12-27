@@ -1,6 +1,10 @@
 namespace domino.oxc
 
 priv const MAX_PARSE_DEPTH: u64 = 256u64
+// Kept free below an expression or a type, so that the strict parsers of arrow and function type
+// parameters fail because of the syntax and not because of the limit.
+priv const EXPR_HEADROOM: u64 = 16u64
+priv const TYPE_HEADROOM: u64 = 4u64
 
 // Kinds of speculative parse remembered by `Parser.spec_failures`.
 priv const SPEC_ARROW: u64 = 0u64
@@ -10,15 +14,41 @@ priv const SPEC_FN_TYPE: u64 = 3u64
 priv const SPEC_INFER_CONSTRAINT: u64 = 4u64
 priv const SPEC_KINDS: u64 = 8u64
 
+// What `Parser.skip_deep` skips: the `{` or `[` group or the JSX element that starts here, an
+// expression or statement, an expression up to a comma, or a type.
+priv const SKIP_GROUP: u64 = 0u64
+priv const SKIP_JSX: u64 = 1u64
+priv const SKIP_SEQUENCE: u64 = 2u64
+priv const SKIP_ITEM: u64 = 3u64
+priv const SKIP_TYPE: u64 = 4u64
+
+// What is open around the current token during `Parser.skip_deep`.
+priv const OPEN_NONE: u64 = 0u64
+priv const OPEN_BRACKET: u64 = 1u64
+priv const OPEN_CONDITION: u64 = 2u64
+priv const OPEN_TEMPLATE: u64 = 3u64
+priv const OPEN_ANGLE: u64 = 4u64
+priv const OPEN_JSX_TAG: u64 = 5u64
+priv const OPEN_JSX_CHILDREN: u64 = 6u64
+
 @derive(Copy, Eq)
 priv struct ExprInfo {
     priv is_ident: bool
+    priv is_arrow: bool
     priv ident_start: u32
     priv ident_len: u32
 }
 
 priv fn expr_none() -> ExprInfo {
-    ExprInfo { is_ident: false, ident_start: 0u32, ident_len: 0u32 }
+    ExprInfo { is_ident: false, is_arrow: false, ident_start: 0u32, ident_len: 0u32 }
+}
+
+priv fn expr_arrow() -> ExprInfo {
+    ExprInfo { is_ident: false, is_arrow: true, ident_start: 0u32, ident_len: 0u32 }
+}
+
+priv fn expr_ident(tok: Token) -> ExprInfo {
+    ExprInfo { is_ident: true, is_arrow: false, ident_start: tok.start, ident_len: tok.end - tok.start }
 }
 
 priv fn empty_span() -> Span {
@@ -38,6 +68,8 @@ priv struct ParserCheckpoint {
     priv dynamic_count: u64
     priv cur_scope: u32
     priv last_end: u32
+    priv true_branch_start: u32
+    priv expr_start: u32
 }
 
 priv struct Parser {
@@ -64,6 +96,8 @@ priv struct Parser {
     priv depth_hits: u64
     /// Start of the innermost `c ? <here>` branch, where `(x) : y => z` is ambiguous.
     priv true_branch_start: u32
+    /// Start of the innermost assignment expression, the only place where `(` can open an arrow function.
+    priv expr_start: u32
 }
 
 /// Parse a TypeScript/TSX/JavaScript/JSX source file (strips leading UTF-8 BOM).
@@ -113,6 +147,7 @@ priv fn parse_source_detached(source: str, is_ts: bool, is_jsx: bool) -> ParsedF
         spec_failures: Map.new(),
         depth_hits: 0u64,
         true_branch_start: std.u32.MAX,
+        expr_start: std.u32.MAX,
     }
     p.parse_program()
     ParsedFile {
@@ -218,6 +253,285 @@ priv fn Parser.at_type_key_binding(mut p: Parser) -> bool {
     is_binding
 }
 
+/// Whether type arguments start here, first splitting `<<` in `Array<<T>(x: T) => T>`.
+priv fn Parser.at_type_args(mut p: Parser) -> bool {
+    p.lex.relex_lt()
+    p.lex.cur.kind is .Lt
+}
+
+/// Whether `f<T>` before the current token has type arguments rather than two comparisons.
+/// Same rule as TypeScript's `canFollowTypeArgumentsInExpression`.
+priv fn Parser.can_follow_type_args(p: Parser) -> bool {
+    let k: TokenKind = p.lex.cur.kind
+    if k is .LParen || (k is .NoSubTemplate) || (k is .TemplateHead) { return true }
+    if k is .Lt || (k is .Gt) || (k is .GtGt) || (k is .GtGtGt) || (k is .GtEq) || (k is .Plus) || (k is .Minus) {
+        return false
+    }
+    if p.lex.cur.had_newline_before || binop_prec(k) > 0u64 { return true }
+    if p.is_contextual("as") || p.is_contextual("satisfies") { return true }
+    // Otherwise anything that cannot start an expression
+    match k {
+        .Ident | .PrivateIdent | .StrLit | .NumLit | .RegexLit | .LBracket | .LBrace
+        | .Bang | .Tilde | .PlusPlus | .MinusMinus | .KwFunction | .KwClass | .KwNew | .KwImport
+        | .KwThis | .KwSuper | .KwTrue | .KwFalse | .KwNull | .KwTypeof | .KwVoid | .KwDelete
+        | .KwAwait | .KwYield | .KwLet | .KwStatic => false
+        _ => true
+    }
+}
+
+/// Whether `declare` before the current token is a modifier, not a name as in `declare('x')`.
+priv fn Parser.at_declare_body(p: Parser) -> bool {
+    if p.lex.cur.had_newline_before { return false }
+    let k: TokenKind = p.lex.cur.kind
+    (k is .KwFunction) || (k is .KwClass) || (k is .KwConst) || (k is .KwLet) || (k is .KwVar)
+        || p.is_contextual("abstract") || p.is_contextual("interface") || p.is_contextual("type")
+        || p.is_contextual("enum") || p.is_contextual("namespace") || p.is_contextual("module")
+        || p.is_contextual("global") || p.is_contextual("async")
+}
+
+/// Skip what is nested below `MAX_PARSE_DEPTH` by tokens and without recursion, recording every
+/// identifier but property names as a reference: too many affected projects rather than too few.
+/// Stops at the bracket or `;` that ends `what`, so the parse continues in sync.
+priv fn Parser.skip_deep(mut p: Parser, what: u64) {
+    let cp = p.checkpoint()
+    if p.try_skip_deep(what, p.is_jsx) || !p.is_jsx { return }
+    // Unbalanced: a `<` was taken for JSX by mistake
+    p.rollback(cp)
+    let _ = p.try_skip_deep(what, false)
+}
+
+/// Returns `false` when something is still open at the end of the file.
+priv fn Parser.try_skip_deep(mut p: Parser, what: u64, allow_jsx: bool) -> bool {
+    let stack: Vec<u64> = []
+    let prev: TokenKind = TokenKind.Semi
+    let obj: ExprInfo = expr_none()
+    // Unmatched `<` of an expression, which may enclose types: `f<A, B>(x)` or `<T,>(x: T) => x`
+    let angles: u64 = 0u64
+    // Between `implements` and the class body, where a comma ends nothing
+    let in_implements: bool = false
+    if what == SKIP_JSX && allow_jsx {
+        stack.push(OPEN_JSX_TAG)
+        p.bump()
+    }
+    while !(p.lex.cur.kind is .Eof) {
+        let n_open: u64 = stack.len()
+        let top: u64 = if n_open == 0u64 { OPEN_NONE } else { stack[n_open - 1u64] }
+        let closes: bool = false
+
+        if top == OPEN_JSX_CHILDREN {
+            if p.lex.cur.kind is .LBrace {
+                stack.push(OPEN_BRACKET)
+                prev = TokenKind.LBrace
+                p.bump()
+                continue
+            }
+            if !(p.lex.cur.kind is .Lt) { return false }
+            p.bump()
+            if !(p.lex.cur.kind is .Slash) {
+                stack.push(OPEN_JSX_TAG)
+                prev = TokenKind.Lt
+                continue
+            }
+            while !p.at_jsx_gt() && !(p.lex.cur.kind is .Eof) { p.bump() }
+            closes = true
+        } else if top == OPEN_JSX_TAG {
+            if p.at_jsx_gt() {
+                let tag: u64 = n_open - 1u64
+                stack[tag] = OPEN_JSX_CHILDREN
+                p.last_end = p.lex.cur.end
+                p.lex.scan_jsx_text()
+                continue
+            }
+            if p.lex.cur.kind is .Slash {
+                p.bump()
+                if !p.at_jsx_gt() { continue }
+                closes = true
+            } else if p.lex.cur.kind is .StrLit {
+                p.lex.relex_jsx_string()
+            }
+        } else if top == OPEN_ANGLE || what == SKIP_TYPE {
+            p.lex.relex_lt()
+            if top == OPEN_ANGLE { p.lex.relex_jsx_gt() }
+        }
+
+        let k: TokenKind = p.lex.cur.kind
+        if !closes && (k is .RParen || (k is .RBracket) || (k is .RBrace)) {
+            if top == OPEN_NONE { return true }
+            if top == OPEN_JSX_TAG { return false }
+            if top == OPEN_ANGLE {
+                let _ = try { stack.pop()?; true } catch { NotFound { .. } => break }
+                continue
+            }
+            if top == OPEN_TEMPLATE {
+                if k is .RBrace {
+                    p.lex.relex_template_continuation()
+                    if p.lex.cur.kind is .TemplateTail {
+                        let _ = try { stack.pop()?; true } catch { NotFound { .. } => break }
+                    }
+                }
+                prev = p.lex.cur.kind
+                p.bump()
+                continue
+            }
+            closes = true
+        }
+        if closes {
+            let _ = try { stack.pop()?; true } catch { NotFound { .. } => break }
+            let n_left: u64 = stack.len()
+            // After `if (...)` a `/` starts a regex
+            if top == OPEN_CONDITION {
+                prev = TokenKind.Semi
+            } else if k is .RBrace {
+                prev = k
+            } else {
+                prev = TokenKind.RParen
+            }
+            obj = expr_none()
+            if n_left > 0u64 && stack[n_left - 1u64] == OPEN_JSX_CHILDREN {
+                p.last_end = p.lex.cur.end
+                p.lex.scan_jsx_text()
+            } else {
+                p.bump()
+            }
+            if n_left == 0u64 && (what == SKIP_GROUP || what == SKIP_JSX) { return true }
+            continue
+        }
+        let is_gt: bool = (k is .Gt) || (k is .GtGt) || (k is .GtGtGt) || (k is .GtEq)
+        if top == OPEN_ANGLE && is_gt {
+            let _ = try { stack.pop()?; true } catch { NotFound { .. } => break }
+            let _ = p.split_gt()
+            prev = TokenKind.RParen
+            continue
+        }
+
+        let after_operand: bool = ends_operand(prev)
+        let after_dot: bool = (prev is .Dot) || (prev is .QuestionDot)
+        let is_name: bool = p.lex.is_ident_like()
+        let had_angles: bool = angles > 0u64
+        if top == OPEN_NONE {
+            if k is .Semi || ((k is .Comma) && what != SKIP_SEQUENCE && angles == 0u64 && !in_implements) { return true }
+            if what == SKIP_TYPE && (is_gt || (k is .Eq) || ((k is .LBrace) && after_operand)) { return true }
+            // A name on a new line after a complete operand starts another statement or member
+            if p.lex.cur.had_newline_before && (after_operand || (prev is .RBrace)) && is_name
+                && !(k is .KwIn) && !(k is .KwInstanceof) && !(k is .KwExtends)
+            {
+                return true
+            }
+            if p.is_contextual("implements") {
+                in_implements = true
+            } else if k is .LBrace {
+                in_implements = false
+            }
+            if is_gt {
+                let closed: u64 = if k is .GtGtGt { 3u64 } else if k is .GtGt { 2u64 } else { 1u64 }
+                let left: u64 = if angles > closed { angles - closed } else { 0u64 }
+                angles = left
+            }
+        }
+        let closes_angle: bool = is_gt && had_angles && angles == 0u64
+
+        if k is .KwImport && !after_dot {
+            prev = k
+            obj = expr_none()
+            p.bump()
+            if p.lex.cur.kind is .LParen {
+                stack.push(OPEN_BRACKET)
+                prev = TokenKind.LParen
+                p.bump()
+                if p.lex.cur.kind is .StrLit { p.record_dynamic_import() }
+            }
+            continue
+        }
+        if is_name && after_dot {
+            if obj.is_ident { p.record_member(obj.ident_start, obj.ident_len, p.lex.cur) }
+            obj = expr_none()
+            prev = TokenKind.Ident
+            p.bump()
+            continue
+        }
+        if k is .Ident {
+            p.record_ref(p.lex.cur)
+            obj = expr_ident(p.lex.cur)
+        } else if !(k is .Dot) && !(k is .QuestionDot) {
+            obj = expr_none()
+        }
+
+        if k is .LParen || (k is .LBracket) || (k is .LBrace) {
+            let is_condition: bool = (k is .LParen)
+                && (prev is .KwIf || (prev is .KwWhile) || (prev is .KwFor) || (prev is .KwWith))
+            let bracket: u64 = if is_condition { OPEN_CONDITION } else { OPEN_BRACKET }
+            stack.push(bracket)
+        } else if k is .TemplateHead {
+            stack.push(OPEN_TEMPLATE)
+        } else if k is .Lt {
+            if top == OPEN_ANGLE || (top == OPEN_NONE && what == SKIP_TYPE)
+                || (top == OPEN_JSX_TAG && !(prev is .Eq))
+            {
+                stack.push(OPEN_ANGLE)
+            } else if top == OPEN_JSX_TAG || (allow_jsx && what != SKIP_TYPE && !after_operand
+                && !(prev is .RBrace) && p.at_jsx_element())
+            {
+                stack.push(OPEN_JSX_TAG)
+            } else if top == OPEN_NONE && p.is_ts {
+                angles += 1u64
+            }
+        } else if !after_operand && (k is .Slash || ((k is .AssignOp) && p.lex.src.byte(p.lex.cur.start.to_u64()) == 47u8)) {
+            p.lex.relex_regex()
+        }
+        if closes_angle || ((k is .KwConst) && after_operand) {
+            // `f<T>` and `x as const` are operands
+            prev = TokenKind.RParen
+        } else if !((k is .Bang) && after_operand) {
+            // and so is `x!`
+            prev = p.lex.cur.kind
+        }
+        p.bump()
+        if what == SKIP_JSX && stack.is_empty() { return true }
+    }
+    stack.is_empty()
+}
+
+/// Whether an operand can end with this token, so that `/` or `<` after it is an operator.
+priv fn ends_operand(k: TokenKind) -> bool {
+    match k {
+        .Ident | .PrivateIdent | .StrLit | .NumLit | .RegexLit | .NoSubTemplate | .TemplateTail
+        | .KwThis | .KwSuper | .KwTrue | .KwFalse | .KwNull | .RParen | .RBracket
+        | .PlusPlus | .MinusMinus => true
+        _ => false
+    }
+}
+
+/// Whether `<` in operand position of a JSX file starts an element, not type parameters as in
+/// `<T,>(x: T) => ...` or `<T>(x: T) => ...`.
+priv fn Parser.at_jsx_element(mut p: Parser) -> bool {
+    if !p.is_ts { return true }
+    if p.at_jsx_generic_arrow() { return false }
+    let st = p.lex.save()
+    let is_fn: bool = false
+    p.lex.advance()
+    if p.lex.is_ident_like() {
+        p.lex.advance()
+        if p.lex.cur.kind is .Gt {
+            p.lex.advance()
+            if p.lex.cur.kind is .LParen {
+                let parens: u64 = 0u64
+                while !(p.lex.cur.kind is .Eof) {
+                    if p.lex.cur.kind is .LParen {
+                        parens += 1u64
+                    } else if p.lex.cur.kind is .RParen {
+                        parens -= 1u64
+                    }
+                    p.lex.advance()
+                    if parens == 0u64 { break }
+                }
+                is_fn = (p.lex.cur.kind is .Arrow) || (p.lex.cur.kind is .Colon)
+            }
+        }
+    }
+    p.lex.restore(st)
+    !is_fn
+}
+
 priv fn Parser.split_gt(mut p: Parser) -> bool {
     let gt_end: u32 = p.lex.cur.start + 1u32
     if p.lex.split_gt() {
@@ -240,6 +554,8 @@ priv fn Parser.checkpoint(p: Parser) -> ParserCheckpoint {
         dynamic_count: p.dynamic_count,
         cur_scope: p.cur_scope,
         last_end: p.last_end,
+        true_branch_start: p.true_branch_start,
+        expr_start: p.expr_start,
     }
 }
 
@@ -269,6 +585,8 @@ priv fn Parser.rollback(mut p: Parser, cp: ParserCheckpoint) {
     p.dynamic_count = cp.dynamic_count
     p.cur_scope = cp.cur_scope
     p.last_end = cp.last_end
+    p.true_branch_start = cp.true_branch_start
+    p.expr_start = cp.expr_start
 }
 
 priv fn Parser.push_named_symbol(mut p: Parser, start: u32, end: u32, name: Span, children: [Span]) {
@@ -588,7 +906,7 @@ priv fn Parser.parse_top_level_item(mut p: Parser) {
             if p.is_ts && p.is_contextual("declare") {
                 let st = p.lex.save()
                 p.bump()
-                if !p.lex.cur.had_newline_before {
+                if p.at_declare_body() {
                     p.parse_declare_body(item_start, item_start, dec_spans.view_of(), false)
                     return
                 }
@@ -907,6 +1225,9 @@ priv fn Parser.parse_export_decl(mut p: Parser, item_start: u32, pre_decs: [Span
     if p.lex.cur.kind is .KwDefault {
         p.bump()
         let inner_start: u32 = p.lex.cur.start
+        // `export default @Dec class Foo {}`
+        let post_decs: Vec<Span> = p.parse_decorators(0u64)
+        let eff_decs: [Span] = if !post_decs.is_empty() { post_decs.view_of() } else { pre_decs }
         if p.lex.cur.kind is .KwFunction {
             let (_, _) = p.parse_function_decl(inner_start, false, true, 0u64)
         } else if p.is_contextual("async") {
@@ -920,12 +1241,12 @@ priv fn Parser.parse_export_decl(mut p: Parser, item_start: u32, pre_decs: [Span
                 p.eat_semi()
             }
         } else if p.lex.cur.kind is .KwClass {
-            let (_, _) = p.parse_class_decl(inner_start, pre_decs, true, 0u64)
+            let (_, _) = p.parse_class_decl(inner_start, eff_decs, true, 0u64)
         } else if p.is_ts && p.is_contextual("abstract") {
             let st = p.lex.save()
             p.bump()
             if (p.lex.cur.kind is .KwClass) && !p.lex.cur.had_newline_before {
-                let (_, _) = p.parse_class_decl(inner_start, pre_decs, true, 0u64)
+                let (_, _) = p.parse_class_decl(inner_start, eff_decs, true, 0u64)
             } else {
                 p.lex.restore(st)
                 let _ = p.parse_expr(0u64, 0u64)
@@ -1232,7 +1553,10 @@ priv fn Parser.parse_var_decl(mut p: Parser, decl_start: u32, is_var: bool, dept
 /// Parse binding pattern (`id`, `{ a, b: c = d }`, `[a, ...rest]`), recording all bound identifiers
 /// into the current scope. Returns the identifier `Span` ONLY for a simple `BindingIdentifier`.
 priv fn Parser.parse_binding_pattern(mut p: Parser, hoisted: bool, depth: u64) -> Span {
-    if p.too_deep(depth) { return empty_span() }
+    if p.too_deep(depth) && (p.lex.cur.kind is .LBrace || (p.lex.cur.kind is .LBracket)) {
+        p.skip_deep(SKIP_GROUP)
+        return empty_span()
+    }
     if p.lex.cur.kind is .LBrace {
         p.bump()
         while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
@@ -1583,7 +1907,7 @@ priv fn Parser.parse_class_decl(mut p: Parser, decl_start: u32, dec_spans: [Span
         // Parse heritage expression (identifier, member expr, call expr) + optional type args
         let base = p.parse_primary_or_ident(depth + 1u64)
         let _ = p.parse_postfix(base, depth + 1u64)
-        if p.is_ts && (p.lex.cur.kind is .Lt) {
+        if p.is_ts && p.at_type_args() {
             p.parse_ts_type_args(depth + 1u64)
         }
         ch.push(Span { start: s, end: p.last_end })
@@ -1618,7 +1942,7 @@ priv fn Parser.parse_class_decl(mut p: Parser, decl_start: u32, dec_spans: [Span
 }
 
 priv fn Parser.parse_class_body(mut p: Parser, depth: u64) {
-    if p.too_deep(depth) { p.skip_balanced_braces(); return }
+    if p.too_deep(depth) { p.skip_deep(SKIP_GROUP); return }
     p.bump() // consume `{`
     while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
         let before: u32 = p.lex.cur.start
@@ -1894,7 +2218,7 @@ priv fn Parser.parse_ts_namespace_after_kw(mut p: Parser, depth: u64) {
 }
 
 priv fn Parser.parse_block_body(mut p: Parser, depth: u64) {
-    if p.too_deep(depth) { p.skip_balanced_braces(); return }
+    if p.too_deep(depth) { p.skip_deep(SKIP_GROUP); return }
     p.bump() // consume `{`
     while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
         let before: u32 = p.lex.cur.start
@@ -1907,7 +2231,15 @@ priv fn Parser.parse_block_body(mut p: Parser, depth: u64) {
 }
 
 priv fn Parser.parse_statement(mut p: Parser, depth: u64) {
-    if p.too_deep(depth) { p.bump(); return }
+    if p.too_deep(depth) {
+        if p.lex.cur.kind is .LBrace {
+            p.skip_deep(SKIP_GROUP)
+        } else {
+            p.skip_deep(SKIP_SEQUENCE)
+            p.eat_semi()
+        }
+        return
+    }
     match p.lex.cur.kind {
         .Semi => p.bump()
         .LBrace => {
@@ -2250,12 +2582,19 @@ priv fn binop_prec(k: TokenKind) -> u64 {
 }
 
 priv fn Parser.parse_expr(mut p: Parser, min_prec: u64, depth: u64) -> ExprInfo {
-    if p.too_deep(depth) { return expr_none() }
+    if p.too_deep(depth) {
+        let what: u64 = if min_prec > 1u64 { SKIP_ITEM } else { SKIP_SEQUENCE }
+        p.skip_deep(what)
+        return expr_none()
+    }
+    if min_prec < 3u64 { p.expr_start = p.lex.cur.start }
     let in_true_branch: bool = p.lex.cur.start == p.true_branch_start
     let lhs: ExprInfo = p.parse_unary(depth + 1u64)
 
     loop {
         let k: TokenKind = p.lex.cur.kind
+        // An arrow function ends its expression: `*` or `[` on the next line starts a class member
+        if lhs.is_arrow && !(k is .Comma) { break }
         // TS `expr as Type` / `expr satisfies Type` (only on same line)
         if p.is_ts && !p.lex.cur.had_newline_before && (p.is_contextual("as") || p.is_contextual("satisfies")) {
             if 11u64 < min_prec { break }
@@ -2276,14 +2615,17 @@ priv fn Parser.parse_expr(mut p: Parser, min_prec: u64, depth: u64) -> ExprInfo 
             p.bump()
             p.true_branch_start = p.lex.cur.start
             let _ = p.parse_expr(0u64, depth + 1u64)
+            let rhs: ExprInfo = expr_none()
             if p.lex.cur.kind is .Colon {
                 p.bump()
                 if in_true_branch { p.true_branch_start = p.lex.cur.start }
+                p.expr_start = p.lex.cur.start
                 // Binds tighter than `?` and `=`: this loop continues `a ? b : c ? d : e` and
                 // `a ? b : c = d`, so a long chain does not count as nesting
-                let _ = p.parse_expr(4u64, depth + 1u64)
+                rhs = p.parse_expr(4u64, depth + 1u64)
             }
             lhs = expr_none()
+            if rhs.is_arrow { lhs = rhs }
             continue
         }
 
@@ -2293,14 +2635,17 @@ priv fn Parser.parse_expr(mut p: Parser, min_prec: u64, depth: u64) -> ExprInfo 
         } else {
             prec + 1u64
         }
-        let _ = p.parse_expr(next_min, depth + 1u64)
+        // `c ? a = (x) : y => z` is as ambiguous as without the `a =`
+        if in_true_branch && prec == 2u64 { p.true_branch_start = p.lex.cur.start }
+        let rhs: ExprInfo = p.parse_expr(next_min, depth + 1u64)
         lhs = expr_none()
+        if rhs.is_arrow { lhs = rhs }
     }
     lhs
 }
 
 priv fn Parser.parse_unary(mut p: Parser, depth: u64) -> ExprInfo {
-    if p.too_deep(depth) { return expr_none() }
+    if p.too_deep(depth) { p.skip_deep(SKIP_ITEM); return expr_none() }
     match p.lex.cur.kind {
         .Plus | .Minus | .Bang | .Tilde | .PlusPlus | .MinusMinus
         | .KwTypeof | .KwVoid | .KwDelete | .KwAwait | .KwYield => {
@@ -2312,16 +2657,17 @@ priv fn Parser.parse_unary(mut p: Parser, depth: u64) -> ExprInfo {
             {
                 return expr_none()
             }
+            if is_yield { p.expr_start = p.lex.cur.start }
             let _ = p.parse_unary(depth + 1u64)
             expr_none()
         }
         .KwNew => {
-            p.bump()
+            while p.lex.cur.kind is .KwNew { p.bump() }
             if p.lex.cur.kind is .Dot {
                 // `new.target`
                 p.bump()
                 if p.lex.is_ident_like() { p.bump() }
-                return expr_none()
+                return p.parse_postfix(expr_none(), depth + 1u64)
             }
             let base = p.parse_primary_or_ident(depth + 1u64)
             let _ = p.parse_postfix(base, depth + 1u64)
@@ -2329,6 +2675,7 @@ priv fn Parser.parse_unary(mut p: Parser, depth: u64) -> ExprInfo {
         }
         _ => {
             let base = p.parse_primary_or_ident(depth + 1u64)
+            if base.is_arrow { return base }
             p.parse_postfix(base, depth + 1u64)
         }
     }
@@ -2402,17 +2749,19 @@ priv fn Parser.parse_postfix(mut p: Parser, initial: ExprInfo, depth: u64) -> Ex
             cur = expr_none()
             continue
         }
-        // Speculative TS generic call `foo<A, B>(args)` or tagged template ``foo<A>`...` ``
-        if p.is_ts && (k is .Lt) && !p.lex.cur.had_newline_before {
+        // Speculative TS generic call `foo<A, B>(args)`, tagged template ``foo<A>`...` ``, or
+        // instantiation `foo<A>` / `new Foo<A>`
+        if p.is_ts && (k is .Lt || (k is .LtLt)) && !p.lex.cur.had_newline_before {
             let lt_start: u32 = p.lex.cur.start
             if p.is_known_failure(SPEC_TYPE_ARGS, lt_start, depth) { break }
             let hits: u64 = p.depth_hits
             let cp = p.checkpoint()
+            p.lex.relex_lt()
             let ok: bool = p.try_parse_ts_type_args_strict(depth + 1u64)
-            if ok && (p.lex.cur.kind is .LParen || (p.lex.cur.kind is .NoSubTemplate) || (p.lex.cur.kind is .TemplateHead)) {
+            if ok && p.can_follow_type_args() {
                 if p.lex.cur.kind is .LParen {
                     p.parse_call_args(depth + 1u64)
-                } else {
+                } else if p.lex.cur.kind is .NoSubTemplate || (p.lex.cur.kind is .TemplateHead) {
                     p.parse_template_literal(depth + 1u64)
                 }
                 cur = expr_none()
@@ -2442,8 +2791,22 @@ priv fn Parser.parse_call_args(mut p: Parser, depth: u64) {
     if p.lex.cur.kind is .RParen { p.bump() }
 }
 
+/// Record `import('literal')`, with the literal as the current token.
+priv fn Parser.record_dynamic_import(mut p: Parser) {
+    let from_mod: str = unquote_string(p.lex.src, p.lex.cur.start, p.lex.cur.end)
+    let dyn_name: str = "__dynamic_import_${p.dynamic_count}"
+    p.dynamic_count += 1u64
+    p.imports.push(domino.Import {
+        imported_name: "*",
+        local_name: move dyn_name,
+        from_module: move from_mod,
+        is_type_only: false,
+        is_dynamic: true,
+    })
+}
+
 priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
-    if p.too_deep(depth) { return expr_none() }
+    if p.too_deep(depth + EXPR_HEADROOM) { p.skip_deep(SKIP_ITEM); return expr_none() }
     let k: TokenKind = p.lex.cur.kind
 
     // Regex literal when `/` or `/=` starts an expression!
@@ -2459,16 +2822,7 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
         if p.lex.cur.kind is .LParen {
             p.bump()
             if p.lex.cur.kind is .StrLit {
-                let from_mod: str = unquote_string(p.lex.src, p.lex.cur.start, p.lex.cur.end)
-                let dyn_name: str = "__dynamic_import_${p.dynamic_count}"
-                p.dynamic_count += 1u64
-                p.imports.push(domino.Import {
-                    imported_name: "*",
-                    local_name: move dyn_name,
-                    from_module: move from_mod,
-                    is_type_only: false,
-                    is_dynamic: true,
-                })
+                p.record_dynamic_import()
                 p.bump()
                 // Skip optional 2nd argument to import(spec, options)
                 if p.lex.cur.kind is .Comma {
@@ -2492,23 +2846,24 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
         let st = p.lex.save()
         p.bump()
         if decl_start == p.true_branch_start { p.true_branch_start = p.lex.cur.start }
+        if decl_start == p.expr_start { p.expr_start = p.lex.cur.start }
         if !p.lex.cur.had_newline_before {
             if p.lex.cur.kind is .KwFunction {
                 let (_, _) = p.parse_function_decl(decl_start, true, false, depth + 1u64)
                 return expr_none()
             }
             if p.lex.cur.kind is .LParen {
-                if p.try_parse_arrow_fn(depth + 1u64) { return expr_none() }
+                if p.try_parse_arrow_fn(depth + 1u64) { return expr_arrow() }
             }
             if p.is_ts && (p.lex.cur.kind is .Lt) {
-                if p.try_parse_generic_arrow_fn(depth + 1u64) { return expr_none() }
+                if p.try_parse_generic_arrow_fn(depth + 1u64) { return expr_arrow() }
             }
             if p.lex.cur.kind is .Ident {
                 let param_tok: Token = p.lex.cur
                 p.bump()
                 if (p.lex.cur.kind is .Arrow) && !p.lex.cur.had_newline_before {
                     p.parse_single_param_arrow(param_tok, depth + 1u64)
-                    return expr_none()
+                    return expr_arrow()
                 }
             }
         }
@@ -2521,10 +2876,10 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
         p.bump()
         if (p.lex.cur.kind is .Arrow) && !p.lex.cur.had_newline_before {
             p.parse_single_param_arrow(id_tok, depth + 1u64)
-            return expr_none()
+            return expr_arrow()
         }
         p.record_ref(id_tok)
-        return ExprInfo { is_ident: true, ident_start: id_tok.start, ident_len: id_tok.end - id_tok.start }
+        return expr_ident(id_tok)
     }
 
     if k is .StrLit || (k is .NumLit) || (k is .KwTrue) || (k is .KwFalse)
@@ -2542,7 +2897,7 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
     if k is .LParen {
         // Speculatively check for arrow function `(params)[: Ret] => body`
         if p.try_parse_arrow_fn(depth + 1u64) {
-            return expr_none()
+            return expr_arrow()
         }
         p.bump()
         if !(p.lex.cur.kind is .RParen) {
@@ -2596,7 +2951,7 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
     if k is .Lt {
         if p.is_ts && (!p.is_jsx || p.at_jsx_generic_arrow()) {
             if p.try_parse_generic_arrow_fn(depth + 1u64) {
-                return expr_none()
+                return expr_arrow()
             }
         }
         if p.is_jsx {
@@ -2654,6 +3009,7 @@ priv fn Parser.try_parse_arrow_tail(mut p: Parser, in_true_branch: bool, depth: 
 
 priv fn Parser.try_parse_arrow_fn(mut p: Parser, depth: u64) -> bool {
     let start_off: u32 = p.lex.cur.start
+    if start_off != p.expr_start { return false }
     if p.is_known_failure(SPEC_ARROW, start_off, depth) { return false }
     let in_true_branch: bool = start_off == p.true_branch_start
     let hits: u64 = p.depth_hits
@@ -2664,12 +3020,18 @@ priv fn Parser.try_parse_arrow_fn(mut p: Parser, depth: u64) -> bool {
         return true
     }
     p.rollback(cp)
+    if in_true_branch && p.depth_hits != hits {
+        // The limit cut the parse short, so whether a `:` follows the body is unknown
+        p.skip_deep(SKIP_ITEM)
+        return true
+    }
     p.record_failure(SPEC_ARROW, start_off, depth, hits)
     false
 }
 
 priv fn Parser.try_parse_generic_arrow_fn(mut p: Parser, depth: u64) -> bool {
     let start_off: u32 = p.lex.cur.start
+    if start_off != p.expr_start { return false }
     if p.is_known_failure(SPEC_GENERIC_ARROW, start_off, depth) { return false }
     let in_true_branch: bool = start_off == p.true_branch_start
     let hits: u64 = p.depth_hits
@@ -2681,6 +3043,11 @@ priv fn Parser.try_parse_generic_arrow_fn(mut p: Parser, depth: u64) -> bool {
         return true
     }
     p.rollback(cp)
+    if in_true_branch && p.depth_hits != hits {
+        // The limit cut the parse short, so whether a `:` follows the body is unknown
+        p.skip_deep(SKIP_ITEM)
+        return true
+    }
     p.record_failure(SPEC_GENERIC_ARROW, start_off, depth, hits)
     false
 }
@@ -2709,7 +3076,7 @@ priv fn Parser.parse_template_literal(mut p: Parser, depth: u64) {
 }
 
 priv fn Parser.parse_object_literal(mut p: Parser, depth: u64) {
-    if p.too_deep(depth) { p.skip_balanced_braces(); return }
+    if p.too_deep(depth) { p.skip_deep(SKIP_GROUP); return }
     p.bump() // consume `{`
     while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
         let before: u32 = p.lex.cur.start
@@ -2793,7 +3160,7 @@ priv fn Parser.parse_object_literal(mut p: Parser, depth: u64) {
 // =========================================================================
 
 priv fn Parser.parse_jsx_element(mut p: Parser, depth: u64) {
-    if p.too_deep(depth) { p.bump(); return }
+    if p.too_deep(depth) { p.skip_deep(SKIP_JSX); return }
     p.bump() // consume `<`
 
     // Fragment `<> ... </>`
@@ -2831,8 +3198,8 @@ priv fn Parser.parse_jsx_element(mut p: Parser, depth: u64) {
             p.bump()
             if p.lex.is_ident_like() { p.bump() }
         } else if !is_hyphenated {
-            // Component tag if starts with uppercase, `_`, or `$` (or `this`)
-            if (first_byte >= 65u8 && first_byte <= 90u8) || first_byte == 95u8 || first_byte == 36u8 {
+            // Component tag if starts with uppercase, `_`, `$`, or a non-ASCII letter (or `this`)
+            if (first_byte >= 65u8 && first_byte <= 90u8) || first_byte == 95u8 || first_byte == 36u8 || first_byte >= 128u8 {
                 p.record_ref(first_tok)
             }
         }
@@ -2855,10 +3222,14 @@ priv fn Parser.parse_jsx_element(mut p: Parser, depth: u64) {
             }
             if p.lex.cur.kind is .RBrace { p.bump() }
         } else if p.lex.is_ident_like() {
+            p.lex.relex_jsx_name()
             p.bump()
             while p.lex.cur.kind is .Minus || (p.lex.cur.kind is .Colon) {
                 p.bump()
-                if p.lex.is_ident_like() { p.bump() }
+                if p.lex.is_ident_like() {
+                    p.lex.relex_jsx_name()
+                    p.bump()
+                }
             }
             if p.lex.cur.kind is .Eq {
                 p.bump()
@@ -3000,7 +3371,12 @@ priv fn Parser.try_parse_ts_type_args_strict(mut p: Parser, depth: u64) -> bool 
         && !(p.lex.cur.kind is .GtEq) && !(p.lex.cur.kind is .Eof)
     {
         let before: u32 = p.lex.cur.start
-        p.parse_type(depth + 1u64)
+        if p.lex.cur.kind is .Lt {
+            // Without an arrow, `a << b, c >> (d)` is two shifts
+            if !p.parse_generic_fn_type(depth + 1u64) { return false }
+        } else {
+            p.parse_type(depth + 1u64)
+        }
         if p.lex.cur.start == before { return false }
         if p.lex.cur.kind is .Comma {
             p.bump()
@@ -3008,6 +3384,8 @@ priv fn Parser.try_parse_ts_type_args_strict(mut p: Parser, depth: u64) -> bool 
             break
         }
     }
+    // `>=` or `>>` here is an operator, not the end of the type arguments
+    if !(p.lex.cur.kind is .Gt) { return false }
     p.split_gt()
 }
 
@@ -3039,23 +3417,31 @@ priv fn Parser.parse_ts_return_type(mut p: Parser, depth: u64) {
     p.parse_type(depth + 1u64)
 }
 
+/// Parse a generic function type `<T>(...) => R`. Returns `false` when it has no `=>`.
+priv fn Parser.parse_generic_fn_type(mut p: Parser, depth: u64) -> bool {
+    let has_arrow: bool = false
+    let prev_sc: u32 = p.push_scope(false)
+    p.parse_ts_type_params(depth + 1u64)
+    if p.lex.cur.kind is .LParen {
+        p.parse_params(depth + 1u64)
+        if p.lex.cur.kind is .Arrow {
+            has_arrow = true
+            p.bump()
+            p.parse_ts_return_type(depth + 1u64)
+        }
+    }
+    p.pop_scope(prev_sc)
+    has_arrow
+}
+
 priv fn Parser.parse_type(mut p: Parser, depth: u64) {
-    if p.too_deep(depth) { return }
+    if p.too_deep(depth) { p.skip_deep(SKIP_TYPE); return }
     // Leading `|` or `&`
     if p.lex.cur.kind is .Pipe || (p.lex.cur.kind is .Amp) { p.bump() }
 
     // Function type `<T>(...) => R` or `abstract new (...) => R` or `new (...) => R`
     if p.lex.cur.kind is .Lt {
-        let prev_sc: u32 = p.push_scope(false)
-        p.parse_ts_type_params(depth + 1u64)
-        if p.lex.cur.kind is .LParen {
-            p.parse_params(depth + 1u64)
-            if p.lex.cur.kind is .Arrow {
-                p.bump()
-                p.parse_ts_return_type(depth + 1u64)
-            }
-        }
-        p.pop_scope(prev_sc)
+        let _ = p.parse_generic_fn_type(depth)
         return
     }
     if p.is_contextual("abstract") {
@@ -3116,7 +3502,7 @@ priv fn Parser.parse_type(mut p: Parser, depth: u64) {
 }
 
 priv fn Parser.parse_type_primary(mut p: Parser, depth: u64) {
-    if p.too_deep(depth) { return }
+    if p.too_deep(depth + TYPE_HEADROOM) { p.skip_deep(SKIP_TYPE); return }
     let k: TokenKind = p.lex.cur.kind
 
     // `typeof x` / `typeof ns.prop` / `typeof import('mod')`
@@ -3151,10 +3537,14 @@ priv fn Parser.parse_type_primary(mut p: Parser, depth: u64) {
         p.lex.restore(st)
     }
     if p.is_contextual("infer") {
+        let infer_tok: Token = p.lex.cur
         p.bump()
         if p.lex.is_ident_like() {
             p.record_decl(p.lex.cur, false)
             p.bump()
+        } else {
+            // A type named `infer`
+            p.record_ref(infer_tok)
         }
         if p.lex.cur.kind is .KwExtends {
             let ext_start: u32 = p.lex.cur.start
@@ -3273,8 +3663,10 @@ priv fn Parser.parse_type_primary(mut p: Parser, depth: u64) {
 
     // Named type reference `Foo` or qualified `NS.Foo<Bar>`
     if p.lex.is_ident_like() {
+        // These take no type arguments: `x as number << 2` is a shift
+        let is_number: bool = p.is_contextual("number") || p.is_contextual("bigint") || p.is_contextual("any")
         p.parse_ts_type_name(depth + 1u64)
-        if p.lex.cur.kind is .Lt {
+        if !is_number && p.at_type_args() {
             p.parse_ts_type_args(depth + 1u64)
         }
     }
@@ -3315,11 +3707,11 @@ priv fn Parser.parse_ts_import_type(mut p: Parser, depth: u64) {
         p.bump()
         if p.lex.is_ident_like() { p.bump() }
     }
-    if p.lex.cur.kind is .Lt { p.parse_ts_type_args(depth + 1u64) }
+    if p.at_type_args() { p.parse_ts_type_args(depth + 1u64) }
 }
 
 priv fn Parser.parse_ts_type_literal(mut p: Parser, depth: u64) {
-    if p.too_deep(depth) { p.skip_balanced_braces(); return }
+    if p.too_deep(depth) { p.skip_deep(SKIP_GROUP); return }
     p.bump() // consume `{`
     while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
         let before: u32 = p.lex.cur.start

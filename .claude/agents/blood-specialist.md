@@ -33,7 +33,7 @@ the toolchain version in `package.blood`, and existing code in `src/`.
 
 - New syntax has a test, including the code that follows it
 - Speculative parses record failures in `spec_failures`, so nesting is not exponential
-- Recursive paths pass `depth` and check `too_deep` (limit 256, degrades silently)
+- Recursive paths pass `depth` and check `too_deep` (limit 256), then call `skip_deep`
 - Loops over tokens always make progress
 - Specifier filtering keeps project names, package names and tsconfig alias keys, including
   scope-level wildcards (`@acme/*`, `@/*`)

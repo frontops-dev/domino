@@ -385,3 +385,191 @@ test "failed arrows below the depth limit terminate quickly" {
     let parsed = parse_file("deep-arrow.ts", "export const deep = ${deep};\n")
     assert parsed.exports.len() == 1u64
 }
+
+test "new.target and new new continue as ordinary expressions" {
+    let src: str = """
+import { helper } from './lib';
+export class A {
+  constructor() { this.n = `$${new.target.name} is $${helper()}`; }
+}
+export const b = `$${new new helper()()} end`;
+export const c = helper;
+"""
+    let parsed = parse_file("target.ts", src)
+    assert parsed.exports.len() == 3u64
+    assert parsed.find_local_ref_offsets("helper").len() == 3u64
+}
+
+test "type arguments without a call end at a newline or an operator" {
+    let src: str = """
+import { helper, Item } from './lib';
+const a = new Set<Item>
+export const b = helper<Item>
+export class C {
+  seen = new Map<string, Set<Item>>
+  static { helper(); }
+  more = new Set<Item>
+  @helper() field = 1;
+}
+export const d = [helper<Item>, helper<Item> as any];
+export default helper
+"""
+    let parsed = parse_file("instantiation.ts", src)
+    assert parsed.exports.len() == 4u64
+    assert parsed.find_local_ref_offsets("Item").len() == 6u64
+    assert parsed.find_local_ref_offsets("helper").len() == 6u64
+}
+
+test "comparisons are not taken for type arguments, calls with them are" {
+    let src: str = """
+import { a, b, c, d } from './lib';
+export const v1 = a < b > c;
+export const v2 = a<b>(c);
+export const v3 = f(a < b, c > (d));
+export const v4 = a < b > -c;
+export const v5 = [a < b >> c, a < b >= c];
+export const v6 = a<b>`x`;
+export const v7 = (d);
+"""
+    let parsed = parse_file("compare.ts", src)
+    assert parsed.exports.len() == 7u64
+    assert parsed.find_local_ref_offsets("a").len() == 7u64
+    assert parsed.find_local_ref_offsets("b").len() == 7u64
+    assert parsed.find_local_ref_offsets("c").len() == 6u64
+    assert parsed.find_local_ref_offsets("d").len() == 2u64
+}
+
+test "values in parentheses anywhere in a true branch are not arrow parameters" {
+    let src: str = """
+import { H, T } from './lib';
+export const v1 = c ? a && (H) : x => x;
+export const v2 = c ? !(H) : x => x;
+export const v3 = c ? a.b = (H) : x => x;
+export const v4 = c ? c ? (c) : (H) : x => x;
+export const v5 = c ? y => (H) : x => x;
+export const v6 = c ? (H) : y => z;
+export const v7 = c ? (x): T => x : z;
+export const v8 = c ? [(x): T => x, H] : z;
+export const v9 = c ? async (x): Promise<T> => x : z;
+"""
+    let parsed = parse_file("branches.ts", src)
+    assert parsed.exports.len() == 9u64
+    assert parsed.find_local_ref_offsets("H").len() == 7u64
+    assert parsed.find_local_ref_offsets("T").len() == 3u64
+}
+
+test "an arrow function with a block body ends its expression" {
+    let src: str = """
+import { helper, key } from './lib';
+export class A {
+  a = () => {}
+  *g() { yield helper(); }
+  b = c ? 1 : async (x) => {}
+  [key]() { return helper(); }
+  d = () => {};
+  [key] = helper;
+}
+export const f = () => {}, g = helper;
+export const h = (() => {}) as any;
+"""
+    let parsed = parse_file("fields.ts", src)
+    assert parsed.exports.len() == 4u64
+    assert parsed.find_local_ref_offsets("key").len() == 2u64
+    assert parsed.find_local_ref_offsets("helper").len() == 4u64
+}
+
+test "declare is a modifier only before a declaration" {
+    let src: str = """
+import { declare, foo } from './lib';
+declare('x');
+declare`x`;
+declare.x = 1;
+declare
+foo
+declare const x: foo;
+declare module 'm' { const y: foo; }
+export declare function g(): foo;
+"""
+    let parsed = parse_file("declare.ts", src)
+    assert parsed.find_local_ref_offsets("declare").len() == 4u64
+    assert parsed.find_local_ref_offsets("foo").len() == 4u64
+    assert parsed.exports.len() == 1u64
+}
+
+test "decorators after export default belong to the default export" {
+    let src: str = """
+import { dec, helper } from './lib';
+export default @dec({
+  a: helper,
+})
+class A {}
+export const b = 1;
+"""
+    let parsed = parse_file("default.ts", src)
+    assert parsed.exports.len() == 2u64
+    assert parsed.exports[0u64].exported_name == "default"
+    assert parsed.find_local_ref_offsets("helper").len() == 1u64
+    assert parsed.find_top_level_symbols(parsed.lines, 3u64, 2u64) == ["default"]
+}
+
+test "<< opens type arguments only before a generic function type" {
+    let src: str = """
+import { T, s, a, b } from './lib';
+export type A = Array<<X>(x: X) => T>;
+export const v1 = s<<X>(x: X) => T>(a);
+export class C extends s<<X>(x: X) => T> {}
+export const v2 = f(a << b, s >> (b));
+export const v3 = a as number << b;
+export const v4 = 1 << (b - 1);
+"""
+    let parsed = parse_file("shift.ts", src)
+    assert parsed.exports.len() == 6u64
+    let offs = parsed.find_local_ref_offsets("T")
+    assert offs.len() == 3u64
+    let (ln, col) = parsed.lines.offset_to_line_col(parsed.source, offs[0u64].to_u64())
+    assert parsed.find_top_level_symbols(parsed.lines, ln, col) == ["A"]
+    assert parsed.find_local_ref_offsets("s").len() == 3u64
+    assert parsed.find_local_ref_offsets("a").len() == 3u64
+    assert parsed.find_local_ref_offsets("b").len() == 4u64
+}
+
+test "JSX names take digits after a dash and non-ASCII first letters" {
+    let src: str = "import { \u{dc}ber, helper } from './lib';\nexport const A = () => <a data-1=\"C:\\\" x-2xl='it\"s\n' b={helper}><\u{dc}ber /></a>;\nexport const B = helper;\n"
+    let parsed = parse_file("names.tsx", src)
+    assert parsed.exports.len() == 2u64
+    assert parsed.find_local_ref_offsets("\u{dc}ber").len() == 1u64
+    assert parsed.find_local_ref_offsets("helper").len() == 2u64
+}
+
+test "unicode escapes are part of an identifier" {
+    let src: str = "import { \\u0068elper as h, \\u{68}elper as g } from './lib';\nexport const a = `$${b\\u0062c} it`;\nexport const c = h(g);\n"
+    let parsed = parse_file("ident.ts", src)
+    assert parsed.imports.len() == 2u64
+    assert parsed.imports[0u64].imported_name == "helper"
+    assert parsed.imports[1u64].imported_name == "helper"
+    assert parsed.exports.len() == 2u64
+    assert parsed.find_local_ref_offsets("h").len() == 1u64
+}
+
+test "references below the depth limit are recorded and the parse stays in sync" {
+    let body: str = "const m = new Map<Item, Set<Item>>(); if (m) /[)'}]/.test(`it's $${helper(ui.x)}`); import('./lazy');"
+    let calls: str = nest("f((a: Item) => { ", body, " });", 60u64)
+    let parsed = parse_file("deep.ts", "import { helper, Item } from './lib';\nimport * as ui from './ui';\n${calls}\nexport const after = helper;\n")
+    assert parsed.exports.len() == 1u64
+    assert parsed.find_local_ref_offsets("helper").len() == 2u64
+    assert parsed.find_local_ref_offsets("Item").len() == 62u64
+    assert parsed.find_member_access_offsets("ui", "x").len() == 1u64
+    assert parsed.imports.len() == 4u64
+
+    let jsx: str = nest("<a b=\"it's\">don't {f.map((x) => (", "<Widget<Item> c={helper} />", "))} / it's</a>", 40u64)
+    let jsx_parsed = parse_file("deep.tsx", "import { helper, Item, Widget } from './lib';\nexport const A = () => ${jsx};\nexport const after = helper;\n")
+    assert jsx_parsed.exports.len() == 2u64
+    assert jsx_parsed.find_local_ref_offsets("Widget").len() == 1u64
+    assert jsx_parsed.find_local_ref_offsets("Item").len() == 1u64
+    assert jsx_parsed.find_local_ref_offsets("helper").len() == 2u64
+
+    let types: str = nest("{ a: ", "Map<Item, Item>", " }", 100u64)
+    let type_parsed = parse_file("deep-type.ts", "import { helper, Item } from './lib';\nexport type A = ${types};\nexport const after = helper;\n")
+    assert type_parsed.exports.len() == 2u64
+    assert type_parsed.find_local_ref_offsets("Item").len() == 2u64
+}

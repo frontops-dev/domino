@@ -173,12 +173,30 @@ priv fn unicode_space_len(bytes: [u8], p: u64, n: u64) -> u64 {
     if is_space { 3u64 } else { 0u64 }
 }
 
+/// Whether a `\u` escape starts at `p`.
+@inline
+priv fn is_unicode_escape(bytes: [u8], p: u64, n: u64) -> bool {
+    p + 1u64 < n && bytes[p] == 92u8 && bytes[p + 1u64] == 117u8
+}
+
 /// Scan the rest of an identifier from `start_p`, stopping at non-ASCII whitespace.
 priv fn scan_ident_tail(bytes: [u8], start_p: u64, n: u64) -> u64 {
     let p: u64 = start_p
-    while p < n && is_ident_continue_byte(bytes[p]) {
-        if bytes[p] >= 128u8 && unicode_space_len(bytes, p, n) > 0u64 { break }
-        p += 1u64
+    while p < n {
+        if is_ident_continue_byte(bytes[p]) {
+            if bytes[p] >= 128u8 && unicode_space_len(bytes, p, n) > 0u64 { break }
+            p += 1u64
+        } else if is_unicode_escape(bytes, p, n) {
+            // `\u0062` or `\u{62}`: the digits are identifier bytes
+            p += 2u64
+            if p < n && bytes[p] == 123u8 {
+                p += 1u64
+                while p < n && is_ident_continue_byte(bytes[p]) { p += 1u64 }
+                if p < n && bytes[p] == 125u8 { p += 1u64 }
+            }
+        } else {
+            break
+        }
     }
     p
 }
@@ -213,7 +231,7 @@ pub fn Lexer.tok_eq(lex: Lexer, target: str) -> bool {
 }
 
 pub fn Lexer.tok_text(lex: Lexer) -> str {
-    lex.src[lex.cur.start.to_u64()..lex.cur.end.to_u64()].clone()
+    decode_escapes(lex.src, lex.cur.start.to_u64(), lex.cur.end.to_u64())
 }
 
 pub fn Lexer.is_ident_like(lex: Lexer) -> bool {
@@ -447,8 +465,8 @@ pub fn Lexer.advance(mut lex: Lexer) {
     let c: u8 = bytes[p]
 
     // Identifier / Keyword
-    if is_ident_start_byte(c) {
-        p = scan_ident_tail(bytes, p + 1u64, n)
+    if is_ident_start_byte(c) || is_unicode_escape(bytes, p, n) {
+        p = scan_ident_tail(bytes, p, n)
         let kind: TokenKind = classify_keyword(lex.src, start, p)
         lex.pos = p
         lex.cur = Token { kind: kind, start: start.to_u32(), end: p.to_u32(), had_newline_before: saw_nl }
@@ -775,6 +793,27 @@ pub fn Lexer.split_gt(mut lex: Lexer) -> bool {
     false
 }
 
+/// Re-lex `<<` as the single `<` that opens type arguments.
+pub fn Lexer.relex_lt(mut lex: Lexer) {
+    if !(lex.cur.kind is .LtLt) { return }
+    let start: u64 = lex.cur.start.to_u64()
+    lex.pos = start + 1u64
+    lex.cur = Token { kind: TokenKind.Lt, start: start.to_u32(), end: (start + 1u64).to_u32(), had_newline_before: lex.cur.had_newline_before }
+}
+
+/// Extend an identifier to the whole JSX name it starts (`data-2xl`), whose parts may start with a digit.
+pub fn Lexer.relex_jsx_name(mut lex: Lexer) {
+    let bytes: [u8] = lex.src
+    let n: u64 = lex.len
+    let start: u32 = lex.cur.start
+    let p: u64 = lex.cur.end.to_u64()
+    while p < n && bytes[p] == 45u8 {
+        p = scan_ident_tail(bytes, p + 1u64, n)
+    }
+    lex.pos = p
+    lex.cur = Token { kind: lex.cur.kind, start: start, end: p.to_u32(), had_newline_before: lex.cur.had_newline_before }
+}
+
 /// Re-lex a token that starts with `>` (`>=`, `>>`, ...) as the single `>` that ends a JSX tag.
 pub fn Lexer.relex_jsx_gt(mut lex: Lexer) {
     let start: u64 = lex.cur.start.to_u64()
@@ -909,6 +948,11 @@ pub fn unquote_string(src: str, start: u32, end: u32) -> str {
     if e <= s + 1u64 { return "" }
     let inner_start: u64 = s + 1u64
     let inner_end: u64 = if src.byte(e - 1u64) == src.byte(s) { e - 1u64 } else { e }
+    decode_escapes(src, inner_start, inner_end)
+}
+
+/// The text `inner_start..inner_end` of `src` with its escapes decoded.
+priv fn decode_escapes(src: str, inner_start: u64, inner_end: u64) -> str {
     // Fast path: check for backslash
     let has_bs: bool = false
     let i: u64 = inner_start

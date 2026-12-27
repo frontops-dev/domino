@@ -36,7 +36,7 @@ You are a specialist selector/router. You receive a baseSha or branch context, a
 
 ### Implicit test-specialist routing
 
-If any `src/**/*.blood` files changed but no corresponding tests (`src/**/*_tests.blood`, `tests/**`, `__test__/**`) changed, add `test-specialist` to verify test coverage for the new/modified code.
+If any `src/**/*.blood`, `napi/**` or `scripts/**` files changed but no corresponding tests (`src/**/*_tests.blood`, `tests/**`, `__test__/**`) changed, add `test-specialist` to verify test coverage for the new/modified code.
 
 ### Implicit performance-specialist routing
 

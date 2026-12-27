@@ -15,6 +15,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #endif
 #if !defined(DOMINO_USE_CDYLIB)
 #include "domino_ffi.h"
@@ -40,7 +41,7 @@ static fn_domino_discover_projects_json p_domino_discover_projects_json = NULL;
 static fn_domino_find_affected_json p_domino_find_affected_json = NULL;
 static bool g_cdylib_loaded = false;
 
-static bool ensure_cdylib_loaded(napi_env env) {
+static bool load_cdylib_locked(napi_env env) {
     if (g_cdylib_loaded) {
         return true;
     }
@@ -48,7 +49,7 @@ static bool ensure_cdylib_loaded(napi_env env) {
     HMODULE self = NULL;
     if (!GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            (LPCWSTR)&ensure_cdylib_loaded,
+            (LPCWSTR)&load_cdylib_locked,
             &self)) {
         napi_throw_error(env, NULL, "Failed to locate domino native addon directory");
         return false;
@@ -89,7 +90,7 @@ static bool ensure_cdylib_loaded(napi_env env) {
     p_domino_find_affected_json = (fn_domino_find_affected_json)GetProcAddress(lib, "domino_find_affected_json");
 #else
     Dl_info info;
-    if (!dladdr((void *)&ensure_cdylib_loaded, &info) || !info.dli_fname) {
+    if (!dladdr((void *)&load_cdylib_locked, &info) || !info.dli_fname) {
         napi_throw_error(env, NULL, "Failed to locate domino native addon directory");
         return false;
     }
@@ -130,6 +131,26 @@ static bool ensure_cdylib_loaded(napi_env env) {
     }
     g_cdylib_loaded = true;
     return true;
+}
+
+// Workers share these statics, so two first calls may arrive at once.
+#if defined(_WIN32)
+static SRWLOCK g_cdylib_lock = SRWLOCK_INIT;
+#else
+static pthread_mutex_t g_cdylib_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+static bool ensure_cdylib_loaded(napi_env env) {
+#if defined(_WIN32)
+    AcquireSRWLockExclusive(&g_cdylib_lock);
+    bool loaded = load_cdylib_locked(env);
+    ReleaseSRWLockExclusive(&g_cdylib_lock);
+#else
+    pthread_mutex_lock(&g_cdylib_lock);
+    bool loaded = load_cdylib_locked(env);
+    pthread_mutex_unlock(&g_cdylib_lock);
+#endif
+    return loaded;
 }
 
 #define CALL_BLOOD_THREAD_ENTER() p_blood_thread_enter()
@@ -229,62 +250,119 @@ static bool json_stringify_value(napi_env env, napi_value val, char **out_str, s
     return get_utf8_string(env, str_val, out_str, out_len);
 }
 
-/* Copy the listed properties from `src` to `dst` with plain property reads, so getters
- * and inherited properties count. JSON.stringify alone only sees own enumerable ones and
- * would drop, say, the fields of a class instance with accessors. Absent (undefined)
- * properties are left out; any other value is passed on for the engine to validate. */
-static bool copy_properties(napi_env env, napi_value src, napi_value dst, const char *const *names, size_t count) {
-    for (size_t i = 0; i < count; i++) {
-        napi_value val;
-        napi_valuetype t;
-        if (napi_get_named_property(env, src, names[i], &val) != napi_ok) return false;
-        if (napi_typeof(env, val, &t) != napi_ok) return false;
-        if (t == napi_undefined) continue;
-        if (napi_set_named_property(env, dst, names[i], val) != napi_ok) return false;
+/* What index.d.ts declares for a field of FindAffectedOptions or NapiProject. */
+typedef enum { FIELD_STRING, FIELD_BOOLEAN, FIELD_STRING_ARRAY, FIELD_PROJECTS } FieldType;
+typedef struct {
+    const char *name;
+    FieldType type;
+} Field;
+
+static const Field OPTION_FIELDS[] = {
+    { "cwd", FIELD_STRING },
+    { "base", FIELD_STRING },
+    { "head", FIELD_STRING },
+    { "projects", FIELD_PROJECTS },
+    { "enableProfiling", FIELD_BOOLEAN },
+    { "lockfileStrategy", FIELD_STRING },
+    { "rootTsconfigStrategy", FIELD_STRING },
+};
+static const Field PROJECT_FIELDS[] = {
+    { "name", FIELD_STRING },
+    { "root", FIELD_STRING },
+    { "sourceRoot", FIELD_STRING },
+    { "tsConfig", FIELD_STRING },
+    { "implicitDependencies", FIELD_STRING_ARRAY },
+    { "configDependencies", FIELD_STRING_ARRAY },
+    { "targets", FIELD_STRING_ARRAY },
+};
+#define COUNT_OF(a) (sizeof(a) / sizeof((a)[0]))
+
+/* Throws a TypeError from a format with one %s, the field name. Returns false for the caller. */
+static bool throw_field_error(napi_env env, const char *format, const char *field) {
+    char msg[128];
+    snprintf(msg, sizeof(msg), format, field);
+    napi_throw_type_error(env, NULL, msg);
+    return false;
+}
+
+static bool copy_fields(napi_env env, napi_value src, napi_value dst, const Field *fields, size_t count);
+
+static bool copy_element(napi_env env, napi_value src, napi_value dst, uint32_t index, const Field *field) {
+    napi_value item, copy;
+    napi_valuetype t;
+    if (napi_get_element(env, src, index, &item) != napi_ok) return false;
+    if (napi_typeof(env, item, &t) != napi_ok) return false;
+    if (field->type == FIELD_STRING_ARRAY) {
+        if (t != napi_string) return throw_field_error(env, "Expected string element in '%s'", field->name);
+        return napi_set_element(env, dst, index, item) == napi_ok;
+    }
+    if (t != napi_object) return throw_field_error(env, "Expected object element in '%s'", field->name);
+    if (napi_create_object(env, &copy) != napi_ok) return false;
+    if (!copy_fields(env, item, copy, PROJECT_FIELDS, COUNT_OF(PROJECT_FIELDS))) return false;
+    return napi_set_element(env, dst, index, copy) == napi_ok;
+}
+
+static bool copy_array(napi_env env, napi_value src, const Field *field, napi_value *out) {
+    uint32_t count = 0;
+    if (napi_get_array_length(env, src, &count) != napi_ok) return false;
+    if (napi_create_array_with_length(env, count, out) != napi_ok) return false;
+    for (uint32_t i = 0; i < count; i++) {
+        napi_handle_scope scope;
+        if (napi_open_handle_scope(env, &scope) != napi_ok) return false;
+        bool ok = copy_element(env, src, *out, i, field);
+        napi_close_handle_scope(env, scope);
+        if (!ok) return false;
     }
     return true;
 }
 
-/* The fields of FindAffectedOptions and NapiProject in index.d.ts. */
-static const char *const OPTION_FIELDS[] = {
-    "cwd", "base", "head", "projects", "enableProfiling", "lockfileStrategy", "rootTsconfigStrategy",
-};
-static const char *const PROJECT_FIELDS[] = {
-    "name", "root", "sourceRoot", "tsConfig", "implicitDependencies", "configDependencies", "targets",
-};
-#define COUNT_OF(a) (sizeof(a) / sizeof((a)[0]))
-
-static bool plain_project(napi_env env, napi_value projects, napi_value plain, uint32_t index) {
-    napi_value item, copy;
-    napi_valuetype t;
-    if (napi_get_element(env, projects, index, &item) != napi_ok) return false;
-    if (napi_typeof(env, item, &t) != napi_ok) return false;
-    if (t != napi_object) return napi_set_element(env, plain, index, item) == napi_ok;
-    if (napi_create_object(env, &copy) != napi_ok) return false;
-    if (!copy_properties(env, item, copy, PROJECT_FIELDS, COUNT_OF(PROJECT_FIELDS))) return false;
-    return napi_set_element(env, plain, index, copy) == napi_ok;
+/* Copy the declared fields from `src` to `dst`, a plain object for JSON.stringify.
+ *
+ * Fields are read as properties because JSON.stringify only sees own enumerable ones and
+ * would drop the accessors of a class instance. Types are checked here because it also
+ * drops functions and symbols and turns NaN into null: a mistyped `head` would reach the
+ * engine as an omitted one and compare the working tree. The messages match the engine's.
+ *
+ * undefined is left out and null passed on. Both mean omitted, which the engine reports for
+ * a required field. */
+static bool copy_fields(napi_env env, napi_value src, napi_value dst, const Field *fields, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        const Field *field = &fields[i];
+        napi_value val;
+        napi_valuetype t;
+        if (napi_get_named_property(env, src, field->name, &val) != napi_ok) return false;
+        if (napi_typeof(env, val, &t) != napi_ok) return false;
+        if (t == napi_undefined) continue;
+        if (t != napi_null) {
+            bool is_array = false;
+            switch (field->type) {
+            case FIELD_STRING:
+                if (t != napi_string) return throw_field_error(env, "Expected string for field '%s'", field->name);
+                break;
+            case FIELD_BOOLEAN:
+                if (t != napi_boolean) return throw_field_error(env, "Expected boolean for option '%s'", field->name);
+                break;
+            case FIELD_STRING_ARRAY:
+            case FIELD_PROJECTS:
+                if (napi_is_array(env, val, &is_array) != napi_ok) return false;
+                if (!is_array) {
+                    const char *format = field->type == FIELD_PROJECTS ? "Option '%s' must be an array"
+                                                                       : "Expected array for field '%s'";
+                    return throw_field_error(env, format, field->name);
+                }
+                if (!copy_array(env, val, field, &val)) return false;
+                break;
+            }
+        }
+        if (napi_set_named_property(env, dst, field->name, val) != napi_ok) return false;
+    }
+    return true;
 }
 
-/* `options` as a plain object holding only declared fields, ready for JSON.stringify. */
+/* `options` as a plain object holding only declared, correctly typed fields. */
 static bool plain_options(napi_env env, napi_value options, napi_value *out) {
-    napi_value projects, plain_projects;
-    bool is_array = false;
-    uint32_t count = 0;
     if (napi_create_object(env, out) != napi_ok) return false;
-    if (!copy_properties(env, options, *out, OPTION_FIELDS, COUNT_OF(OPTION_FIELDS))) return false;
-    if (napi_get_named_property(env, *out, "projects", &projects) != napi_ok) return false;
-    if (napi_is_array(env, projects, &is_array) != napi_ok) return false;
-    if (!is_array) return true;
-    if (napi_get_array_length(env, projects, &count) != napi_ok) return false;
-    if (napi_create_array_with_length(env, count, &plain_projects) != napi_ok) return false;
-    for (uint32_t i = 0; i < count; i++) {
-        napi_handle_scope scope;
-        if (napi_open_handle_scope(env, &scope) != napi_ok) return false;
-        bool ok = plain_project(env, projects, plain_projects, i);
-        napi_close_handle_scope(env, scope);
-        if (!ok) return false;
-    }
-    return napi_set_named_property(env, *out, "projects", plain_projects) == napi_ok;
+    return copy_fields(env, options, *out, OPTION_FIELDS, COUNT_OF(OPTION_FIELDS));
 }
 
 static void throw_blood_error(napi_env env, const DominoFfiBuf *buf, int32_t trap_code, const char *fallback) {
@@ -376,7 +454,7 @@ static napi_value napi_find_affected(napi_env env, napi_callback_info info) {
     size_t opts_len = 0;
     napi_value options;
     if (!plain_options(env, argv[0], &options) || !json_stringify_value(env, options, &opts_json, &opts_len)) {
-        /* An exception from a getter is already pending and is what the caller should see. */
+        /* A TypeError for a field, or an exception from a getter, is usually pending already. */
         bool pending = false;
         if (napi_is_exception_pending(env, &pending) == napi_ok && !pending) {
             napi_throw_type_error(env, NULL, "Failed to read options");

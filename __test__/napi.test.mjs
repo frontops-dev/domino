@@ -73,7 +73,10 @@ test('findAffected applies the root tsconfig strategy', { skip: !hasGit }, (t) =
   const options = { cwd: root, base: 'main', projects: discoverProjects(root), lockfileStrategy: 'none' }
 
   assert.deepEqual(findAffected(options).affectedProjects, ['lib-b'])
-  assert.deepEqual(findAffected({ ...options, rootTsconfigStrategy: 'all' }).affectedProjects.sort(), ['lib-a', 'lib-b'])
+  assert.deepEqual(findAffected({ ...options, rootTsconfigStrategy: 'all' }).affectedProjects.sort(), [
+    'lib-a',
+    'lib-b',
+  ])
   assert.deepEqual(findAffected({ ...options, rootTsconfigStrategy: 'none' }).affectedProjects, [])
   assert.throws(() => findAffected({ ...options, rootTsconfigStrategy: 'some' }), {
     message: /Invalid root tsconfig strategy/,
@@ -134,4 +137,63 @@ test('argument validation and error handling throw clean JS errors', () => {
   assert.throws(() => findAffected({ cwd: '.', base: 'main', projects: [], lockfileStrategy: 'bogus' }), {
     message: /Invalid lockfile strategy/,
   })
+})
+
+// JSON would drop a function or a symbol and turn NaN into null, so without a check each of
+// these would count as omitted: a mistyped `head`, for one, would compare the working tree.
+test('findAffected rejects mistyped fields instead of treating them as omitted', () => {
+  const project = { name: 'a', sourceRoot: 'a', implicitDependencies: [], targets: [] }
+  // A cwd that does not exist: a value that got past the check fails with another error.
+  const options = { cwd: '/nonexistent/domino/workspace/path', base: 'main', projects: [project] }
+  const withProject = (fields) => ({ ...options, projects: [{ ...project, ...fields }] })
+  const never = { function: () => 'HEAD', symbol: Symbol('HEAD'), bigint: 1n, NaN: NaN, Infinity: Infinity }
+  const rejects = (input, message, label) =>
+    assert.throws(() => findAffected(input), { name: 'TypeError', message }, label)
+
+  for (const [kind, value] of Object.entries({ ...never, toJSON: { toJSON: () => undefined } })) {
+    for (const field of ['cwd', 'base', 'head', 'lockfileStrategy', 'rootTsconfigStrategy']) {
+      rejects({ ...options, [field]: value }, `Expected string for field '${field}'`, `${field}: ${kind}`)
+    }
+    rejects({ ...options, enableProfiling: value }, "Expected boolean for option 'enableProfiling'", kind)
+    rejects({ ...options, projects: value }, "Option 'projects' must be an array", kind)
+    for (const field of ['name', 'root', 'sourceRoot', 'tsConfig']) {
+      rejects(withProject({ [field]: value }), `Expected string for field '${field}'`, `${field}: ${kind}`)
+    }
+    for (const field of ['implicitDependencies', 'configDependencies', 'targets']) {
+      rejects(withProject({ [field]: value }), `Expected array for field '${field}'`, `${field}: ${kind}`)
+      rejects(withProject({ [field]: ['b', value] }), `Expected string element in '${field}'`, `${field}[]: ${kind}`)
+    }
+  }
+  for (const [kind, value] of Object.entries({ ...never, null: null, undefined })) {
+    rejects({ ...options, projects: [value] }, "Expected object element in 'projects'", `projects[]: ${kind}`)
+  }
+})
+
+test('findAffected accepts null and undefined for optional fields', { skip: !hasGit }, (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'domino-optional-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const git = (...args) => execFileSync('git', args, { cwd: root, stdio: 'ignore' })
+  const identity = ['-c', 'user.email=t@example.com', '-c', 'user.name=t']
+
+  mkdirSync(join(root, 'a'))
+  writeFileSync(join(root, 'nx.json'), '{}')
+  writeFileSync(join(root, 'a/index.ts'), 'export const a = 1\n')
+  git('init', '-q', '-b', 'main')
+  git('add', '.')
+  git(...identity, 'commit', '-q', '-m', 'base')
+  writeFileSync(join(root, 'a/index.ts'), 'export const a = 2\n')
+
+  for (const none of [null, undefined]) {
+    const project = { name: 'a', sourceRoot: 'a', implicitDependencies: [], targets: [] }
+    const options = {
+      cwd: root,
+      base: 'main',
+      head: none,
+      projects: [{ ...project, root: none, tsConfig: none, configDependencies: none }],
+      enableProfiling: none,
+      lockfileStrategy: none,
+      rootTsconfigStrategy: none,
+    }
+    assert.deepEqual(findAffected(options).affectedProjects, ['a'])
+  }
 })

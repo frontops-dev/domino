@@ -167,6 +167,20 @@ describe('check-binary-floor.js', () => {
     }
   })
 
+  it('keeps the patch of a macOS version', () => {
+    const macho = (packed) => {
+      const buf = Buffer.alloc(64)
+      buf.writeUInt32LE(0xfeedfacf, 0)
+      buf.writeUInt32LE(1, 16)
+      buf.writeUInt32LE(0x32, 32)
+      buf.writeUInt32LE(24, 36)
+      buf.writeUInt32LE(packed, 44)
+      return checkBinary('domino', readBinary(buf))
+    }
+    assert.deepStrictEqual(macho(0x0f0000).problems, [])
+    assert.match(macho(0x0f0001).problems.join(), /15\.0\.1/)
+  })
+
   it('reads the running Node.js binary', () => {
     const info = readBinary(fs.readFileSync(process.execPath))
     assert.ok({ elf: info.nodelete === false, macho: info.minos, pe: info.imports?.length > 0 }[info.format])

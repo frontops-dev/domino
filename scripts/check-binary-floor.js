@@ -104,7 +104,8 @@ function readMachO(buf) {
     const command = buf.readUInt32LE(at)
     if (command === LC_BUILD_VERSION || command === LC_VERSION_MIN_MACOSX) {
       const packed = buf.readUInt32LE(at + (command === LC_BUILD_VERSION ? 12 : 8))
-      return { format: 'macho', minos: `${packed >>> 16}.${(packed >>> 8) & 0xff}` }
+      const patch = packed & 0xff
+      return { format: 'macho', minos: `${packed >>> 16}.${(packed >>> 8) & 0xff}${patch ? `.${patch}` : ''}` }
     }
     at += buf.readUInt32LE(at + 4)
   }

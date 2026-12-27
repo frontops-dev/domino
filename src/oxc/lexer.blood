@@ -880,7 +880,8 @@ priv fn read_code_escape(src: str, at: u64, end: u64) -> Option<(u32, u64)> {
     if at + 1u64 < end && src.byte(at + 1u64) == 123u8 {
         let digits: u64 = at + 2u64
         let close: u64 = digits
-        while close < end && src.byte(close) != 125u8 {
+        // At most 8 digits: an unclosed `u{` must not scan the rest of the string.
+        while close < end && close - digits <= 8u64 && src.byte(close) != 125u8 {
             close += 1u64
         }
         let count: u64 = close - digits

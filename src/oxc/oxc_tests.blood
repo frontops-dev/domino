@@ -338,6 +338,15 @@ test "module specifier escapes are decoded" {
     assert parsed.imports[3u64].from_module == "./\u{1f600}"
 }
 
+test "malformed escapes in a specifier are kept without their backslash" {
+    let src: str = "import { a } from './\\u{6c\\u{li';\nimport { b } from './\\u{0000000006c}';\nimport { c } from './\\u{zz}';\n"
+    let parsed = parse_file("malformed.ts", src)
+    assert parsed.imports.len() == 3u64
+    assert parsed.imports[0u64].from_module == "./u{6cu{li"
+    assert parsed.imports[1u64].from_module == "./u{0000000006c}"
+    assert parsed.imports[2u64].from_module == "./u{zz}"
+}
+
 test "a newline after a block comment does not count as inside it" {
     let src: str = "export type /* c */ Options = X;\nexport const after = 1;\nconst padding = 'long enough for SIMD';\n"
     let parsed = parse_file("comment.ts", src)

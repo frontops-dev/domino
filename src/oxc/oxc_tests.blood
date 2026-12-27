@@ -847,7 +847,7 @@ test "mentions of a name that is no longer declared belong to their symbols" {
 }
 
 test "module names in templates and before a trailing comma are recorded" {
-    let src: str = "const a = require(\n  './a',\n);\nconst b = require(`./b`);\nf(import('./c',));\nf(import(`./d`, { with: {} },));\nf(import(`./${x}`), import('./' + x), require('./' + x));\nexport const after = 1;\n"
+    let src: str = "const a = require(\n  './a',\n);\nconst b = require(`./b`);\nf(import('./c',));\nf(import(`./d`, { with: {} },));\nf(import(`./$${x}`), import('./' + x), require('./' + x));\nexport const after = 1;\n"
     let parsed = parse_file("wrapped.js", src)
     assert parsed.imports.len() == 4u64
     assert parsed.imports[0u64].from_module == "./a"

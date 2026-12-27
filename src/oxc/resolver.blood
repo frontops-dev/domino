@@ -20,6 +20,13 @@ pub struct WorkspaceAlias {
     pub package_dir: str
 }
 
+/// A path a bare specifier may stand for. `is_package` when the specifier is the name of the
+/// package in `path`, the only case where its `exports` come first.
+priv struct BareCandidate {
+    pub path: str
+    pub is_package: bool
+}
+
 /// Pure-Blood TypeScript + Node + workspace module resolver (replaces `oxc_resolver`).
 pub struct WorkspaceResolver {
     pub cwd: str
@@ -148,9 +155,8 @@ priv fn package_directory(cwd: str, proj: domino.Project) -> str needs { std.sys
 }
 
 priv fn package_name_at(path: str) -> Option<str> needs { std.sys.Fs } {
-    let content: str = try { std.sys.Fs.read_text(path)? } catch {
+    let content: str = try { domino.read_text_lossy(path)? } catch {
         std.sys.IoError { .. } => return .None
-        std.Malformed { .. } => return .None
     }
     let .Some(val) = domino.parse_json(content) else { return .None }
     let .Some(name_val) = val.get_view("name") else { return .None }
@@ -375,9 +381,8 @@ priv fn merge_tsconfig_file(
     mut base_url_out: Option<str>,
     depth: u64,
 ) needs { std.sys.Fs } {
-    let content: str = try { std.sys.Fs.read_text(config_path)? } catch {
+    let content: str = try { domino.read_text_lossy(config_path)? } catch {
         std.sys.IoError { .. } => return
-        std.Malformed { .. } => return
     }
     let .Some(val) = domino.parse_jsonc(content) else { return }
     let config_dir: str = domino.path_parent(config_path) ?? "."
@@ -456,7 +461,25 @@ pub fn WorkspaceResolver.is_internal_specifier(r: WorkspaceResolver, specifier: 
     if specifier.len() == 0u64 { return false }
     let b0: u8 = specifier.byte(0u64)
     if b0 == 46u8 || b0 == 47u8 { return true }
-    has_known_prefix(specifier, r.known_prefixes)
+    if has_known_prefix(specifier, r.known_prefixes) { return true }
+    let .Some(base) = strip_specifier_suffix(specifier) else { return false }
+    r.is_internal_specifier(base)
+}
+
+/// `specifier` without its bundler suffix: a `?query`, else a `#fragment`. A leading `#` is a
+/// package import, not a fragment. `.None` when there is no suffix.
+pub fn strip_specifier_suffix(specifier: str) -> Option<str> {
+    let marks: [u8; 2] = [63u8, 35u8]
+    let m: u64 = 0u64
+    while m < 2u64 {
+        let i: u64 = 1u64
+        while i < specifier.len() {
+            if specifier.byte(i) == marks[m] { return .Some(specifier[0u64..i].clone()) }
+            i += 1u64
+        }
+        m += 1u64
+    }
+    .None
 }
 
 /// Pure zero-syscall resolution against the in-memory `known_files` index.
@@ -508,22 +531,25 @@ pub fn WorkspaceResolver.resolve_in_dir_fast(
 
     // Only the first candidate may be decided here: a miss can still hit on disk (`package.json`
     // entry points, `.d.ts`, symlinks), so later candidates wait for `resolve_in_dir`.
-    let first: Vec<str> = r.bare_candidates(specifier, 1u64)
+    let first: Vec<BareCandidate> = r.bare_candidates(specifier, 1u64)
     if first.is_empty() { return .None }
-    r.resolve_path_candidate_fast(first[0u64])
+    r.resolve_path_candidate_fast(first[0u64].path)
 }
 
 /// Absolute paths a bare `specifier` may stand for, best match first, at most `limit` of them:
 /// tsconfig `paths` (exact, then wildcard), workspace package aliases, then `baseUrl`.
-priv fn WorkspaceResolver.bare_candidates(r: WorkspaceResolver, specifier: str, limit: u64) -> Vec<str> {
-    let out: Vec<str> = []
+priv fn WorkspaceResolver.bare_candidates(r: WorkspaceResolver, specifier: str, limit: u64) -> Vec<BareCandidate> {
+    let out: Vec<BareCandidate> = []
 
     // Exact tsconfig.base.json `compilerOptions.paths` (O(1))
     if r.ts_paths_exact.get_cloned(specifier) is .Some(idx) {
         let pm: view PathMapping = r.ts_paths[idx]
         let t: u64 = 0u64
         while t < pm.targets.len() {
-            out.push(domino.path_normalize(domino.path_join(pm.base_dir, pm.targets[t])))
+            out.push(BareCandidate {
+                path: domino.path_normalize(domino.path_join(pm.base_dir, pm.targets[t])),
+                is_package: false,
+            })
             if out.len() >= limit { return out }
             t += 1u64
         }
@@ -543,7 +569,10 @@ priv fn WorkspaceResolver.bare_candidates(r: WorkspaceResolver, specifier: str, 
             let t: u64 = 0u64
             while t < pm.targets.len() {
                 let subst: str = substitute_star(pm.targets[t], star_val)
-                out.push(domino.path_normalize(domino.path_join(pm.base_dir, subst)))
+                out.push(BareCandidate {
+                    path: domino.path_normalize(domino.path_join(pm.base_dir, subst)),
+                    is_package: false,
+                })
                 if out.len() >= limit { return out }
                 t += 1u64
             }
@@ -553,7 +582,7 @@ priv fn WorkspaceResolver.bare_candidates(r: WorkspaceResolver, specifier: str, 
 
     // Workspace package/project aliases, longest name first (one map lookup per path segment)
     if r.aliases_map.get_cloned(specifier) is .Some(ai) {
-        out.push(r.aliases[ai].target_dir.clone())
+        out.push(BareCandidate { path: r.aliases[ai].target_dir.clone(), is_package: true })
         if out.len() >= limit { return out }
     }
     let s: u64 = specifier.len()
@@ -562,7 +591,10 @@ priv fn WorkspaceResolver.bare_candidates(r: WorkspaceResolver, specifier: str, 
         if specifier.byte(s) == 47u8 {
             if r.aliases_map.get_cloned_str(specifier[0u64..s]) is .Some(ai) {
                 let sub: str = specifier[s + 1u64..specifier.len()].clone()
-                out.push(domino.path_normalize(domino.path_join(r.aliases[ai].target_dir, sub)))
+                out.push(BareCandidate {
+                    path: domino.path_normalize(domino.path_join(r.aliases[ai].target_dir, sub)),
+                    is_package: false,
+                })
                 if out.len() >= limit { return out }
             }
         }
@@ -570,7 +602,10 @@ priv fn WorkspaceResolver.bare_candidates(r: WorkspaceResolver, specifier: str, 
 
     // tsconfig `baseUrl` fallback
     if r.ts_base_url is .Some(bu) {
-        out.push(domino.path_normalize(domino.path_join(bu, specifier)))
+        out.push(BareCandidate {
+            path: domino.path_normalize(domino.path_join(bu, specifier)),
+            is_package: false,
+        })
     }
     out
 }
@@ -605,9 +640,14 @@ priv fn WorkspaceResolver.resolve_path_candidate_fast(r: WorkspaceResolver, cand
 
     if r.check_file_known(candidate) is .Some(p) { return .Some(move p) }
 
-    let exts: [str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+    // Declaration files too: `types.d.ts` wins over `types/index.ts`
+    let exts: [str; 11] = [
+        ".ts", ".tsx", ".mts", ".cts",
+        ".js", ".jsx", ".mjs", ".cjs",
+        ".d.ts", ".d.mts", ".d.cts",
+    ]
     let i: u64 = 0u64
-    while i < 8u64 {
+    while i < 11u64 {
         let ext: str = exts[i]
         if r.check_file_known("${candidate}${ext}") is .Some(p) {
             return .Some(move p)
@@ -641,6 +681,8 @@ priv fn WorkspaceResolver.resolve_dir_index_fast(r: WorkspaceResolver, candidate
 
 /// Resolve an import/export `specifier` from workspace-relative `from_file`, returning
 /// a workspace-relative path (or `.None` if external / unresolved / outside `cwd`).
+/// `?` and `#` are legal in file names, so a suffix is only dropped once the literal name failed
+/// here, on disk too. The fast functions never drop one: their misses end up here.
 pub fn WorkspaceResolver.resolve_from_file(
     r: WorkspaceResolver,
     projects: [domino.Project],
@@ -656,7 +698,9 @@ pub fn WorkspaceResolver.resolve_from_file(
     if r.resolve_in_dir_fast(context_dir, specifier) is .Some(fast_hit) {
         return .Some(move fast_hit)
     }
-    r.resolve_in_dir(context_dir, specifier)
+    if r.resolve_in_dir(context_dir, specifier) is .Some(hit) { return .Some(move hit) }
+    let .Some(base) = strip_specifier_suffix(specifier) else { return .None }
+    r.resolve_from_file(projects, from_file, base)
 }
 
 pub fn WorkspaceResolver.resolve_in_dir(
@@ -674,15 +718,15 @@ pub fn WorkspaceResolver.resolve_in_dir(
         } else {
             domino.path_normalize(domino.path_join(context_dir, specifier))
         }
-        if specifier_is_directory(specifier) { return r.resolve_directory(joined) }
-        return r.resolve_path_candidate(joined)
+        if specifier_is_directory(specifier) { return r.resolve_directory(joined, false) }
+        return r.resolve_path_candidate(joined, false)
     }
 
     // 2. Every path the specifier may stand for, in priority order
-    let candidates: Vec<str> = r.bare_candidates(specifier, std.u64.MAX)
+    let candidates: Vec<BareCandidate> = r.bare_candidates(specifier, std.u64.MAX)
     let i: u64 = 0u64
     while i < candidates.len() {
-        if r.resolve_path_candidate(candidates[i]) is .Some(found) {
+        if r.resolve_path_candidate(candidates[i].path, candidates[i].is_package) is .Some(found) {
             return .Some(move found)
         }
         i += 1u64
@@ -715,7 +759,7 @@ priv fn WorkspaceResolver.resolve_from_package_json(r: WorkspaceResolver, specif
 /// Resolve the package in `dir`: its main entry when `sub` is empty, else the exact `exports` key
 /// `".<sub>"` (`sub` starts with `/`).
 priv fn WorkspaceResolver.resolve_package_entry(r: WorkspaceResolver, dir: str, sub: str) -> Option<str> needs { std.sys.Fs } {
-    if sub.is_empty() { return r.resolve_directory(dir) }
+    if sub.is_empty() { return r.resolve_directory(dir, true) }
     let .Some(pkg) = read_package_json(dir) else { return .None }
     let targets: Vec<str> = exports_targets(pkg, ".${sub}")
     if r.resolve_covered_target(dir, targets) is .Some(p) { return .Some(move p) }
@@ -731,7 +775,11 @@ priv fn substitute_star(target: str, star_val: str) -> str {
 }
 
 /// Try to resolve an absolute normalized `candidate` path to a workspace-relative existing file.
-priv fn WorkspaceResolver.resolve_path_candidate(r: WorkspaceResolver, candidate: str) -> Option<str> needs { std.sys.Fs } {
+priv fn WorkspaceResolver.resolve_path_candidate(
+    r: WorkspaceResolver,
+    candidate: str,
+    is_package: bool,
+) -> Option<str> needs { std.sys.Fs } {
     // Fast zero-syscall check first
     if r.resolve_path_candidate_fast(candidate) is .Some(p) {
         return .Some(move p)
@@ -746,7 +794,7 @@ priv fn WorkspaceResolver.resolve_path_candidate(r: WorkspaceResolver, candidate
     }
 
     if r.resolve_as_file(candidate) is .Some(p) { return .Some(move p) }
-    r.resolve_directory(candidate)
+    r.resolve_directory(candidate, is_package)
 }
 
 /// Probe `candidate` as a file: extension aliases, the exact path, then appended extensions.
@@ -859,31 +907,47 @@ priv fn WorkspaceResolver.resolve_disk_target(r: WorkspaceResolver, dir: str, ta
     .None
 }
 
-/// Resolve a directory: `exports` targets that are analyzed sources, the `package.json` entry
-/// fields, `index.*`, and finally `exports` targets that merely exist on disk.
-priv fn WorkspaceResolver.resolve_directory(r: WorkspaceResolver, dir: str) -> Option<str> needs { std.sys.Fs } {
+/// Resolve a `main`-like field of the package in `dir`: a file, or a directory with an index.
+priv fn WorkspaceResolver.resolve_main_field(r: WorkspaceResolver, dir: str, entry_rel: str) -> Option<str> needs { std.sys.Fs } {
+    if entry_rel.is_empty() { return .None }
+    let target_abs: str = domino.path_normalize(domino.path_join(dir, entry_rel))
+    if r.resolve_as_file(target_abs) is .Some(p) { return .Some(move p) }
+    if !domino.is_existing_dir(target_abs) { return .None }
+    r.resolve_dir_index(target_abs)
+}
+
+/// Resolve a directory: the `package.json` entry fields, then `index.*`, then `exports`. When it is
+/// imported by package name (`is_package`), `exports` targets that are analyzed sources come first.
+/// Files that merely exist on disk come last.
+priv fn WorkspaceResolver.resolve_directory(r: WorkspaceResolver, dir: str, is_package: bool) -> Option<str> needs { std.sys.Fs } {
     if !domino.is_existing_dir(dir) { return .None }
     let .Some(pkg) = read_package_json(dir) else { return r.resolve_dir_index(dir) }
     let targets: Vec<str> = exports_targets(pkg, ".")
-    if r.resolve_covered_target(dir, targets) is .Some(p) { return .Some(move p) }
+    if is_package {
+        if r.resolve_covered_target(dir, targets) is .Some(p) { return .Some(move p) }
+    }
 
+    // A build leaves files that are not analyzed (`dist/index.js`): they must not hide a source entry
+    let disk_hit: Option<str> = .None
     let fields: [str; 3] = ["main", "module", "types"]
     let i: u64 = 0u64
     while i < 3u64 {
         if pkg.get_view(fields[i]) is .Some(fv) {
             if fv.as_str() is .Some(entry_rel) {
-                if !entry_rel.is_empty() {
-                    let target_abs: str = domino.path_normalize(domino.path_join(dir, entry_rel))
-                    if r.resolve_as_file(target_abs) is .Some(p) { return .Some(move p) }
-                    if domino.is_existing_dir(target_abs) {
-                        if r.resolve_dir_index(target_abs) is .Some(p) { return .Some(move p) }
-                    }
+                if r.resolve_main_field(dir, entry_rel) is .Some(p) {
+                    if r.known_files.contains(p) { return .Some(move p) }
+                    if disk_hit.is_none() { disk_hit = .Some(move p) }
                 }
             }
         }
         i += 1u64
     }
-    if r.resolve_dir_index(dir) is .Some(p) { return .Some(move p) }
+    if r.resolve_dir_index(dir) is .Some(p) {
+        if r.known_files.contains(p) { return .Some(move p) }
+        if disk_hit.is_none() { disk_hit = .Some(move p) }
+    }
+    if r.resolve_covered_target(dir, targets) is .Some(p) { return .Some(move p) }
+    if disk_hit is .Some(p) { return .Some(move p) }
     r.resolve_disk_target(dir, targets)
 }
 
@@ -905,9 +969,8 @@ priv fn WorkspaceResolver.resolve_dir_index(r: WorkspaceResolver, dir: str) -> O
 }
 
 priv fn read_package_json(dir: str) -> Option<std.json.Value> needs { std.sys.Fs } {
-    let content: str = try { std.sys.Fs.read_text(domino.path_join(dir, "package.json"))? } catch {
+    let content: str = try { domino.read_text_lossy(domino.path_join(dir, "package.json"))? } catch {
         std.sys.IoError { .. } => return .None
-        std.Malformed { .. } => return .None
     }
     domino.parse_json(content)
 }

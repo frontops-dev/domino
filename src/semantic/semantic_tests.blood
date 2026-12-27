@@ -17,6 +17,8 @@ test "asset paths match only between equal quotes" {
     assert count_asset_matches("const css = `url('./app.html')`") == 1u64
     assert count_asset_matches("load('./app.html\")") == 0u64
     assert count_asset_matches("load('./other/app.html')") == 0u64
+    assert count_asset_matches("load('./app.html?raw')") == 1u64
+    assert count_asset_matches("load('./app.html#top')") == 1u64
 }
 
 test "deleted lines map to the enclosing base symbol" {

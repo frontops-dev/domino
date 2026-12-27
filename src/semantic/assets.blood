@@ -41,9 +41,8 @@ pub fn find_asset_references_batch(
     loop {
         let .Some(entry) = walker.next() else { break }
         if !(entry.kind is .File) || !domino.is_source_file(entry.path) { continue }
-        let content_opt: Option<str> = try { .Some(std.sys.Fs.read_text(entry.path)?) } catch {
+        let content_opt: Option<str> = try { .Some(domino.read_text_lossy(entry.path)?) } catch {
             std.sys.IoError { .. } => .None
-            std.Malformed { .. } => .None
         }
         let .Some(content) = content_opt else { continue }
         let .Some(src_dir) = domino.path_parent(entry.path) else { continue }
@@ -106,8 +105,14 @@ priv fn search_asset_in_content(q: AssetSearchQuery, content: str) -> Vec<domino
                     }
                     if k < n && k >= q_start + fname_len {
                         let inner: str = line[q_start..k].clone()
-                        if inner.ends_with(q.file_name) {
-                            let resolved: str = domino.path_normalize(domino.path_join(q.src_dir, inner))
+                        // `./logo.svg?url` and `./sprite.svg#icon` name the file before the suffix
+                        let target: str = if inner.ends_with(q.file_name) {
+                            inner.clone()
+                        } else {
+                            domino.oxc.strip_specifier_suffix(inner) ?? inner.clone()
+                        }
+                        if target.ends_with(q.file_name) {
+                            let resolved: str = domino.path_normalize(domino.path_join(q.src_dir, target))
                             if resolved == q.asset_norm_abs {
                                 out.push(domino.AssetReference {
                                     source_file: q.src_rel.clone(),

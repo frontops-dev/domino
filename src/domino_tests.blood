@@ -271,8 +271,9 @@ test "glob_match_cross_sep lets globstar directories match nothing" {
 }
 
 test "normalize_workspace_patterns drops a leading ./ and a trailing slash" {
-    let out: Vec<str> = normalize_workspace_patterns(["./packages/*", "apps/*", "tools/"])
-    assert(out.len() == 3u64)
+    let out: Vec<str> = normalize_workspace_patterns(["./packages/*", "apps/*", "tools/", "!./packages/x"])
+    assert(out.len() == 4u64)
+    assert(out[3u64] == "!packages/x")
     assert(out[0u64] == "packages/*")
     assert(out[1u64] == "apps/*")
     assert(out[2u64] == "tools")
@@ -363,6 +364,8 @@ test "parse_cli_args rejects repeated options, missing values and unknown argume
     assert(usage_error(["affected", "--json", "--json"]).contains("cannot be used multiple times"))
     assert(usage_error(["affected", "--base", "--json"]).contains("a value is required"))
     assert(usage_error(["affected", "--head"]).contains("a value is required"))
+    assert(usage_error(["affected", "--cwd", ""]).contains("a value is required"))
+    assert(usage_error(["affected", "--report="]).contains("a value is required"))
     assert(usage_error(["affected", "--ts-config", "x.json"]).contains("unexpected argument"))
     assert(usage_error(["affected", "extra"]).contains("unexpected argument"))
     assert(usage_error(["unknown"]).contains("unrecognized subcommand"))
@@ -408,4 +411,66 @@ test "exports_targets lists every applicable target in declaration order" {
     assert(joined_exports_targets("{\"exports\":{\"./sub\":\"./s.ts\"}}", "./sub") == "./s.ts")
     assert(joined_exports_targets("{\"exports\":{\"./sub\":\"./s.ts\"}}", ".") == "")
     assert(joined_exports_targets("{\"main\":\"./m.js\"}", ".") == "")
+}
+
+test "workspace_relative_dir gives every spelling of a directory one form" {
+    assert(workspace_relative_dir("libs/ui/src", "/repo") == "libs/ui/src")
+    assert(workspace_relative_dir("./libs/ui/src", "/repo") == "libs/ui/src")
+    assert(workspace_relative_dir("libs//ui/./src/", "/repo") == "libs/ui/src")
+    assert(workspace_relative_dir("/repo/libs/ui", "/repo") == "libs/ui")
+    assert(workspace_relative_dir("", "/repo") == "")
+    assert(workspace_relative_dir(".", "/repo") == "")
+    assert(workspace_relative_dir("./", "/repo") == "")
+    assert(workspace_relative_dir("/repo", "/repo") == "")
+    assert(workspace_relative_dir("/other/ui", "/repo") == "/other/ui")
+    assert(workspace_relative_dir("../ui", "/repo") == "../ui")
+}
+
+test "strip_specifier_suffix drops the query before the fragment and keeps package imports" {
+    assert((domino.oxc.strip_specifier_suffix("./w?worker") ?? "none") == "./w")
+    assert((domino.oxc.strip_specifier_suffix("./w.ts?a=1&b=2#f") ?? "none") == "./w.ts")
+    assert((domino.oxc.strip_specifier_suffix("./a#b?raw") ?? "none") == "./a#b")
+    assert((domino.oxc.strip_specifier_suffix("./a#b") ?? "none") == "./a")
+    assert((domino.oxc.strip_specifier_suffix("#lib/x?raw") ?? "none") == "#lib/x")
+    assert(domino.oxc.strip_specifier_suffix("#lib/x").is_none())
+    assert(domino.oxc.strip_specifier_suffix("@acme/ui").is_none())
+}
+
+test "parse_diff keeps empty and binary files, splits ' b/' paths right and drops mode changes" {
+    let diff: str = """
+diff --git a/libs/plan b/value.ts b/libs/plan b/value.ts
+index 111..222 100644
+--- a/libs/plan b/value.ts
++++ b/libs/plan b/value.ts
+@@ -3 +3 @@
+-old
++new
+diff --git a/libs/a/empty.ts b/libs/a/empty.ts
+new file mode 100644
+index 000..e69
+diff --git a/libs/a/gone.ts b/libs/a/gone.ts
+deleted file mode 100644
+index e69..000
+diff --git a/libs/a/run.ts b/libs/a/run.ts
+old mode 100644
+new mode 100755
+diff --git a/libs/a/api.gen.ts b/libs/a/api.gen.ts
+index 111..222 100644
+Binary files a/libs/a/api.gen.ts and b/libs/a/api.gen.ts differ
+"""
+    let files: Vec<ChangedFile> = parse_diff(diff)
+    assert(files.len() == 4u64)
+    assert(files[0u64].file_path == "libs/plan b/value.ts")
+    assert(files[0u64].changed_lines.len() == 1u64)
+    assert(files[1u64].file_path == "libs/a/empty.ts")
+    assert(files[2u64].file_path == "libs/a/gone.ts")
+    assert(files[3u64].file_path == "libs/a/api.gen.ts")
+}
+
+test "escape_braces makes tsconfig braces literal" {
+    assert(escape_braces("**/*.{spec,test}.ts") == "**/*.\\{spec,test\\}.ts")
+    assert(!glob_match_cross_sep(escape_braces("**/*.{spec,test}.ts"), "src/a.spec.ts"))
+    assert(glob_match_cross_sep(escape_braces("**/*.{spec,test}.ts"), "src/a.{spec,test}.ts"))
+    assert(glob_match_cross_sep(escape_braces("src/**/*.spec.ts"), "src/a.spec.ts"))
+    assert(glob_match_cross_sep("**/*.{spec,test}.ts", "src/a.spec.ts"))
 }

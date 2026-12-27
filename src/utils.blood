@@ -169,6 +169,12 @@ pub fn normalize_rel_path(p: str) -> str {
     norm
 }
 
+/// Normalized form of a project directory: relative to `cwd` when it lies inside, `""` for `cwd`.
+pub fn workspace_relative_dir(dir: str, cwd: str) -> str {
+    let norm: str = normalize_rel_path(dir)
+    strip_prefix_path(norm, cwd) ?? norm
+}
+
 /// Segment-aware path prefix check (matches Rust's `Path::starts_with`).
 pub fn path_starts_with(path: str, prefix: str) -> bool {
     let p_len: u64 = prefix.len()
@@ -249,6 +255,13 @@ pub fn is_existing_dir(path: str) -> bool needs { std.sys.Fs } {
 /// Check if anything exists at path.
 pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Read a text file, replacing invalid UTF-8 with U+FFFD as TypeScript and bundlers do: a stray
+/// Latin-1 byte must not make the file disappear. Newlines are kept, so line numbers hold.
+pub fn read_text_lossy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: Vec<u8> = std.sys.Fs.read(path)?
+    std.text.from_utf8_lossy(raw.view_of())
 }
 
 /// Position of the first `**/` at or after `from` that starts a path segment.

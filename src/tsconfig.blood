@@ -4,6 +4,7 @@ priv const TSCONFIG_MAX_EXTENDS_DEPTH: u64 = 64u64
 
 /// Compiled exclude patterns from a project's tsconfig.
 pub struct TsconfigExcludes {
+    /// With braces escaped, ready for `glob_match_cross_sep`.
     pub patterns: Vec<str>
     pub base_dir: str
 }
@@ -17,10 +18,21 @@ pub fn TsconfigExcludes.parse(tsconfig_path: str, cwd: str) -> Option<TsconfigEx
         .Some(r) => r
         .None => base_dir
     }
+    let patterns: Vec<str> = Vec.with_capacity(excludes.len())
+    let i: u64 = 0u64
+    while i < excludes.len() {
+        patterns.push(escape_braces(excludes[i]))
+        i += 1u64
+    }
     .Some(TsconfigExcludes {
-        patterns: move excludes,
+        patterns: move patterns,
         base_dir: move rel_base,
     })
+}
+
+/// Escape what our glob matcher reads as syntax but tsconfig globs do not: `{a,b}` and `\`.
+priv fn escape_braces(pattern: str) -> str {
+    pattern.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
 }
 
 pub fn TsconfigExcludes.is_excluded(excl: TsconfigExcludes, file_rel_path: str) -> bool {
@@ -57,9 +69,8 @@ priv fn collect_excludes_recursive(config_path: str, mut visited: Set<str>, dept
     let canonical: str = try { to_slash(std.path.resolve(config_path)?) } catch { std.sys.IoError { .. } => to_slash(config_path) }
     if !visited.insert(move canonical) { return [] }
 
-    let content: str = try { std.sys.Fs.read_text(config_path)? } catch {
+    let content: str = try { read_text_lossy(config_path)? } catch {
         std.sys.IoError { .. } => return []
-        std.Malformed { .. } => return []
     }
     let .Some(val) = parse_jsonc(content) else { return [] }
 

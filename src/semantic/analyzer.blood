@@ -158,9 +158,8 @@ pub fn WorkspaceAnalyzer.new(
     while fi < file_paths.len() {
         let abs_path: str = file_paths[fi].0
         let rel_path: str = file_paths[fi].1
-        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(abs_path)?) } catch {
+        let text_opt: Option<str> = try { .Some(domino.read_text_lossy(abs_path)?) } catch {
             std.sys.IoError { .. } => .None
-            std.Malformed { .. } => .None
         }
         if text_opt is .Some(raw_text) {
             raw_files.push(RawSourceFile {

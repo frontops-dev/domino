@@ -17,9 +17,8 @@ priv fn build_workspace_walk(cwd: str, include_nxignore: bool) -> walk.Walk need
 
 /// Rules of the `.nxignore` in `dir` (none when there is no such file).
 priv fn read_nxignore(dir: str) -> Vec<walk.Glob> needs { std.sys.Fs } {
-    let text: str = try { std.sys.Fs.read_text(domino.path_join(dir, ".nxignore"))? } catch {
+    let text: str = try { domino.read_text_lossy(domino.path_join(dir, ".nxignore"))? } catch {
         std.sys.IoError { .. } => return []
-        std.Malformed { .. } => return []
     }
     let globs: Vec<walk.Glob> = []
     let lines: Vec<str> = text.lines()
@@ -91,9 +90,8 @@ pub fn is_nx_workspace(cwd: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn read_nx_target_defaults(cwd: str) -> Option<std.json.Value> needs { std.sys.Fs } {
-    let content: str = try { std.sys.Fs.read_text(domino.path_join(cwd, "nx.json"))? } catch {
+    let content: str = try { domino.read_text_lossy(domino.path_join(cwd, "nx.json"))? } catch {
         std.sys.IoError { .. } => return .None
-        std.Malformed { .. } => return .None
     }
     let .Some(val) = domino.parse_jsonc(content) else { return .None }
     match val.get_view("targetDefaults") {
@@ -388,9 +386,8 @@ pub fn get_nx_projects(cwd: str) -> Vec<domino.Project> needs { std.sys.Fs, std.
         if domino.strip_prefix_path(entry.path, cwd) is .Some(rel) {
             if nested_nxignore_excludes(cwd, rel, mut nxignore_cache) { continue }
         }
-        let content_opt: Option<str> = try { .Some(std.sys.Fs.read_text(entry.path)?) } catch {
+        let content_opt: Option<str> = try { .Some(domino.read_text_lossy(entry.path)?) } catch {
             std.sys.IoError { .. } => .None
-            std.Malformed { .. } => .None
         }
         let .Some(content) = content_opt else {
             std.Log.warn("Failed to read project.json at ${entry.path}, skipping the project")
@@ -411,9 +408,8 @@ pub fn get_nx_projects(cwd: str) -> Vec<domino.Project> needs { std.sys.Fs, std.
     // Fallback: workspace.json (skip projects already discovered via project.json)
     let ws_path: str = domino.path_join(cwd, "workspace.json")
     if domino.path_exists(ws_path) {
-        let ws_content_opt: Option<str> = try { .Some(std.sys.Fs.read_text(ws_path)?) } catch {
+        let ws_content_opt: Option<str> = try { .Some(domino.read_text_lossy(ws_path)?) } catch {
             std.sys.IoError { .. } => .None
-            std.Malformed { .. } => .None
         }
         if ws_content_opt.is_none() { std.Log.warn("Failed to read ${ws_path}") }
         if ws_content_opt is .Some(ws_content) {
@@ -466,9 +462,8 @@ pub fn is_turbo_workspace(cwd: str) -> bool needs { std.sys.Fs } {
 
 pub fn parse_turbo_global_dependencies(cwd: str) -> Option<Vec<str>> needs { std.sys.Fs, std.Log } {
     let .Some(cfg_path) = find_turbo_config_file(cwd) else { return .None }
-    let content_opt: Option<str> = try { .Some(std.sys.Fs.read_text(cfg_path)?) } catch {
+    let content_opt: Option<str> = try { .Some(domino.read_text_lossy(cfg_path)?) } catch {
         std.sys.IoError { .. } => .None
-        std.Malformed { .. } => .None
     }
     let .Some(content) = content_opt else {
         std.Log.warn("Failed to read ${cfg_path}")
@@ -492,9 +487,8 @@ pub fn is_generic_workspace(cwd: str) -> bool needs { std.sys.Fs, std.Log } {
     if domino.path_exists(domino.path_join(cwd, "pnpm-workspace.yaml")) { return true }
     let pkg_path: str = domino.path_join(cwd, "package.json")
     if !domino.path_exists(pkg_path) { return false }
-    let content: str = try { std.sys.Fs.read_text(pkg_path)? } catch {
+    let content: str = try { domino.read_text_lossy(pkg_path)? } catch {
         std.sys.IoError { .. } => return false
-        std.Malformed { .. } => return false
     }
     let .Some(val) = domino.parse_json(content) else {
         std.Log.warn("Failed to parse ${pkg_path}")
@@ -506,9 +500,8 @@ pub fn is_generic_workspace(cwd: str) -> bool needs { std.sys.Fs, std.Log } {
 pub fn get_workspace_patterns(cwd: str) -> Vec<str> needs { std.sys.Fs } fails { domino.DominoError } {
     let pnpm_path: str = domino.path_join(cwd, "pnpm-workspace.yaml")
     if domino.path_exists(pnpm_path) {
-        let content: str = try { std.sys.Fs.read_text(pnpm_path)? } catch {
+        let content: str = try { domino.read_text_lossy(pnpm_path)? } catch {
             std.sys.IoError { .. } => fail domino.domino_err("Failed to read pnpm-workspace.yaml")
-            std.Malformed { .. } => fail domino.domino_err("Invalid UTF-8 in pnpm-workspace.yaml")
         }
         let doc = try { yaml.parse(content)? } catch {
             yaml.Error { .. } => fail domino.domino_err("Failed to parse pnpm-workspace.yaml")
@@ -518,40 +511,40 @@ pub fn get_workspace_patterns(cwd: str) -> Vec<str> needs { std.sys.Fs } fails {
             .None => .None
         }
         // Without a package list there is nothing to discover: say so, never report "nothing affected"
-        let .Some(pkgs_id) = pkgs_opt else {
+        let .Some(pkgs_raw) = pkgs_opt else {
             fail domino.domino_err("Failed to parse pnpm-workspace.yaml: missing field `packages`")
         }
+        let pkgs_id: yaml.NodeId = domino.yaml_resolve_node(doc, pkgs_raw)
         if !(doc.kind(pkgs_id) is .Seq) {
             fail domino.domino_err("Failed to parse pnpm-workspace.yaml: `packages` must be a list")
         }
         let out: Vec<str> = []
         let cur: Option<yaml.NodeId> = doc.first_child(pkgs_id)
         while cur is .Some(cid) {
-            let .Some(s) = doc.as_str(cid) else {
+            let .Some(s) = domino.yaml_scalar_str(doc, cid) else {
                 fail domino.domino_err("Failed to parse pnpm-workspace.yaml: `packages` entries must be strings")
             }
             out.push(move s)
             cur = doc.next_child(pkgs_id, cid)
         }
-        return out
+        return domino.normalize_workspace_patterns(out)
     }
 
     let pkg_path: str = domino.path_join(cwd, "package.json")
     if domino.path_exists(pkg_path) {
-        let content: str = try { std.sys.Fs.read_text(pkg_path)? } catch {
+        let content: str = try { domino.read_text_lossy(pkg_path)? } catch {
             std.sys.IoError { .. } => fail domino.domino_err("Failed to read package.json")
-            std.Malformed { .. } => fail domino.domino_err("Invalid UTF-8 in package.json")
         }
         let .Some(val) = domino.parse_json(content) else {
             fail domino.domino_err("Failed to parse package.json")
         }
         if val.get_view("workspaces") is .Some(ws) {
             if domino.json_str_list(ws) is .Some(list) {
-                return list
+                return domino.normalize_workspace_patterns(list)
             }
             if ws.get_view("packages") is .Some(pkgs) {
                 if domino.json_str_list(pkgs) is .Some(list) {
-                    return list
+                    return domino.normalize_workspace_patterns(list)
                 }
             }
         }
@@ -566,8 +559,7 @@ pub fn get_generic_workspace_projects(cwd: str) -> Vec<domino.Project> needs { s
     while i < patterns.len() {
         let pat: str = patterns[i].clone()
         if !pat.starts_with("!") {
-            let trimmed: str = domino.trim_trailing_slash(pat)
-            pkg_globs.push("${trimmed}/package.json")
+            pkg_globs.push("${pat}/package.json")
         }
         i += 1u64
     }
@@ -590,9 +582,8 @@ pub fn get_generic_workspace_projects(cwd: str) -> Vec<domino.Project> needs { s
         }
         if !matched { continue }
 
-        let content_opt: Option<str> = try { .Some(std.sys.Fs.read_text(entry.path)?) } catch {
+        let content_opt: Option<str> = try { .Some(domino.read_text_lossy(entry.path)?) } catch {
             std.sys.IoError { .. } => .None
-            std.Malformed { .. } => .None
         }
         let .Some(content) = content_opt else {
             std.Log.warn("Failed to read package.json at ${entry.path}, skipping the project")
@@ -633,68 +624,70 @@ pub fn is_rush_workspace(cwd: str) -> bool needs { std.sys.Fs } {
     domino.path_exists(domino.path_join(cwd, "rush.json"))
 }
 
+/// A required string field of an entry in rush.json's `projects`.
+priv fn rush_project_field(entry: std.json.Value, name: str) -> str fails { domino.DominoError } {
+    if entry.get_view(name) is .Some(field) {
+        if field.as_str() is .Some(value) { return value }
+    }
+    fail domino.domino_err("Failed to parse rush.json: every project needs a string `${name}`")
+}
+
 pub fn get_rush_projects(cwd: str) -> Vec<domino.Project> needs { std.sys.Fs, std.Log } fails { domino.DominoError } {
     let rush_path: str = domino.path_join(cwd, "rush.json")
-    let content: str = try { std.sys.Fs.read_text(rush_path)? } catch {
+    let content: str = try { domino.read_text_lossy(rush_path)? } catch {
         std.sys.IoError { .. } => fail domino.domino_err("Failed to read rush.json")
-        std.Malformed { .. } => fail domino.domino_err("Invalid UTF-8 in rush.json")
     }
     let .Some(val) = domino.parse_jsonc(content) else {
         fail domino.domino_err("Failed to parse rush.json")
     }
     let projects: Vec<domino.Project> = []
-    if val.get_view("projects") is .Some(plist) {
-        match plist {
-            .List { items } => {
-                let i: u64 = 0u64
-                while i < std.buf.len(items) {
-                    let item: view std.json.Value = items[i]
-                    let pkg_name: str = match item.get_view("packageName") {
-                        .Some(v) => v.as_str() ?? ""
-                        .None => ""
-                    }
-                    let folder: str = match item.get_view("projectFolder") {
-                        .Some(v) => v.as_str() ?? ""
-                        .None => ""
-                    }
-                    if !folder.is_empty() {
-                        let pkg_json_path: str = domino.path_join(domino.path_join(cwd, folder), "package.json")
-                        let final_name: str = pkg_name.clone()
-                        let has_own_name: bool = false
-                        if domino.path_exists(pkg_json_path) {
-                            let pc_opt: Option<str> = try { .Some(std.sys.Fs.read_text(pkg_json_path)?) } catch {
-                                std.sys.IoError { .. } => .None
-                                std.Malformed { .. } => .None
-                            }
-                            if pc_opt is .Some(pc) {
-                                if domino.parse_json(pc) is .Some(pval) {
-                                    if pval.get_view("name") is .Some(nv) {
-                                        if nv.as_str() is .Some(nm) {
-                                            final_name = move nm
-                                            has_own_name = true
-                                        }
+    // Without a project list there is nothing to discover: say so, never report "nothing affected"
+    let .Some(plist) = val.get_view("projects") else {
+        fail domino.domino_err("Failed to parse rush.json: missing field `projects`")
+    }
+    match plist {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < std.buf.len(items) {
+                let item: view std.json.Value = items[i]
+                let pkg_name: str = rush_project_field(item, "packageName")?
+                let folder: str = rush_project_field(item, "projectFolder")?
+                if !folder.is_empty() {
+                    let pkg_json_path: str = domino.path_join(domino.path_join(cwd, folder), "package.json")
+                    let final_name: str = pkg_name.clone()
+                    let has_own_name: bool = false
+                    if domino.path_exists(pkg_json_path) {
+                        let pc_opt: Option<str> = try { .Some(domino.read_text_lossy(pkg_json_path)?) } catch {
+                            std.sys.IoError { .. } => .None
+                        }
+                        if pc_opt is .Some(pc) {
+                            if domino.parse_json(pc) is .Some(pval) {
+                                if pval.get_view("name") is .Some(nv) {
+                                    if nv.as_str() is .Some(nm) {
+                                        final_name = move nm
+                                        has_own_name = true
                                     }
                                 }
                             }
                         }
-                        if !has_own_name {
-                            std.Log.warn("No usable package.json at ${pkg_json_path}, using rush.json packageName")
-                        }
-                        projects.push(domino.Project {
-                            name: move final_name,
-                            root: folder.clone(),
-                            source_root: move folder,
-                            ts_config: .None,
-                            implicit_dependencies: [],
-                            config_dependencies: [],
-                            targets: [],
-                        })
                     }
-                    i += 1u64
+                    if !has_own_name {
+                        std.Log.warn("No usable package.json at ${pkg_json_path}, using rush.json packageName")
+                    }
+                    projects.push(domino.Project {
+                        name: move final_name,
+                        root: folder.clone(),
+                        source_root: move folder,
+                        ts_config: .None,
+                        implicit_dependencies: [],
+                        config_dependencies: [],
+                        targets: [],
+                    })
                 }
+                i += 1u64
             }
-            _ => ()
         }
+        _ => fail domino.domino_err("Failed to parse rush.json: `projects` must be a list")
     }
     projects
 }

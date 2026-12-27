@@ -254,6 +254,9 @@ priv fn parse_affected_args(argv: [str], start: u64, debug_flag: bool, ci_flag: 
                 argv[k - 1u64].clone()
             }
         }
+        if val.is_empty() && (flag_name == "--cwd" || flag_name == "--report") {
+            fail DominoError { message: "a value is required for '${display}' but none was supplied" }
+        }
         if flag_name == "-b" || flag_name == "--base" {
             args.base = move val
         } else if flag_name == "--cwd" {
@@ -346,9 +349,8 @@ priv fn execute_affected(
     let projects: Vec<Project> = domino.workspace.discover_projects(cwd)?
     std.Log.debug("Found ${projects.len()} projects")
     if projects.is_empty() {
-        if !args.json {
-            std.sys.Stdio.eprintln("No projects found in workspace")
-        }
+        std.sys.Stdio.eprintln("No projects found in workspace")
+        if args.json { println_out("[]")? }
         return
     }
 

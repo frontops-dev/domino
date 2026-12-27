@@ -10,23 +10,25 @@ priv struct AffectedState {
     pub visited: Set<str>
 }
 
-priv fn clone_project(p: Project) -> Project {
+/// Copy of `p` with normalized directories. Every path comparison downstream is textual, so
+/// `./libs/ui`, `libs//ui` and `.` must not get past this point.
+priv fn normalized_project(p: Project, cwd: str) -> Project {
     Project {
         name: p.name.clone(),
-        root: p.root.clone(),
-        source_root: p.source_root.clone(),
-        ts_config: match p.ts_config { .Some(s) => .Some(s.clone()), .None => .None },
+        root: workspace_relative_dir(p.root, cwd),
+        source_root: workspace_relative_dir(p.source_root, cwd),
+        ts_config: match p.ts_config { .Some(s) => .Some(path_normalize(s)), .None => .None },
         implicit_dependencies: p.implicit_dependencies.clone(),
         config_dependencies: p.config_dependencies.clone(),
         targets: p.targets.clone(),
     }
 }
 
-priv fn clone_projects(projects: [Project]) -> Vec<Project> {
+priv fn normalized_projects(projects: [Project], cwd: str) -> Vec<Project> {
     let out: Vec<Project> = Vec.with_capacity(projects.len())
     let i: u64 = 0u64
     while i < projects.len() {
-        out.push(clone_project(projects[i]))
+        out.push(normalized_project(projects[i], cwd))
         i += 1u64
     }
     out
@@ -82,9 +84,8 @@ priv fn warn_skipped_inputs(cwd: str, projects: [Project]) needs { std.sys.Fs, s
     if !std.Log.enabled(std.log.Level.Warn, "") { return }
     let tsconfig_path: str = path_join(cwd, domino.oxc.ROOT_TSCONFIG_FILE)
     if path_exists(tsconfig_path) {
-        let content_opt: Option<str> = try { .Some(std.sys.Fs.read_text(tsconfig_path)?) } catch {
+        let content_opt: Option<str> = try { .Some(read_text_lossy(tsconfig_path)?) } catch {
             std.sys.IoError { .. } => .None
-            std.Malformed { .. } => .None
         }
         let readable: bool = match content_opt {
             .Some(content) => parse_jsonc(content).is_some()
@@ -109,6 +110,7 @@ priv fn find_affected_internal(
     generate_report: bool,
 ) -> AffectedResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.Log, std.tasks.Tasks } fails { DominoError } {
     let cwd: str = canonical_workspace_root(config.cwd)?
+    let projects: Vec<Project> = normalized_projects(config.projects.view_of(), cwd)
     let run_started_at_unix_secs: i64 = std.sys.Clock.wall().ns / 1000000000i64
 
     // Step 1: Get changed files from git (also returns the merge-base SHA)
@@ -116,7 +118,7 @@ priv fn find_affected_internal(
     let total_changed_files: u64 = raw_changed_files.len()
 
     std.Log.debug("Base: ${config.base}, merge base: ${merge_base}")
-    std.Log.debug("Found ${total_changed_files} changed files in ${config.projects.len()} projects")
+    std.Log.debug("Found ${total_changed_files} changed files in ${projects.len()} projects")
     if raw_changed_files.is_empty() {
         std.Log.warn("No changed files found in diff against ${config.base}")
         return AffectedResult {
@@ -200,10 +202,10 @@ priv fn find_affected_internal(
     }
 
     if !global_triggers.is_empty() && !generate_report {
-        let all_projects: Vec<str> = Vec.with_capacity(config.projects.len())
+        let all_projects: Vec<str> = Vec.with_capacity(projects.len())
         let pi: u64 = 0u64
-        while pi < config.projects.len() {
-            all_projects.push(config.projects[pi].name.clone())
+        while pi < projects.len() {
+            all_projects.push(projects[pi].name.clone())
             pi += 1u64
         }
         sort_strings(mut all_projects)
@@ -215,22 +217,22 @@ priv fn find_affected_internal(
     }
 
     let changed_files: Vec<ChangedFile> = match resolved_inputs {
-        .Some(inputs) => filter_negated_files(inputs, move raw_changed_files, config.projects.view_of())
+        .Some(inputs) => filter_negated_files(inputs, move raw_changed_files, projects.view_of())
         .None => move raw_changed_files
     }
 
     // Step 2: Build project index (with tsconfig excludes)
-    let project_index: ProjectIndex = ProjectIndex.new(config.projects.view_of(), cwd)
+    let project_index: ProjectIndex = ProjectIndex.new(projects.view_of(), cwd)
 
     // Step 3: Build workspace analyzer (parallel AST parsing + fast zero-syscall import indexing)
     let analyzer: domino.semantic.WorkspaceAnalyzer = domino.semantic.WorkspaceAnalyzer.new(
-        clone_projects(config.projects.view_of()),
+        normalized_projects(projects.view_of(), cwd),
         cwd,
         mut prof,
     )
 
     std.Log.debug("Analyzed ${analyzer.files.len()} files")
-    warn_skipped_inputs(cwd, config.projects.view_of())
+    warn_skipped_inputs(cwd, projects.view_of())
 
     // Step 4: Initialize reference finder
     let reference_finder: domino.semantic.ReferenceFinder = domino.semantic.ReferenceFinder.new(cwd)
@@ -654,7 +656,7 @@ priv fn find_affected_internal(
 
         let non_analyzed_hits: Vec<(str, Vec<str>)> = files_mentioning_aliases(
             cwd,
-            config.projects.view_of(),
+            projects.view_of(),
             changed_aliases.view_of(),
             analyzed_set,
         )
@@ -862,7 +864,7 @@ priv fn find_affected_internal(
 
     // Step 6: Add implicit & target-config dependencies (1-hop)
     add_implicit_dependencies(
-        config.projects.view_of(),
+        projects.view_of(),
         mut state.affected_packages,
         mut state.project_causes,
         generate_report,
@@ -879,8 +881,8 @@ priv fn find_affected_internal(
 
     if !global_triggers.is_empty() {
         let pi: u64 = 0u64
-        while pi < config.projects.len() {
-            let _ = state.affected_packages.insert(config.projects[pi].name.clone())
+        while pi < projects.len() {
+            let _ = state.affected_packages.insert(projects[pi].name.clone())
             pi += 1u64
         }
     }
@@ -892,8 +894,8 @@ priv fn find_affected_internal(
     let report: Option<AffectedReport> = if generate_report {
         if !global_triggers.is_empty() {
             let pi: u64 = 0u64
-            while pi < config.projects.len() {
-                let pname: str = config.projects[pi].name
+            while pi < projects.len() {
+                let pname: str = projects[pi].name
                 let ti: u64 = 0u64
                 while ti < global_triggers.len() {
                     push_cause(mut state.project_causes, pname, AffectCause.GlobalInvalidation {
@@ -924,14 +926,14 @@ priv fn find_affected_internal(
             pni += 1u64
         }
 
-        let globally_invalidated_count: u64 = if global_triggers.is_empty() { 0u64 } else { config.projects.len() }
+        let globally_invalidated_count: u64 = if global_triggers.is_empty() { 0u64 } else { projects.len() }
         let overlap: u64 = if global_triggers.is_empty() {
             0u64
         } else {
             let cnt: u64 = 0u64
             let pi: u64 = 0u64
-            while pi < config.projects.len() {
-                if semantically_affected_names.contains(config.projects[pi].name) {
+            while pi < projects.len() {
+                if semantically_affected_names.contains(projects[pi].name) {
                     cnt += 1u64
                 }
                 pi += 1u64

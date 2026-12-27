@@ -209,9 +209,8 @@ pub fn changed_aliases_between(cwd: str, merge_base: str, head: Option<str>) -> 
                 .None => return .None
             }
         } catch { DominoError { .. } => return .None }
-        .None => try { std.sys.Fs.read_text(path_join(cwd, domino.oxc.ROOT_TSCONFIG_FILE))? } catch {
+        .None => try { read_text_lossy(path_join(cwd, domino.oxc.ROOT_TSCONFIG_FILE))? } catch {
             std.sys.IoError { .. } => return .None
-            std.Malformed { .. } => return .None
         }
     }
     changed_aliases(base_text, head_text)

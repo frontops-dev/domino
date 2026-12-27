@@ -1,10 +1,12 @@
 // Command line behaviour. Ported from the former tests/cli_test.rs.
 
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { TestBranch, read } from './helpers.mjs'
+import { DOMINO_BIN, TestBranch, discover_projects, find_affected, read, runCli, tempdir, write } from './helpers.mjs'
 
 const lines = (...body) => `${body.join('\n')}\n`
 
@@ -160,7 +162,11 @@ test('test_profile_flag_enables_profiling', () => {
 
 test('test_profile_env_var_enables_profiling', () => {
   const branch = proj1Branch('test-profile-env', proj1Only('proj1-env-profile'))
-  const { stderr } = succeeded(branch.run_domino_with_env(['affected', '--base', 'main'], { DOMINO_PROFILE: '1' }))
+  const { stderr } = succeeded(
+    branch.run_domino_with_env(['affected', '--base', 'main'], {
+      DOMINO_PROFILE: '1',
+    }),
+  )
   assert.ok(stderr.includes('Performance profiling enabled'), `Stderr: ${stderr}`)
 })
 
@@ -249,4 +255,115 @@ test('test_debug_and_profile_combined', () => {
   const { stderr } = succeeded(branch.run_domino(['affected', '--base', 'main', '--debug', '--profile']))
   assert.ok(stderr.includes('Performance profiling enabled'), 'Should enable profiling')
   assert.notEqual(stderr, '', 'Should show debug output')
+})
+
+// ---------------------------------------------------------------------------
+// Command line parsing
+// ---------------------------------------------------------------------------
+
+test('usage errors exit with 2 and keep stdout empty', () => {
+  const branch = new TestBranch('test-usage-errors')
+  for (const args of [
+    ['--base', '--json'],
+    ['--base', 'main', '--json', '--json'],
+    ['--base', 'main', '--debug', '-d'],
+    ['--base', 'main', '-b', 'main'],
+    ['--base', 'main', '--lockfile-strategy', 'none', '--lockfile-strategy=full'],
+    ['--base', 'main', '--cwd', ''],
+    ['--base', 'main', '--report='],
+    ['--base', 'main', '--json=true'],
+    ['--base', 'main', 'extra'],
+  ]) {
+    const { status, stdout, stderr } = branch.run_domino(['affected', ...args])
+    assert.equal(status, 2, `${args}: ${stdout}${stderr}`)
+    assert.equal(stdout, '', `${args}`)
+    assert.match(stderr, /^error: /, `${args}`)
+  }
+})
+
+test('base can be given as --base=, -b, -b= and -b with the value attached', () => {
+  const branch = proj1Branch('test-base-spellings', proj1Changed('proj1-spelling'))
+  for (const base of [['--base=main'], ['-b', 'main'], ['-b=main'], ['-bmain']]) {
+    const { stdout } = succeeded(branch.run_domino(['affected', '--json', ...base]))
+    assert.ok(parseJson(stdout).includes('proj1'), `${base}: ${stdout}`)
+  }
+})
+
+// Rust 2.2.2 passed them on: git wrote the file and domino printed [] with exit code 0.
+test('refs that look like git options are rejected and never reach git', () => {
+  const { root } = proj1Branch('test-option-injection', proj1Changed('proj1-injection'))
+  const out = join(root, 'injected')
+  for (const args of [[`--base=--output=${out}`], ['--base=main', `--head=--output=${out}`]]) {
+    const { status, stdout } = runCli(root, ['affected', '--json', ...args])
+    assert.notEqual(status, 0, `${args}: ${stdout}`)
+  }
+  assert.throws(() =>
+    find_affected({
+      cwd: root,
+      base: `--output=${out}`,
+      projects: discover_projects(root),
+    }),
+  )
+  assert.ok(!existsSync(out) && !existsSync(`${out}..HEAD`))
+})
+
+// ---------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------
+
+// Rust 2.2.2 logged to stdout.
+test('stdout stays pure JSON with every logging option on', () => {
+  const { root } = proj1Branch('test-pure-json', proj1Changed('proj1-pure'))
+  const env = { DOMINO_PROFILE: '1', RUST_LOG: 'debug', GIT_TRACE: '1' }
+  for (const args of [
+    ['--debug'],
+    ['--profile'],
+    ['--ci', '--debug', '--profile'],
+    ['--report', join(tempdir(), 'r.html')],
+  ]) {
+    const { stdout } = succeeded(runCli(root, ['affected', '--base', 'main', '--json', ...args], env))
+    assert.ok(parseJson(stdout).includes('proj1'), `${args}`)
+  }
+})
+
+test('lost output is not a success', { skip: !existsSync('/dev/full') }, () => {
+  const { root } = proj1Branch('test-lost-output', proj1Changed('proj1-lost'))
+  for (const args of ['affected --base main --json', 'affected --base main', 'affected --all']) {
+    const result = spawnSync('sh', ['-c', `"$0" ${args} > /dev/full`, DOMINO_BIN], { cwd: root, encoding: 'utf8' })
+    assert.notEqual(result.status, 0, args)
+  }
+})
+
+// Rust 2.2.2 printed nothing at all, which breaks JSON.parse.
+test('--json without any project prints an empty array and warns on stderr', () => {
+  for (const args of [[], ['--all']]) {
+    const { stdout, stderr } = succeeded(runCli(tempdir(), ['affected', '--json', ...args]))
+    assert.deepStrictEqual(parseJson(stdout), [])
+    assert.match(stderr, /No projects found/)
+  }
+})
+
+test('report escapes project names', () => {
+  const name = '</script><script>alert(1)</script><img src=x> & "q" \\ \u2028'
+  const branch = new TestBranch('test-report-escaping')
+  const project = JSON.stringify({
+    name,
+    sourceRoot: 'evil',
+    implicitDependencies: ['proj1'],
+  })
+  write(join(branch.root, 'evil/project.json'), project)
+  branch.make_change('proj1/index.ts', proj1Changed('proj1-escaping'))
+  const report = join(tempdir(), 'report é.html')
+  const { stdout } = succeeded(branch.run_domino(['affected', '--base', 'main', '--json', '--report', report]))
+  assert.ok(parseJson(stdout).includes(name))
+
+  const html = read(report)
+  const markup = html.replace(/<script\b.*?<\/script>/gs, '')
+  assert.ok(!markup.includes('alert(1)</script>') && !markup.includes('<img src=x>'))
+  const meta = parseJson(html.match(/id="domino-meta">(.*?)<\/script>/s)[1])
+  const { causes } = meta.projects.find((p) => p.name === name)
+  assert.ok(
+    causes.some((c) => c.type === 'implicit_dependency' && c.depends_on === 'proj1'),
+    JSON.stringify(causes),
+  )
 })

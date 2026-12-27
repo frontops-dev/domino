@@ -361,14 +361,15 @@ pub fn package_name_from_key(key: str) -> str {
     stripped
 }
 
-priv fn yaml_resolve_node(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId {
+/// The node an alias (`*name`) stands for; any other node is returned unchanged.
+pub fn yaml_resolve_node(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId {
     if doc.kind(id) is .Alias {
         if doc.resolve(id) is .Some(target) { return target }
     }
     id
 }
 
-priv fn yaml_scalar_str(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+pub fn yaml_scalar_str(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
     let target: yaml.NodeId = yaml_resolve_node(doc, id)
     if doc.kind(target) is .Scalar {
         return doc.as_str(target)
@@ -1063,9 +1064,8 @@ pub fn diff_lockfiles(current: LockfileData, previous: LockfileData) -> Set<str>
 priv fn read_if_small(path: str) -> Option<str> needs { std.sys.Fs } {
     let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .None }
     if st.len > MAX_PKG_JSON_BYTES { return .None }
-    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+    try { .Some(read_text_lossy(path)?) } catch {
         std.sys.IoError { .. } => .None
-        std.Malformed { .. } => .None
     }
 }
 
@@ -1079,15 +1079,20 @@ priv fn extract_workspace_patterns_from_pkg_json(pkg_json: str) -> Vec<str> {
     []
 }
 
-/// `./packages/*` and `packages/*/` name the same directories as `packages/*`.
+/// `./packages/*` and `packages/*/` name the same directories as `packages/*`; a leading `!` stays.
 pub fn normalize_workspace_patterns(patterns: Vec<str>) -> Vec<str> {
     let out: Vec<str> = Vec.with_capacity(patterns.len())
     let i: u64 = 0u64
     while i < patterns.len() {
         let pat: str = patterns[i]
-        let start: u64 = if pat.starts_with("./") { 2u64 } else { 0u64 }
-        let rest: str = pat[start..pat.len()].clone()
-        out.push(trim_trailing_slash(rest))
+        if pat.starts_with("!./") {
+            let rest: str = pat[3u64..pat.len()].clone()
+            out.push("!${trim_trailing_slash(rest)}")
+        } else {
+            let start: u64 = if pat.starts_with("./") { 2u64 } else { 0u64 }
+            let rest: str = pat[start..pat.len()].clone()
+            out.push(trim_trailing_slash(rest))
+        }
         i += 1u64
     }
     out
@@ -1197,9 +1202,8 @@ pub fn find_affected_dependencies(
         fail DominoError { message: "Lockfile ${name} exceeds ${mb} MB size limit (${st.len} bytes)" }
     }
 
-    let current_content: str = try { std.sys.Fs.read_text(lockfile_path)? } catch {
+    let current_content: str = try { read_text_lossy(lockfile_path)? } catch {
         std.sys.IoError { .. } => fail DominoError { message: "Read lockfile failed: ${lockfile_path}" }
-        std.Malformed { .. } => fail DominoError { message: "Lockfile is not valid UTF-8: ${lockfile_path}" }
     }
 
     let current_pkg_jsons: Vec<str> = if pm == PackageManager.Yarn {

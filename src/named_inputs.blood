@@ -64,9 +64,8 @@ pub fn resolve_global_inputs(cwd: str) -> Option<ResolvedNamedInputs> needs { st
 }
 
 pub fn resolve_from_nx_json(cwd: str) -> Option<ResolvedNamedInputs> needs { std.sys.Fs, std.Log } {
-    let content_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path_join(cwd, "nx.json"))?) } catch {
+    let content_opt: Option<str> = try { .Some(read_text_lossy(path_join(cwd, "nx.json"))?) } catch {
         std.sys.IoError { .. } => .None
-        std.Malformed { .. } => .None
     }
     let .Some(content) = content_opt else {
         std.Log.warn("Failed to read nx.json, ignoring its namedInputs")

@@ -1334,3 +1334,19 @@ for (const depth of [12, 16, 20, 28]) {
     })
   })
 }
+
+// Rust 2.2.2 does not detect Nx projects without a project.json. A project at the workspace root
+// would own every file and be affected by any change.
+test('Nx packages selected by ** do not include the workspace root', () => {
+  const root = { 'nx.json': '{}', 'package.json': '{"name":"root","workspaces":["**"]}' }
+  assertAffected({ ...PACKAGES, ...root }, CHANGE_A, ['a', 'b'])
+})
+
+test('tsconfig exclude inherited through an extends with a dot in its name and no .json', () => {
+  const files = {
+    'tsconfig.paths.json': '{"exclude":["**/*.spec.ts"]}',
+    'apps/app/tsconfig.app.json': '{"extends":"../../tsconfig.paths"}',
+    'apps/app/src/a.spec.ts': IMPORT_UI,
+  }
+  assertAffected(workspace(EXACT, 'export {}\n', files), CHANGE, ['ui'])
+})

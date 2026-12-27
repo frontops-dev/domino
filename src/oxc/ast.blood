@@ -85,6 +85,9 @@ pub struct ParsedFile {
     pub refs: Vec<IdentRef>
     pub member_accesses: Vec<MemberAccess>
     pub structured_specifier_offsets: Vec<u32>
+    /// Whether top-level code assigns to `module.exports` or `exports`. The items of those assignments
+    /// are named after the property, or `module` / `exports` when they can change any of them.
+    pub is_commonjs: bool
 }
 
 /// Compare byte slice `src[start..start+len]` against string `target` without allocating.
@@ -227,6 +230,61 @@ pub fn ParsedFile.find_namespace_use_offsets(file: ParsedFile, ns_name: str, pro
     out
 }
 
+/// Whether the module scope declares or imports `name`.
+pub fn ParsedFile.is_declared(file: ParsedFile, name: str) -> bool {
+    let len: u32 = name.len().to_u32()
+    let i: u64 = 0u64
+    while i < file.decls.len() {
+        let d: ScopeDecl = file.decls[i]
+        if d.scope_id == 0u32 && d.name_len == len && slice_eq_str(file.source, d.name_start, d.name_len, name) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// The top-level symbols that mention `name`, which the file does not declare.
+pub fn ParsedFile.symbols_using_undeclared(file: ParsedFile, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if file.is_declared(name) { return out }
+    let i: u64 = 0u64
+    while i < file.refs.len() {
+        let r: IdentRef = file.refs[i]
+        if slice_eq_str(file.source, r.start, r.len, name) {
+            let names: Vec<str> = file.find_symbols_at(r.start.to_u64() + 1u64)
+            let j: u64 = 0u64
+            while j < names.len() {
+                push_new_name(mut out, names[j])
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// What the assignment target at `start` sets: `.None` outside CommonJS, the property name of
+/// `exports.a` or `module.exports.a`, or an empty span for all of the exports.
+pub fn commonjs_target(src: str, start: u32) -> Option<Span> {
+    let at: u64 = start.to_u64()
+    if slice_eq_str(src, start, 14u32, "module.exports") {
+        at += 14u64
+    } else if slice_eq_str(src, start, 7u32, "exports") {
+        at += 7u64
+    } else {
+        return .None
+    }
+    if at < src.len() && is_ident_continue_byte(src.byte(at)) { return .None }
+    let from: u64 = at + 1u64
+    let end: u64 = from
+    if at < src.len() && src.byte(at) == 46u8 {
+        while end < src.len() && is_ident_continue_byte(src.byte(end)) { end += 1u64 }
+    }
+    if end == from { return .Some(Span { start: start, end: start }) }
+    .Some(Span { start: from.to_u32(), end: end.to_u32() })
+}
+
 /// Start of the `export { ... }` list that contains `offset`.
 pub fn ParsedFile.export_list_at(file: ParsedFile, offset: u32) -> Option<u32> {
     let i: u64 = 0u64
@@ -288,8 +346,9 @@ pub fn ParsedFile.find_top_level_symbols(file: ParsedFile, lines: domino.LineInd
     file.find_symbols_at(exact_offset)
 }
 
-/// Every top-level symbol with a part on the 1-based `line`.
-pub fn ParsedFile.find_symbols_on_line(file: ParsedFile, line: u64) -> Vec<str> {
+/// Every top-level symbol with a part on the 1-based `line`; those of `export { ... }` lists only
+/// `with_specifiers`.
+pub fn ParsedFile.find_symbols_on_line(file: ParsedFile, line: u64, with_specifiers: bool) -> Vec<str> {
     let .Some(line_start) = file.lines.line_to_offset(line) else { return [] }
     let line_end: u64 = file.lines.line_to_offset(line + 1u64) ?? file.source.len()
     let last: u64 = if line_end > line_start { line_end - 1u64 } else { line_start }
@@ -297,7 +356,8 @@ pub fn ParsedFile.find_symbols_on_line(file: ParsedFile, line: u64) -> Vec<str> 
     let i: u64 = 0u64
     while i < file.items.len() {
         let it: TopItem = file.items[i]
-        if it.start.to_u64() <= last && it.end.to_u64() > line_start {
+        let is_wanted: bool = with_specifiers || !(it.kind is .Specifiers)
+        if is_wanted && it.start.to_u64() <= last && it.end.to_u64() > line_start {
             if it.kind is .Specifiers {
                 let specs: view Vec<ExportSpecSpan> = file.export_spec_groups[it.first.to_u64()]
                 let j: u64 = 0u64

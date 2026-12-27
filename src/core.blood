@@ -8,6 +8,10 @@ priv struct AffectedState {
     pub project_causes: Map<str, Vec<AffectCause>>
     pub track_causes: bool
     pub visited: Set<str>
+    /// Index keys of names that importers may have although the file declares them privately now
+    pub exported_names: Set<str>
+    /// Index keys of names that are gone and that no other file could import
+    pub removed_private: Set<str>
 }
 
 /// Copy of `p` with normalized directories. Every path comparison downstream is textual, so
@@ -261,6 +265,8 @@ priv fn find_affected_internal(
         project_causes: Map.new(),
         track_causes: generate_report,
         visited: Set.new(),
+        exported_names: Set.new(),
+        removed_private: Set.new(),
     }
 
     // Step 6: Partition changed files into source and non-source (excluding the lockfile)
@@ -277,7 +283,7 @@ priv fn find_affected_internal(
             let owned_cf: ChangedFile = ChangedFile {
                 file_path: cf.file_path.clone(),
                 changed_lines: cf.changed_lines.clone(),
-                deleted_lines: cf.deleted_lines.clone(),
+                old_path: cf.old_path.clone(),
             }
             if is_source_file(owned_cf.file_path) {
                 source_files.push(move owned_cf)
@@ -297,12 +303,12 @@ priv fn find_affected_internal(
     let bpi: u64 = 0u64
     while bpi < source_files.len() {
         if analyzer.files.contains(source_files[bpi].file_path) {
-            base_paths.push(source_files[bpi].file_path.clone())
+            base_paths.push(base_path_of(source_files[bpi]))
         }
         bpi += 1u64
     }
     let base_sources: Map<str, str> = Map.new()
-    let _ = try {
+    let is_base_known: bool = try {
         read_files_at_revision(cwd, merge_base, base_paths.view_of(), mut base_sources)?
         true
     } catch {
@@ -310,6 +316,38 @@ priv fn find_affected_internal(
             std.Log.warn("Failed to read the changed files at the base revision, removed symbols and changed imports are not traced: ${message}")
             false
         }
+    }
+
+    let renames: Map<str, str> = Map.new()
+    let rni: u64 = 0u64
+    while rni < changed_files.len() {
+        if changed_files[rni].old_path is .Some(old_path) {
+            renames.insert(old_path.clone(), changed_files[rni].file_path.clone())
+        }
+        rni += 1u64
+    }
+    let base_modules: domino.semantic.BaseModules = analyzer.base_modules(move renames)
+    let same_exports: Set<str> = Set.new()
+    let changes_by_file: Map<str, Vec<str>> = Map.new()
+    let chf: u64 = 0u64
+    while chf < source_files.len() {
+        let changed_path: str = source_files[chf].file_path
+        let base_path: str = base_path_of(source_files[chf])
+        if analyzer.files.contains(changed_path) {
+            if base_sources.get_view(base_path) is .Some(base_source) {
+                let changes: domino.semantic.FileChanges = analyzer.find_changes_since_base(
+                    changed_path,
+                    base_path,
+                    base_source,
+                    base_modules,
+                )
+                if changes.has_same_exports { let _ = same_exports.insert(changed_path.clone()) }
+                insert_name_keys(mut state.exported_names, changed_path, changes.exported)
+                insert_name_keys(mut state.removed_private, changed_path, changes.removed_private)
+                changes_by_file.insert(changed_path.clone(), changes.names.clone())
+            }
+        }
+        chf += 1u64
     }
 
     // Step 6a: Process source files
@@ -333,12 +371,14 @@ priv fn find_affected_internal(
             continue
         }
 
-        // Resolve symbols for each changed line once
+        // Resolve symbols for each changed line once. An edit of `export { a } from './b'` that leaves
+        // the exports the same, such as another path of the same file, changes nothing.
+        let with_specifiers: bool = !same_exports.contains(file_path)
         let symbols_by_line: Vec<(u64, Vec<str>)> = Vec.with_capacity(cf.changed_lines.len())
         let li: u64 = 0u64
         while li < cf.changed_lines.len() {
             let ln: u64 = cf.changed_lines[li]
-            let syms: Vec<str> = analyzer.find_symbols_on_line(file_path, ln, mut prof)
+            let syms: Vec<str> = analyzer.find_symbols_on_line(file_path, ln, with_specifiers, mut prof)
             symbols_by_line.push((ln, move syms))
             li += 1u64
         }
@@ -359,8 +399,11 @@ priv fn find_affected_internal(
         // What no changed line shows: symbols that are gone, and imports and re-exports that now
         // name something else
         let base_symbols: Vec<str> = []
-        if base_sources.get_view(file_path) is .Some(base_source) {
-            let changes: Vec<str> = analyzer.find_changes_since_base(file_path, base_source)
+        if !is_base_known {
+            // Any of them may have been exported before
+            insert_name_keys(mut state.exported_names, file_path, unique_symbols.items())
+        }
+        if changes_by_file.get_view(file_path) is .Some(changes) {
             let chi: u64 = 0u64
             while chi < changes.len() {
                 if unique_symbols.insert(changes[chi].clone()) {
@@ -377,6 +420,9 @@ priv fn find_affected_internal(
             let pkg: str = owners[oi].clone()
             let _ = state.affected_packages.insert(pkg.clone())
             if generate_report {
+                if symbols_by_line.is_empty() && base_symbols.is_empty() {
+                    record_direct_change_causes(mut state.project_causes, pkg, file_path, cf.changed_lines.view_of())
+                }
                 let sbi: u64 = 0u64
                 while sbi < symbols_by_line.len() {
                     let ln: u64 = symbols_by_line[sbi].0
@@ -515,7 +561,7 @@ priv fn find_affected_internal(
                         let ii: u64 = 0u64
                         while ii < file_imps.len() {
                             if file_imps[ii].from_module == aref.matched_path {
-                                to_trace.push(file_imps[ii].local_name.clone())
+                                push_missing(mut to_trace, [file_imps[ii].local_name.clone()])
                             }
                             ii += 1u64
                         }
@@ -562,7 +608,7 @@ priv fn find_affected_internal(
     if lockfile_analysis_enabled {
         if detected_pm is .Some(pm) {
             if lockfile_changed {
-                let deps_opt: Option<Set<str>> = try {
+                let deps_opt: Option<AffectedDependencies> = try {
                     .Some(find_affected_dependencies(cwd, merge_base, pm)?)
                 } catch {
                     DominoError { message } => {
@@ -571,7 +617,7 @@ priv fn find_affected_internal(
                     }
                 }
                 if deps_opt is .Some(affected_deps) {
-                    std.Log.debug("Found ${affected_deps.len()} affected direct dependencies")
+                    std.Log.debug("Found ${affected_deps.names.len()} affected direct dependencies, ${affected_deps.moved.len()} importers with moved ones")
                     if !affected_deps.is_empty() {
                         state.visited = Set.new()
                         let empty_completed: Set<str> = Set.new()
@@ -588,33 +634,40 @@ priv fn find_affected_internal(
 
                             let ii: u64 = 0u64
                             while ii < file_imps.len() {
-                                if match_affected_dependency(file_imps[ii].from_module, affected_deps) is .Some(dep_name) {
+                                if match_affected_dependency(file_imps[ii].from_module, affected_deps, fp) is .Some(dep_name) {
                                     matching_locals.push(file_imps[ii].local_name.clone())
                                     matching_deps.push(move dep_name)
                                 }
                                 ii += 1u64
                             }
 
-                            // Uses without an import record: `import 'x'`, `require('x')`
+                            let has_exports: bool = match analyzer.exports.get_view(fp) {
+                                .Some(own_exports) => !own_exports.is_empty()
+                                .None => false
+                            }
+
+                            // `import 'x'` binds no name to follow
                             let unbound_deps: Vec<str> = []
                             if analyzer.files.get_view(fp) is .Some(parsed) {
-                                let specifiers: Vec<str> = unbound_specifiers(parsed.source, parsed.refs.view_of())
+                                let specifiers: Vec<str> = side_effect_imports(parsed.source)
                                 let spi: u64 = 0u64
                                 while spi < specifiers.len() {
-                                    if match_affected_dependency(specifiers[spi], affected_deps) is .Some(dep_name) {
+                                    if match_affected_dependency(specifiers[spi], affected_deps, fp) is .Some(dep_name) {
                                         unbound_deps.push(move dep_name)
                                     }
                                     spi += 1u64
                                 }
                             }
+                            // `module.exports` is not analyzed: a file without ES exports exposes all it uses
                             let is_unbound: bool = !unbound_deps.is_empty()
+                                || (!has_exports && !matching_deps.is_empty())
 
                             let reexported_deps: Vec<str> = []
                             if analyzer.exports.get_view(fp) is .Some(file_exps) {
                                 let ei: u64 = 0u64
                                 while ei < file_exps.len() {
                                     if file_exps[ei].re_export_from is .Some(from_mod) {
-                                        if match_affected_dependency(from_mod, affected_deps) is .Some(dep_name) {
+                                        if match_affected_dependency(from_mod, affected_deps, fp) is .Some(dep_name) {
                                             reexported_deps.push(move dep_name)
                                         }
                                     }
@@ -670,11 +723,13 @@ priv fn find_affected_internal(
                                         let imported_names: Vec<str> = names_imported_by_source.get_cloned(fp) ?? []
                                         if analyzer.exports.get_view(fp) is .Some(file_exps) {
                                             let exposed: Vec<str> = names_exposing_dependency(
+                                                fp,
                                                 file_exps.view_of(),
                                                 imported_names.view_of(),
                                                 affected_deps,
                                                 is_unbound,
                                             )
+                                            insert_name_keys(mut state.exported_names, fp, exposed)
                                             push_missing(mut syms, exposed)
                                         }
                                     }
@@ -819,6 +874,7 @@ priv fn find_affected_internal(
                     names_imported_built = true
                 }
                 if names_imported_by_source.get_view(fp) is .Some(imp_names) {
+                    insert_name_keys(mut state.exported_names, fp, imp_names)
                     let ini: u64 = 0u64
                     while ini < imp_names.len() {
                         syms_to_trace.push(imp_names[ini].clone())
@@ -858,6 +914,7 @@ priv fn find_affected_internal(
                                     names_imported_built = true
                                 }
                                 if names_imported_by_source.get_view(fp) is .Some(imp_names) {
+                                    insert_name_keys(mut state.exported_names, fp, imp_names)
                                     let ini: u64 = 0u64
                                     while ini < imp_names.len() {
                                         if !explicit.contains(imp_names[ini]) {
@@ -1077,13 +1134,14 @@ priv fn push_missing(mut out: Vec<str>, more: Vec<str>) {
 }
 
 /// Names through which importers of a file reach the packages in `affected_deps` without a local
-/// binding: its re-exports of them, or every export when `unbound` (it loads one by `require()`).
+/// binding: its re-exports of them, or every export when `unbound`.
 /// `imported_names` are the names other files import from it, which is all that is known about
 /// `export *` and `module.exports`.
 priv fn names_exposing_dependency(
+    file_path: str,
     file_exports: [Export],
     imported_names: [str],
-    affected_deps: Set<str>,
+    affected_deps: AffectedDependencies,
     unbound: bool,
 ) -> Vec<str> {
     let out: Vec<str> = []
@@ -1093,7 +1151,7 @@ priv fn names_exposing_dependency(
     while i < file_exports.len() {
         let matches: bool = unbound
         if file_exports[i].re_export_from is .Some(from_mod) {
-            if match_affected_dependency(from_mod, affected_deps).is_some() { matches = true }
+            if match_affected_dependency(from_mod, affected_deps, file_path).is_some() { matches = true }
         }
         if file_exports[i].exported_name == "*" {
             if matches { through_star = true }
@@ -1147,6 +1205,21 @@ priv fn mark_path_alias_user(
                 j += 1u64
             }
         }
+        i += 1u64
+    }
+}
+
+priv fn base_path_of(cf: ChangedFile) -> str {
+    match cf.old_path {
+        .Some(old_path) => old_path.clone()
+        .None => cf.file_path.clone()
+    }
+}
+
+priv fn insert_name_keys(mut keys: Set<str>, file_path: str, names: Vec<str>) {
+    let i: u64 = 0u64
+    while i < names.len() {
+        let _ = keys.insert(domino.semantic.make_index_key(file_path, names[i]))
         i += 1u64
     }
 }
@@ -1222,13 +1295,16 @@ priv fn trace_changed_symbol(
         li += 1u64
     }
 
-    // 2. Find cross-file references
-    let cross_file_refs: Vec<Reference> = reference_finder.find_cross_file_references(
-        analyzer,
-        symbol_name,
-        file_path,
-        mut prof,
-    )?
+    // 2. Find cross-file references. A private name must not reach users of the same name exported by
+    // another file of a barrel.
+    let name_key: str = domino.semantic.make_index_key(file_path, symbol_name)
+    let is_private: bool = !state.exported_names.contains(name_key)
+        && (state.removed_private.contains(name_key) || analyzer.is_private_name(file_path, symbol_name))
+    let cross_file_refs: Vec<Reference> = if is_private {
+        []
+    } else {
+        reference_finder.find_cross_file_references(analyzer, symbol_name, file_path, mut prof)?
+    }
 
     // 3. Handle internal (non-exported) symbols with no cross-file references
     if cross_file_refs.is_empty() && !analyzer.is_symbol_exported(file_path, symbol_name) {

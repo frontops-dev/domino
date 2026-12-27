@@ -53,17 +53,6 @@ priv fn resolve_excludes(config_dir: str, patterns: Vec<str>) -> Vec<str> {
     out
 }
 
-priv fn resolve_extends_path(parent_dir: str, specifier: str) -> Option<str> {
-    if !specifier.starts_with(".") && !specifier.starts_with("/") {
-        return .None
-    }
-    let joined: str = path_normalize(path_join(parent_dir, specifier))
-    if path_extension(joined).is_none() {
-        return .Some("${joined}.json")
-    }
-    .Some(move joined)
-}
-
 priv fn collect_excludes(start_path: str) -> Vec<str> needs { std.sys.Fs } {
     let visited: Set<str> = Set.new()
     collect_excludes_recursive(start_path, mut visited, 0u64)
@@ -99,7 +88,7 @@ priv fn collect_excludes_recursive(config_path: str, mut visited: Set<str>, dept
         let parent_dir: str = path_parent(config_path) ?? "."
         let i: u64 = 0u64
         while i < specs.len() {
-            if resolve_extends_path(parent_dir, specs[i]) is .Some(p_path) {
+            if domino.oxc.resolve_ts_extends(parent_dir, specs[i]) is .Some(p_path) {
                 let inherited: Vec<str> = collect_excludes_recursive(p_path, mut visited, depth + 1u64)
                 if !inherited.is_empty() { return inherited }
             }

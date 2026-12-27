@@ -5,12 +5,17 @@ pub struct ReferenceFinder {
     pub cwd: str
     /// Resolution cache: `"${from_file}\x00${specifier}"` -> `Option<resolved_rel_path>`
     pub resolution_cache: Map<str, Option<str>>
+    /// `WorkspaceAnalyzer.imported_names_by_source`, built when a CommonJS module first needs it
+    pub names_by_source: Map<str, Vec<str>>
+    pub has_names_by_source: bool
 }
 
 pub fn ReferenceFinder.new(cwd: str) -> ReferenceFinder {
     ReferenceFinder {
         cwd: cwd.clone(),
         resolution_cache: Map.new(),
+        names_by_source: Map.new(),
+        has_names_by_source: false,
     }
 }
 
@@ -31,7 +36,31 @@ pub fn ReferenceFinder.find_cross_file_references(
 ) -> Vec<domino.Reference> needs { std.sys.Fs, std.sys.Clock } fails { domino.DominoError } {
     let all_refs: Vec<domino.Reference> = []
     let visited: Set<str> = Set.new()
+    if !analyzer.is_commonjs(declaring_file) {
+        rf.find_refs_recursive(analyzer, symbol_name, "", declaring_file, mut all_refs, mut visited, mut prof)?
+        return all_refs
+    }
+    if symbol_name == "module" || symbol_name == "exports" {
+        // Any export may have changed
+        rf.find_refs_recursive(analyzer, "*", "", declaring_file, mut all_refs, mut visited, mut prof)?
+        rf.find_refs_recursive(analyzer, "default", "", declaring_file, mut all_refs, mut visited, mut prof)?
+        if !rf.has_names_by_source {
+            rf.names_by_source = analyzer.imported_names_by_source()
+            rf.has_names_by_source = true
+        }
+        let names: Vec<str> = analyzer.names_wanted_from(declaring_file, rf.names_by_source)
+        let i: u64 = 0u64
+        while i < names.len() {
+            rf.find_refs_recursive(analyzer, names[i], "", declaring_file, mut all_refs, mut visited, mut prof)?
+            i += 1u64
+        }
+        return all_refs
+    }
     rf.find_refs_recursive(analyzer, symbol_name, "", declaring_file, mut all_refs, mut visited, mut prof)?
+    // `import lib from './lib.cjs'` binds all of `module.exports`
+    if symbol_name != "default" {
+        rf.find_refs_recursive(analyzer, "default", symbol_name, declaring_file, mut all_refs, mut visited, mut prof)?
+    }
     all_refs
 }
 
@@ -165,16 +194,27 @@ priv fn ReferenceFinder.find_refs_recursive(
             let entry: view ReexportIndexEntry = reexporters[i]
             if is_namespace_export(entry.export) {
                 // `export * as ns`: a member of a member is not told apart
-                let used_member: str = if member.is_empty() { symbol_name.clone() } else { "" }
-                rf.find_refs_recursive(
-                    analyzer,
-                    entry.export.exported_name,
-                    used_member,
-                    entry.reexporting_file,
-                    mut all_refs,
-                    mut visited,
-                    mut prof,
-                )?
+                if member.is_empty() && symbol_name != "*" {
+                    rf.find_refs_recursive(
+                        analyzer,
+                        entry.export.exported_name,
+                        symbol_name,
+                        entry.reexporting_file,
+                        mut all_refs,
+                        mut visited,
+                        mut prof,
+                    )?
+                } else {
+                    rf.find_refs_recursive(
+                        analyzer,
+                        entry.export.exported_name,
+                        "",
+                        entry.reexporting_file,
+                        mut all_refs,
+                        mut visited,
+                        mut prof,
+                    )?
+                }
             } else if entry.export.exported_name == "*" {
                 rf.find_refs_recursive(
                     analyzer,

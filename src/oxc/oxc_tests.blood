@@ -34,7 +34,8 @@ test "finds top-level symbols with BOM, CRLF, decorators, and re-exports" {
     assert parsed.find_top_level_symbols(lines, 5u64, 0u64) == ["a"]
     assert parsed.find_top_level_symbols(lines, 5u64, 14u64) == ["b"]
     assert parsed.find_top_level_symbols(lines, 6u64, 10u64) == ["Alpha"]
-    assert parsed.find_symbols_on_line(6u64) == ["Alpha", "Gamma"]
+    assert parsed.find_symbols_on_line(6u64, true) == ["Alpha", "Gamma"]
+    assert parsed.find_symbols_on_line(6u64, false).is_empty()
     assert parsed.find_top_level_symbols(lines, 7u64, 0u64) == ["default", "mainFn"]
 }
 
@@ -730,7 +731,7 @@ priv fn symbols_by_line(src: str) -> str {
     let i: u64 = 0u64
     while i < src.len() {
         if src.byte(i) == 10u8 {
-            let names: Vec<str> = parsed.find_symbols_on_line(ln)
+            let names: Vec<str> = parsed.find_symbols_on_line(ln, true)
             out.push(std.text.join(names, ","))
             ln += 1u64
         }
@@ -811,4 +812,36 @@ test "modules loaded at run time and used as a whole reach every member" {
     assert module_uses("const f = async () => { const m = await import('./l'); return g(m); };\n") == "1/1"
     // A lazy boundary: nothing says what is used
     assert module_uses("const Lazy = lazy(() => import('./l'));\n") == "0/0"
+}
+
+test "CommonJS exports are items named after the property" {
+    assert symbols_by_line("exports.a = 1;\nmodule.exports.b = f();\nexports['c'] = 1;\n") == "a|b|exports"
+    assert symbols_by_line("module.exports = {\n  a,\n  'b': 1,\n  c() {},\n  ...rest,\n};\nf();\n") == "module|a|b|c|module||"
+    assert symbols_by_line("module.exports = f;\nmodule.exports = { a }.a;\n") == "module|module,a"
+    assert parse_file("a.js", "exports.a = 1;\n").is_commonjs
+    assert !parse_file("a.js", "exportsOf.a = 1;\nexport const module = 1;\n").is_commonjs
+}
+
+test "destructuring assignments count for their targets" {
+    assert symbols_by_line("let a, b;\n[a] = f();\n({ a, x: b } = f());\n") == "a,b|a|a,b"
+}
+
+test "a module loaded many times is one import" {
+    let parsed = parse_file("many.js", "f(require('./a'));\nf(require('./a').x);\nf(import('./b'), require('./b'));\n")
+    assert parsed.imports.len() == 2u64
+    assert parsed.find_local_ref_offsets("'./a'").len() == 2u64
+}
+
+test "require() below the depth limit is recorded" {
+    let body: str = nest("f(() => { ", "const m = require('./l');", " });", 120u64)
+    let parsed = parse_file("deep.js", "${body}\nexport const after = 1;\n")
+    assert parsed.imports.len() == 1u64
+    assert parsed.exports.len() == 1u64
+    assert parsed.find_namespace_use_offsets("'./l'", "x").len() == 1u64
+}
+
+test "mentions of a name that is no longer declared belong to their symbols" {
+    let parsed = parse_file("gone.ts", "export const a = helper(1);\nconst b = 2;\n")
+    assert parsed.symbols_using_undeclared("helper") == ["a"]
+    assert parsed.symbols_using_undeclared("b").is_empty()
 }

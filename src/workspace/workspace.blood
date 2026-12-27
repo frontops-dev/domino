@@ -444,6 +444,12 @@ priv fn nx_package_globs(cwd: str) -> Vec<str> needs { std.sys.Fs, std.Log } {
     manifest_globs(patterns)
 }
 
+/// True when `globs` make the package at the workspace-relative `manifest` an Nx project. Never the
+/// root one, which `**` selects: a project there owns every file.
+pub fn is_nx_package(globs: Vec<str>, manifest: str) -> bool {
+    manifest != "package.json" && manifest_selected(globs, manifest)
+}
+
 pub fn get_nx_projects(cwd: str) -> Vec<domino.Project> needs { std.sys.Fs, std.Log } {
     let projects: Vec<domino.Project> = []
     // `tags[i]` belongs to `projects[i]`
@@ -460,7 +466,7 @@ pub fn get_nx_projects(cwd: str) -> Vec<domino.Project> needs { std.sys.Fs, std.
         let is_package: bool = entry.name == "package.json"
         if !is_package && entry.name != "project.json" { continue }
         if domino.strip_prefix_path(entry.path, cwd) is .Some(rel) {
-            if is_package && !manifest_selected(package_globs, rel) { continue }
+            if is_package && !is_nx_package(package_globs, rel) { continue }
             if nested_nxignore_excludes(cwd, rel, mut nxignore_cache) { continue }
         }
         if is_package {

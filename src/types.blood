@@ -76,7 +76,8 @@ pub struct Project {
 pub struct ChangedFile {
     pub file_path: str
     pub changed_lines: Vec<u64>
-    pub deleted_lines: Vec<u64>
+    /// The path at the base revision of a renamed file
+    pub old_path: Option<str>
 }
 
 /// A reference to a symbol in source code (1-indexed line and column)

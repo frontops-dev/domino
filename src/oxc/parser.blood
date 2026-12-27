@@ -113,6 +113,11 @@ priv struct Parser {
     /// Roots of the assignment targets in the current top-level statement, outside functions.
     priv assigned: Vec<Span>
     priv in_top_statement: bool
+    priv is_commonjs: bool
+    /// Start of the object literal assigned to `module.exports`, whose properties become items, and
+    /// the `module` or `exports` before it.
+    priv commonjs_object: u32
+    priv commonjs_root: Span
     priv last_end: u32
     /// Failed speculative parses, so nested ones are never retried (which would be exponential):
     /// `offset * SPEC_KINDS + kind` -> 0, or the depth of an attempt that hit `MAX_PARSE_DEPTH`.
@@ -171,6 +176,9 @@ priv fn parse_source_detached(source: str, is_ts: bool, is_jsx: bool) -> ParsedF
         pattern_depth: std.u64.MAX,
         assigned: [],
         in_top_statement: false,
+        is_commonjs: false,
+        commonjs_object: std.u32.MAX,
+        commonjs_root: empty_span(),
         last_end: 0u32,
         spec_failures: Map.new(),
         depth_hits: 0u64,
@@ -191,6 +199,7 @@ priv fn parse_source_detached(source: str, is_ts: bool, is_jsx: bool) -> ParsedF
         refs: move p.refs,
         member_accesses: move p.member_accesses,
         structured_specifier_offsets: move p.structured_specifier_offsets,
+        is_commonjs: p.is_commonjs,
     }
 }
 
@@ -326,6 +335,24 @@ priv fn Parser.skip_deep(mut p: Parser, what: u64) {
     // Unbalanced: a `<` was taken for JSX by mistake
     p.rollback(cp)
     let _ = p.try_skip_deep(what, false)
+}
+
+/// Record `require('x')` at the current token without moving.
+priv fn Parser.record_skipped_require(mut p: Parser) {
+    let st = p.lex.save()
+    p.lex.advance()
+    if p.lex.cur.kind is .LParen {
+        p.lex.advance()
+        let literal: Token = p.lex.cur
+        if literal.kind is .StrLit {
+            p.lex.advance()
+            if p.lex.cur.kind is .RParen {
+                p.record_dynamic_import(literal, false)
+                p.record_module_use(literal.start, literal.end - literal.start, literal.start)
+            }
+        }
+    }
+    p.lex.restore(st)
 }
 
 /// Returns `false` when something is still open at the end of the file.
@@ -485,6 +512,7 @@ priv fn Parser.try_skip_deep(mut p: Parser, what: u64, allow_jsx: bool) -> bool 
         if k is .Ident {
             p.record_ref(p.lex.cur)
             obj = expr_ident(p.lex.cur)
+            if p.lex.tok_eq("require") { p.record_skipped_require() }
         } else if !(k is .Dot) && !(k is .QuestionDot) {
             obj = expr_none()
         }
@@ -974,6 +1002,64 @@ priv fn Parser.parse_program(mut p: Parser) {
         }
     }
     p.resolve_module_aliases()
+    p.dedup_dynamic_imports()
+}
+
+/// Keep one import per string literal of `import()` and `require()`. All uses are found by the
+/// literal, so each further entry would report every one of them again.
+priv fn Parser.dedup_dynamic_imports(mut p: Parser) {
+    let seen: Set<str> = Set.new()
+    let has_duplicates: bool = false
+    let i: u64 = 0u64
+    while i < p.imports.len() {
+        if p.imports[i].is_dynamic && !seen.insert(p.imports[i].local_name.clone()) { has_duplicates = true }
+        i += 1u64
+    }
+    if !has_duplicates { return }
+
+    let kept: Vec<domino.Import> = []
+    let kept_literals: Set<str> = Set.new()
+    let j: u64 = 0u64
+    while j < p.imports.len() {
+        if !p.imports[j].is_dynamic || kept_literals.insert(p.imports[j].local_name.clone()) {
+            kept.push(p.imports[j].clone())
+        }
+        j += 1u64
+    }
+    p.imports = move kept
+}
+
+/// Record the assignment to `target` in a top-level statement. Its references start at `refs_from`,
+/// the current token is the first one of the value.
+priv fn Parser.record_assignment(mut p: Parser, target: Token, refs_from: u64, is_plain: bool) {
+    if (target.kind is .LBrace) || (target.kind is .LBracket) {
+        // `[a, b.c] = ...`, `({ a, b: c } = ...)`
+        let i: u64 = refs_from
+        while i < p.refs.len() {
+            let r: IdentRef = p.refs[i]
+            p.assigned.push(Span { start: r.start, end: r.start + r.len })
+            i += 1u64
+        }
+        return
+    }
+    if !(target.kind is .Ident) { return }
+    let root: Span = Span { start: target.start, end: target.end }
+    if commonjs_target(p.lex.src, target.start) is .Some(name) {
+        p.is_commonjs = true
+        if name.end > name.start {
+            p.assigned.push(name)
+            return
+        }
+        if is_plain && (p.lex.cur.kind is .LBrace) {
+            p.commonjs_object = p.lex.cur.start
+            p.commonjs_root = root
+            let first: u32 = p.item_names.len().to_u32()
+            p.item_names.push(root)
+            p.push_item(TopItemKind.Decl, target.start, p.lex.cur.end, first, 1u32)
+            return
+        }
+    }
+    p.assigned.push(root)
 }
 
 /// Parse a top-level statement that is not a declaration. It counts for the variables it assigns
@@ -2643,6 +2729,7 @@ priv fn Parser.parse_expr(mut p: Parser, min_prec: u64, depth: u64) -> ExprInfo 
     if min_prec < 3u64 { p.expr_start = p.lex.cur.start }
     let in_true_branch: bool = p.lex.cur.start == p.true_branch_start
     let first_tok: Token = p.lex.cur
+    let refs_from: u64 = p.refs.len()
     let lhs: ExprInfo = p.parse_unary(depth + 1u64)
 
     loop {
@@ -2688,8 +2775,8 @@ priv fn Parser.parse_expr(mut p: Parser, min_prec: u64, depth: u64) -> ExprInfo 
         } else {
             prec + 1u64
         }
-        if prec == 2u64 && p.in_top_statement && (first_tok.kind is .Ident) && p.hoist_scope() == 0u32 {
-            p.assigned.push(Span { start: first_tok.start, end: first_tok.end })
+        if prec == 2u64 && p.in_top_statement && p.hoist_scope() == 0u32 {
+            p.record_assignment(first_tok, refs_from, k is .Eq)
         }
         // `c ? a = (x) : y => z` is as ambiguous as without the `a =`
         if in_true_branch && prec == 2u64 { p.true_branch_start = p.lex.cur.start }
@@ -3161,9 +3248,11 @@ priv fn Parser.parse_template_literal(mut p: Parser, depth: u64) {
 
 priv fn Parser.parse_object_literal(mut p: Parser, depth: u64) {
     if p.too_deep(depth) { p.skip_deep(SKIP_GROUP); return }
+    let is_exports: bool = p.lex.cur.start == p.commonjs_object
     p.bump() // consume `{`
     while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
         let before: u32 = p.lex.cur.start
+        let key_name: Span = p.commonjs_root
         if p.lex.cur.kind is .DotDotDot {
             p.bump()
             let _ = p.parse_expr(2u64, depth + 1u64)
@@ -3192,11 +3281,15 @@ priv fn Parser.parse_object_literal(mut p: Parser, depth: u64) {
                 let _ = p.parse_expr(0u64, depth + 1u64)
                 if p.lex.cur.kind is .RBracket { p.bump() }
             } else if p.lex.cur.kind is .StrLit || (p.lex.cur.kind is .NumLit) {
+                if p.lex.cur.kind is .StrLit {
+                    key_name = Span { start: p.lex.cur.start + 1u32, end: p.lex.cur.end - 1u32 }
+                }
                 p.bump()
             } else if p.lex.is_ident_like() {
                 if !is_method_mod && (p.lex.cur.kind is .Ident) {
                     key_ident_tok = .Some(p.lex.cur)
                 }
+                key_name = Span { start: p.lex.cur.start, end: p.lex.cur.end }
                 p.bump()
             }
 
@@ -3230,6 +3323,7 @@ priv fn Parser.parse_object_literal(mut p: Parser, depth: u64) {
                 }
             }
         }
+        if is_exports && p.last_end > before { p.push_named_item(TopItemKind.Decl, before, key_name) }
         if p.lex.cur.kind is .Comma {
             p.bump()
         } else if p.lex.cur.start == before && !(p.lex.cur.kind is .RBrace) {
@@ -3237,6 +3331,10 @@ priv fn Parser.parse_object_literal(mut p: Parser, depth: u64) {
         }
     }
     if p.lex.cur.kind is .RBrace { p.bump() }
+    if is_exports && !(p.lex.cur.kind is .Semi) && !(p.lex.cur.kind is .Eof) && !p.lex.cur.had_newline_before {
+        // `module.exports = { ... }.x`: the properties are not the exports
+        p.assigned.push(p.commonjs_root)
+    }
 }
 
 // =========================================================================

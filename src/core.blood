@@ -358,7 +358,8 @@ priv fn find_affected_internal(
         let changed_path: str = source_files[chf].file_path
         let base_path: str = base_path_of(source_files[chf])
         if analyzer.files.contains(changed_path) {
-            if base_sources.get_view(base_path) is .Some(base_source) {
+            if base_sources.get_view(base_path) is .Some(base_view) {
+                let base_source: str = base_view.clone()
                 let changes: domino.semantic.FileChanges = analyzer.find_changes_since_base(
                     changed_path,
                     base_path,
@@ -690,7 +691,8 @@ priv fn find_affected_internal(
                             if analyzer.exports.get_view(fp) is .Some(file_exps) {
                                 let ei: u64 = 0u64
                                 while ei < file_exps.len() {
-                                    if file_exps[ei].re_export_from is .Some(from_mod) {
+                                    if file_exps[ei].re_export_from is .Some(from_view) {
+                                        let from_mod: str = from_view.clone()
                                         if match_affected_dependency(from_mod, affected_deps, fp) is .Some(dep_name) {
                                             reexported_deps.push(move dep_name)
                                         }

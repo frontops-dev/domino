@@ -1,32 +1,11 @@
 // Syntax cases, in the style of regressions.test.mjs. Each app file uses something from `ui`, whose
 // exports all change. `second` imports from the app file.
 
-import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { join } from 'node:path'
 import test from 'node:test'
 
-import { DOMINO_BIN, git_in, tempdir, write } from './helpers.mjs'
+import { app_consumer, assert_affected, nested, project_json } from './helpers.mjs'
 
-function assertAffected(files, change, expected, timeout = 10_000) {
-  const root = tempdir()
-  const writeAll = (entries) => {
-    for (const [path, content] of Object.entries(entries)) write(join(root, path), content)
-  }
-  git_in(root, ['init', '-q', '-b', 'main'])
-  writeAll(files)
-  git_in(root, ['add', '.'])
-  git_in(root, ['commit', '-q', '-m', 'a'])
-  writeAll(change)
-  const result = spawnSync(DOMINO_BIN, ['affected', '--base', 'main', '--json'], {
-    cwd: root,
-    encoding: 'utf8',
-    timeout,
-  })
-  assert.ifError(result.error)
-  assert.equal(result.status, 0, result.stderr)
-  assert.deepStrictEqual(JSON.parse(result.stdout).sort(), expected)
-}
+const assertAffected = (files, change, expected) => assert_affected(files, change, expected, { timeout: 10_000 })
 
 const lib = (n) => `export const Events = { Login: ${n} } as const;
 export interface Opts { a: ${n} }
@@ -36,12 +15,6 @@ export const \u00dcber = () => ${n};
 export const declare = (...a: any[]) => ${n};
 `
 const LIB_CHANGE = { 'libs/ui/src/index.ts': lib(2) }
-const project = (name, sourceRoot) => JSON.stringify({ name, sourceRoot })
-const consumer = (name) =>
-  name === 'default'
-    ? "import probe from '@r/app';\nexport const z = probe;\n"
-    : `import { ${name} } from '@r/app';\nexport type Z = typeof ${name};\nexport const z = ${name};\n`
-
 function symbolWorkspace(source, { ext = 'ts', probe } = {}) {
   return {
     'nx.json': '{}',
@@ -51,13 +24,13 @@ function symbolWorkspace(source, { ext = 'ts', probe } = {}) {
         paths: { '@r/ui': ['libs/ui/src/index.ts'], '@r/app': [`apps/app/src/main.${ext}`] },
       },
     }),
-    'libs/ui/project.json': project('ui', 'libs/ui/src'),
+    'libs/ui/project.json': project_json('ui', 'libs/ui/src'),
     'libs/ui/src/index.ts': lib(1),
-    'apps/app/project.json': project('app', 'apps/app/src'),
+    'apps/app/project.json': project_json('app', 'apps/app/src'),
     [`apps/app/src/main.${ext}`]: source,
     ...(probe && {
-      'apps/b/project.json': project('second', 'apps/b/src'),
-      'apps/b/src/m.ts': consumer(probe),
+      'apps/b/project.json': project_json('second', 'apps/b/src'),
+      'apps/b/src/m.ts': app_consumer(probe),
     }),
   }
 }
@@ -70,12 +43,6 @@ const TSX = { ext: 'tsx' }
 const PROBE = { probe: 'probe' }
 const DEFAULT = { probe: 'default' }
 const AFTER = 'export const probe = () => helper();\n'
-
-const repeat = (depth, inner, wrap) => {
-  let out = inner
-  for (let i = 0; i < depth; i++) out = wrap(out, i)
-  return out
-}
 
 /** [name, source, options]: `ui`, `app` and, with `probe`, `second` are affected. */
 const CASES = [
@@ -217,11 +184,11 @@ const CASES = [
   ['line continuation in a module specifier', "import { helper } from '@r/u\\\ni';\nexport const probe = helper();\n", PROBE],
 
   // --- nesting deeper than the parser's limit
-  ['30 nested callbacks', `${H}declare const f: any;\nf(${repeat(30, 'helper()', (s) => `() => { f(${s}); }`)});\n`],
-  ['60 nested if statements', `${H}declare const f: any;\n${repeat(60, 'helper();', (s) => `if (f) { ${s} }`)}\n`],
+  ['30 nested callbacks', `${H}declare const f: any;\nf(${nested(30, 'helper()', (s) => `() => { f(${s}); }`)});\n`],
+  ['60 nested if statements', `${H}declare const f: any;\n${nested(60, 'helper();', (s) => `if (f) { ${s} }`)}\n`],
   [
     '20 nested JSX map calls',
-    `${W}declare const f: any;\nexport const probe = () => ${repeat(20, '<Widget />', (s) => `<a>{f.map((x: any) => (${s}))}</a>`)};\n`,
+    `${W}declare const f: any;\nexport const probe = () => ${nested(20, '<Widget />', (s) => `<a>{f.map((x: any) => (${s}))}</a>`)};\n`,
     { ...TSX, ...PROBE },
   ],
 ]

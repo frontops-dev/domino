@@ -1,18 +1,13 @@
 // Module resolution cases. Every expectation is what TypeScript (`ts.resolveModuleName`) or Node
 // resolves.
 
-import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { symlinkSync } from 'node:fs'
-import { join } from 'node:path'
 import test from 'node:test'
 
-import { DOMINO_BIN, git_in, tempdir, write } from './helpers.mjs'
+import { assert_affected, project_json } from './helpers.mjs'
 
 const X1 = 'export const x = 1;\n'
 const X2 = 'export const x = 2;\n'
 
-const project = (name, sourceRoot = `libs/${name}/src`) => JSON.stringify({ name, sourceRoot })
 const tsconfig = (paths, options = { baseUrl: '.' }) => JSON.stringify({ compilerOptions: { ...options, paths } })
 const pkg = (fields) => JSON.stringify({ name: '@acme/ui', ...fields })
 const use = (specifier) => `import { x } from '${specifier}';\nexport const y = x;\n`
@@ -20,33 +15,15 @@ const use = (specifier) => `import { x } from '${specifier}';\nexport const y = 
 /** `ui` and an `app` whose main.ts imports `x` from `specifier`; `files` adds to or replaces them. */
 const workspace = (specifier, files = {}) => ({
   'nx.json': '{}',
-  'libs/ui/project.json': project('ui'),
-  'apps/app/project.json': project('app', 'apps/app/src'),
+  'libs/ui/project.json': project_json('ui'),
+  'apps/app/project.json': project_json('app', 'apps/app/src'),
   'apps/app/src/main.ts': use(specifier),
   ...files,
 })
 
-/** Commit `files` (and `links`), change each file of `changed` from X1 to X2, compare the affected projects. */
-function check(files, changed, expected, { links = {}, ignored = {} } = {}) {
-  const root = tempdir()
-  git_in(root, ['init', '-q', '-b', 'main'])
-  for (const [path, content] of Object.entries(files)) write(join(root, path), content)
-  for (const [path, target] of Object.entries(links)) symlinkSync(target, join(root, path))
-  git_in(root, ['add', '.'])
-  git_in(root, ['commit', '-q', '-m', 'a'])
-  for (const [path, content] of Object.entries(ignored)) write(join(root, path), content)
-  for (const [path, content] of Object.entries(typeof changed === 'string' ? { [changed]: X2 } : changed)) {
-    write(join(root, path), content)
-  }
-  const result = spawnSync(DOMINO_BIN, ['affected', '--base', 'main', '--json'], {
-    cwd: root,
-    encoding: 'utf8',
-    timeout: 20_000,
-  })
-  assert.ifError(result.error)
-  assert.equal(result.status, 0, result.stderr)
-  assert.deepStrictEqual(JSON.parse(result.stdout).sort(), expected)
-}
+/** `changed` is the file to change from X1 to X2, or the new contents by path. */
+const check = (files, changed, expected, setup) =>
+  assert_affected(files, typeof changed === 'string' ? { [changed]: X2 } : changed, expected, setup)
 
 const BOTH = ['app', 'ui']
 const UP = '../../../libs/ui'
@@ -58,7 +35,7 @@ const UP = '../../../libs/ui'
 for (const sourceRoot of ['./libs/ui/src', './libs/ui', 'libs//ui/src', 'libs/ui/./src']) {
   test(`sourceRoot ${sourceRoot} is the same directory as its normalized form`, () => {
     check(
-      workspace(`${UP}/src/a`, { 'libs/ui/project.json': project('ui', sourceRoot), 'libs/ui/src/a.ts': X1 }),
+      workspace(`${UP}/src/a`, { 'libs/ui/project.json': project_json('ui', sourceRoot), 'libs/ui/src/a.ts': X1 }),
       'libs/ui/src/a.ts',
       BOTH,
     )
@@ -69,7 +46,7 @@ for (const sourceRoot of ['.', './', './src']) {
   test(`project at the workspace root with sourceRoot ${sourceRoot}`, () => {
     const { 'libs/ui/project.json': _, ...files } = workspace('../../../src/a')
     check(
-      { ...files, 'project.json': project('root', sourceRoot), 'src/a.ts': X1 },
+      { ...files, 'project.json': project_json('root', sourceRoot), 'src/a.ts': X1 },
       'src/a.ts',
       ['app', 'root'],
     )
@@ -81,7 +58,7 @@ test('barrel in a project whose sourceRoot starts with ./', () => {
     workspace('../../../libs/kit/src', {
       'tsconfig.base.json': tsconfig({ '@acme/ui': ['libs/ui/src/index.ts'] }),
       'libs/ui/src/index.ts': X1,
-      'libs/kit/project.json': project('kit', './libs/kit/src'),
+      'libs/kit/project.json': project_json('kit', './libs/kit/src'),
       'libs/kit/src/index.ts': "export { x } from '@acme/ui';\n",
     }),
     'libs/ui/src/index.ts',
@@ -119,7 +96,7 @@ test('a file name that contains #', () => {
 
 // `exports` applies to a package name. A relative import of the directory uses main, then index.
 const RELATIVE_DIR = {
-  'libs/ui/project.json': project('ui', 'libs/ui'),
+  'libs/ui/project.json': project_json('ui', 'libs/ui'),
   'libs/ui/package.json': pkg({ exports: './lib/main.ts' }),
   'libs/ui/index.ts': X1,
   'libs/ui/lib/main.ts': X1,
@@ -188,7 +165,7 @@ test('wildcard alias whose first target does not exist', () => {
   check(
     workspace('@acme/ui', {
       'tsconfig.base.json': tsconfig({ '@acme/*': ['dist/libs/*', 'libs/*/src'] }),
-      'libs/ui/project.json': project('nx-ui', 'libs/ui/src'),
+      'libs/ui/project.json': project_json('nx-ui', 'libs/ui/src'),
       'libs/ui/src/index.ts': X1,
     }),
     'libs/ui/src/index.ts',
@@ -199,7 +176,7 @@ test('wildcard alias whose first target does not exist', () => {
 const TWO_WILDCARDS = {
   'tsconfig.base.json': tsconfig({ '@acme/*': ['libs/other/src/*'], '@acme/ui/*': ['libs/ui/src/*'] }),
   'libs/ui/src/button.ts': X1,
-  'libs/other/project.json': project('other'),
+  'libs/other/project.json': project_json('other'),
   'libs/other/src/ui/button.ts': X1,
 }
 test('the wildcard with the longest prefix wins', () => {
@@ -309,7 +286,7 @@ for (const [key, target, specifier] of [
     check(
       workspace(specifier, {
         'tsconfig.base.json': tsconfig({ [key]: [target] }),
-        'libs/ui/project.json': project('nx-ui', 'libs/ui/src'),
+        'libs/ui/project.json': project_json('nx-ui', 'libs/ui/src'),
         'libs/ui/src/index.ts': X1,
       }),
       'libs/ui/src/index.ts',
@@ -347,7 +324,7 @@ for (const [name, specifier] of [
       workspace('', {
         'libs/ui/src/utils.ts': X1,
         'libs/ui/src/utils/index.ts': X1,
-        'libs/ui/src/utils/deep/project.json': project('deep', 'libs/ui/src/utils/deep'),
+        'libs/ui/src/utils/deep/project.json': project_json('deep', 'libs/ui/src/utils/deep'),
         'libs/ui/src/utils/deep/a.ts': use(specifier),
         'apps/app/src/main.ts': 'export const y = 1;\n',
       }),
@@ -365,7 +342,7 @@ test('dist built from a package without src does not hide the source entry named
   check(
     workspace('@acme/ui', {
       '.gitignore': 'dist\n',
-      'libs/ui/project.json': project('ui', 'libs/ui'),
+      'libs/ui/project.json': project_json('ui', 'libs/ui'),
       'libs/ui/package.json': pkg({ main: './dist/index.js', types: './index.ts' }),
       'libs/ui/index.ts': X1,
     }),

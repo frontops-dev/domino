@@ -8,25 +8,26 @@ import { join } from 'node:path'
 import test from 'node:test'
 
 import { discoverProjects, findAffected } from '../index.js'
-import { git_in, runCli, symlinkSync, tempdir, write } from './helpers.mjs'
+import {
+  app_consumer,
+  apply_files,
+  assert_affected,
+  CHANGE_A,
+  commit_files,
+  git_in,
+  nested,
+  PACKAGES,
+  PNPM_ALIAS_WORKSPACE,
+  project_json,
+  runCli,
+  rush_json,
+  WORKSPACE_FILES,
+} from './helpers.mjs'
 
-/**
- * Commit `files` and the symlinks `links` (path to target) on `main`, set the git `config`, write
- * `ignored` (untracked build output), then apply `change` to the working tree without committing it.
- */
-function scaffold(files, change, { ignored = {}, links = {}, config = {} } = {}) {
-  const root = tempdir()
-  const writeAll = (entries) => {
-    for (const [path, content] of Object.entries(entries)) write(join(root, path), content)
-  }
-  git_in(root, ['init', '-q'])
-  writeAll(files)
-  for (const [path, target] of Object.entries(links)) symlinkSync(target, join(root, path))
-  git_in(root, ['add', '.'])
-  git_in(root, ['commit', '-q', '-m', 'a'])
-  for (const [key, value] of Object.entries(config)) git_in(root, ['config', key, value])
-  writeAll(ignored)
-  writeAll(change)
+/** `commit_files`, then apply `change` to the working tree without committing it. */
+function scaffold(files, change, setup) {
+  const root = commit_files(files, setup)
+  apply_files(root, change)
   return root
 }
 
@@ -34,25 +35,15 @@ function run(root, args = ['--json'], { timeout = 20_000, env } = {}) {
   return runCli(root, ['affected', '--base', 'main', ...args], env, timeout)
 }
 
-function assertAffected(files, change, expected, { timeout, env, ...setup } = {}) {
-  const result = run(scaffold(files, change, setup), ['--json'], {
-    timeout,
-    env,
-  })
-  assert.equal(result.status, 0, result.stderr)
-  assert.deepStrictEqual(JSON.parse(result.stdout).sort(), expected)
-}
-
-const project = (name, sourceRoot = `libs/${name}/src`) => JSON.stringify({ name, sourceRoot })
 const tsconfig = (paths) => JSON.stringify({ compilerOptions: { baseUrl: '.', paths } })
 
 /** `ui` (a library) and `app`, whose main.ts is `source`. */
 const workspace = (paths, source, extra = {}) => ({
   'nx.json': '{}',
   'tsconfig.base.json': tsconfig(paths),
-  'libs/ui/project.json': project('ui'),
+  'libs/ui/project.json': project_json('ui'),
   'libs/ui/src/index.ts': 'export const x = 1;\n',
-  'apps/app/project.json': project('app', 'apps/app/src'),
+  'apps/app/project.json': project_json('app', 'apps/app/src'),
   'apps/app/src/main.ts': source,
   ...extra,
 })
@@ -84,11 +75,11 @@ const ALIASES = [
 ]
 
 for (const [name, paths, source, expected] of ALIASES) {
-  test(name, () => assertAffected(workspace(paths, source), CHANGE, expected))
+  test(name, () => assert_affected(workspace(paths, source), CHANGE, expected))
 }
 
 test('tsconfig extends array with a shared base', () => {
-  assertAffected(
+  assert_affected(
     workspace(EXACT, IMPORT_UI, {
       'common.json': tsconfig(EXACT),
       'left.json': '{"extends":"./common.json","compilerOptions":{"paths":{}}}',
@@ -106,7 +97,7 @@ const DIR_ALIAS = { '@acme/ui': ['libs/ui'] }
 function packageDirWorkspace(packageJson, extra, { keepSrc = false, paths = DIR_ALIAS } = {}) {
   const files = workspace(paths, IMPORT_UI, {
     'libs/ui/package.json': packageJson,
-    'libs/ui/project.json': project('ui', 'libs/ui'),
+    'libs/ui/project.json': project_json('ui', 'libs/ui'),
     ...extra,
   })
   if (!keepSrc) delete files['libs/ui/src/index.ts']
@@ -117,12 +108,12 @@ const X1 = 'export const x=1;\n'
 const X2 = 'export const x=2;\n'
 
 test('package main pointing at a directory, sourceRoot on that directory', () => {
-  assertAffected(
+  assert_affected(
     packageDirWorkspace(
       '{"name":"@acme/ui","main":"lib"}',
       {
         'libs/ui/lib/index.ts': X1,
-        'libs/ui/project.json': project('ui', 'libs/ui/lib'),
+        'libs/ui/project.json': project_json('ui', 'libs/ui/lib'),
       },
       { keepSrc: true },
     ),
@@ -132,7 +123,7 @@ test('package main pointing at a directory, sourceRoot on that directory', () =>
 })
 
 test('package main pointing at a directory, no src', () => {
-  assertAffected(
+  assert_affected(
     packageDirWorkspace('{"name":"@acme/ui","main":"lib"}', {
       'libs/ui/lib/index.ts': X1,
     }),
@@ -143,7 +134,7 @@ test('package main pointing at a directory, no src', () => {
 
 // Rust 2.2.2 ignored `exports` here and missed `app`.
 test('package exports with a types condition first', () => {
-  assertAffected(
+  assert_affected(
     packageDirWorkspace('{"name":"@acme/ui","exports":{".":{"types":"./lib/main.ts","import":"./dist/main.js"}}}', {
       'libs/ui/lib/main.ts': X1,
     }),
@@ -165,7 +156,7 @@ for (const [name, exports] of EXPORTS) {
     ['by package name', {}],
   ]) {
     test(`package exports: ${name}, ${how}`, () => {
-      assertAffected(
+      assert_affected(
         packageDirWorkspace(JSON.stringify({ name: '@acme/ui', exports }), { 'libs/ui/lib/main.ts': X1 }, { paths }),
         { 'libs/ui/lib/main.ts': X2 },
         BOTH,
@@ -195,14 +186,14 @@ for (const [how, specifier, paths, imported, other] of [
       },
       { paths },
     )
-    assertAffected(files, { [`libs/ui/${imported}`]: X2 }, BOTH)
-    assertAffected(files, { [`libs/ui/${other}`]: X2 }, ['ui'])
+    assert_affected(files, { [`libs/ui/${imported}`]: X2 }, BOTH)
+    assert_affected(files, { [`libs/ui/${other}`]: X2 }, ['ui'])
   })
 }
 
 // Also missed by Rust 2.2.2.
 test('package exports: an exact subpath', () => {
-  assertAffected(
+  assert_affected(
     packageDirWorkspace(
       JSON.stringify({
         name: '@acme/ui',
@@ -229,7 +220,7 @@ const SRC_PACKAGE = [
 
 for (const [name, fields, file, subpath] of SRC_PACKAGE) {
   test(`package with src and no index: ${name}`, () => {
-    assertAffected(
+    assert_affected(
       packageDirWorkspace(
         JSON.stringify({ name: '@acme/ui', ...fields }),
         {
@@ -256,7 +247,7 @@ const NESTED_NAMES = packageDirWorkspace(
       name: 'ui/button',
       main: './src/main.ts',
     }),
-    'libs/ui-button/project.json': project('ui/button', 'libs/ui-button/src'),
+    'libs/ui-button/project.json': project_json('ui/button', 'libs/ui-button/src'),
     'libs/ui-button/src/main.ts': X1,
     'apps/app/src/main.ts': "import {x} from 'ui/button'; console.log(x)\n",
   },
@@ -265,15 +256,15 @@ const NESTED_NAMES = packageDirWorkspace(
 
 // Rust 2.2.2 missed `app` here too.
 test('project names ui and ui/button: the longest name is the one imported', () => {
-  assertAffected(NESTED_NAMES, { 'libs/ui-button/src/main.ts': X2 }, ['app', 'ui/button'])
+  assert_affected(NESTED_NAMES, { 'libs/ui-button/src/main.ts': X2 }, ['app', 'ui/button'])
 })
 
 test('project names ui and ui/button: the shorter name is not', () => {
-  assertAffected(NESTED_NAMES, { 'libs/ui/src/button-entry.ts': X2 }, ['ui'])
+  assert_affected(NESTED_NAMES, { 'libs/ui/src/button-entry.ts': X2 }, ['ui'])
 })
 
 test('stale dist named by package exports does not hide the source entry', () => {
-  assertAffected(
+  assert_affected(
     packageDirWorkspace('{"name":"@acme/ui","main":"./index.ts","exports":"./dist/index.js"}', {
       'libs/ui/index.ts': X1,
       '.gitignore': 'dist\n',
@@ -289,7 +280,7 @@ for (const [how, specifier, paths] of [
   ['by a relative path', '../../../libs/ui', {}],
 ]) {
   test(`built dist named by package main does not hide the source in exports, ${how}`, () => {
-    assertAffected(
+    assert_affected(
       packageDirWorkspace(
         '{"name":"@acme/ui","main":"./dist/index.js","exports":"./lib/main.ts"}',
         {
@@ -307,11 +298,11 @@ for (const [how, specifier, paths] of [
 }
 
 test('import with a unicode escape in the specifier', () => {
-  assertAffected(workspace(EXACT, "import {x} from '@acme/\\u0075i'; console.log(x)\n"), CHANGE, BOTH)
+  assert_affected(workspace(EXACT, "import {x} from '@acme/\\u0075i'; console.log(x)\n"), CHANGE, BOTH)
 })
 
 test('directory import with a trailing slash does not resolve to the sibling file', () => {
-  assertAffected(
+  assert_affected(
     workspace({}, "import {x} from '../../../libs/ui/src/utils/'; console.log(x)\n", {
       'libs/ui/src/utils.ts': 'export const x=0;\n',
       'libs/ui/src/utils/index.ts': X1,
@@ -322,7 +313,7 @@ test('directory import with a trailing slash does not resolve to the sibling fil
 })
 
 test('foo.d.ts wins over foo/index.ts', () => {
-  assertAffected(
+  assert_affected(
     workspace({}, "import {x} from '../../../libs/ui/src/types'; console.log(x)\n", {
       'libs/ui/src/types.d.ts': X1,
       'libs/ui/src/types/index.ts': X1,
@@ -338,7 +329,7 @@ const RELATIVE = '../../../libs/ui/src'
 /** `app` imports `specifier`, which must stand for libs/ui/src/`file`. */
 function assertImports(specifier, file, { paths = {}, extra = {}, links } = {}) {
   const source = `import {x} from ${JSON.stringify(specifier)}; console.log(x)\n`
-  assertAffected(
+  assert_affected(
     workspace(paths, source, { [`libs/ui/src/${file}`]: X1, ...extra }),
     { [`libs/ui/src/${file}`]: X2 },
     BOTH,
@@ -396,7 +387,7 @@ test('wildcard alias through a symlinked directory', posix, () => {
 })
 
 test('wildcard alias whose first target does not exist', () => {
-  assertAffected(workspace({ '@acme/*': ['dist/libs/*', 'libs/*/src'] }, IMPORT_UI), CHANGE, BOTH)
+  assert_affected(workspace({ '@acme/*': ['dist/libs/*', 'libs/*/src'] }, IMPORT_UI), CHANGE, BOTH)
 })
 
 test('the wildcard alias with the longest prefix wins', () => {
@@ -405,12 +396,12 @@ test('the wildcard alias with the longest prefix wins', () => {
     "import {x} from '@acme/ui/button'; console.log(x)\n",
     {
       'libs/ui/src/button.ts': X1,
-      'libs/other/project.json': project('other'),
+      'libs/other/project.json': project_json('other'),
       'libs/other/src/ui/button.ts': X1,
     },
   )
-  assertAffected(files, { 'libs/ui/src/button.ts': X2 }, BOTH)
-  assertAffected(files, { 'libs/other/src/ui/button.ts': X2 }, ['other'])
+  assert_affected(files, { 'libs/ui/src/button.ts': X2 }, BOTH)
+  assert_affected(files, { 'libs/other/src/ui/button.ts': X2 }, ['other'])
 })
 
 for (const [name, compilerOptions] of [
@@ -418,7 +409,7 @@ for (const [name, compilerOptions] of [
   ['relative to an inherited baseUrl', { baseUrl: '..', paths: EXACT }],
 ]) {
   test(`alias targets ${name}`, () => {
-    assertAffected(
+    assert_affected(
       workspace({}, IMPORT_UI, {
         'tsconfig.base.json': '{"extends":"./config/parent"}',
         'config/parent.json': JSON.stringify({ compilerOptions }),
@@ -437,9 +428,9 @@ const IMPORT_RELATIVE = `import {x} from '${RELATIVE}/index'; console.log(x)\n`
 
 for (const sourceRoot of ['./libs/ui/src', './libs/ui', 'libs//ui/src', 'libs/ui/./src', 'libs/./ui/src']) {
   test(`sourceRoot ${sourceRoot} is the same directory as its normalized form`, () => {
-    assertAffected(
+    assert_affected(
       workspace({}, IMPORT_RELATIVE, {
-        'libs/ui/project.json': project('ui', sourceRoot),
+        'libs/ui/project.json': project_json('ui', sourceRoot),
       }),
       CHANGE,
       BOTH,
@@ -450,12 +441,12 @@ for (const sourceRoot of ['./libs/ui/src', './libs/ui', 'libs//ui/src', 'libs/ui
 for (const sourceRoot of ['.', './', './src']) {
   // Rust 2.2.2 found `app` and forgot `root`.
   test(`project at the workspace root with sourceRoot ${sourceRoot}`, () => {
-    assertAffected(
+    assert_affected(
       {
         'nx.json': '{}',
-        'project.json': project('root', sourceRoot),
+        'project.json': project_json('root', sourceRoot),
         'src/a.ts': X1,
-        'apps/app/project.json': project('app', 'apps/app/src'),
+        'apps/app/project.json': project_json('app', 'apps/app/src'),
         'apps/app/src/main.ts': "import {x} from '../../../src/a'; console.log(x)\n",
       },
       { 'src/a.ts': X2 },
@@ -465,9 +456,9 @@ for (const sourceRoot of ['.', './', './src']) {
 }
 
 test('barrel in a project whose sourceRoot starts with ./', () => {
-  assertAffected(
+  assert_affected(
     workspace(EXACT, "import {x} from '../../../libs/kit/src'; console.log(x)\n", {
-      'libs/kit/project.json': project('kit', './libs/kit/src'),
+      'libs/kit/project.json': project_json('kit', './libs/kit/src'),
       'libs/kit/src/index.ts': "export {x} from '@acme/ui'\n",
     }),
     CHANGE,
@@ -481,7 +472,7 @@ test('rush projectFolder that starts with ./', () => {
     packageName,
     projectFolder,
   })
-  assertAffected(
+  assert_affected(
     {
       'rush.json': JSON.stringify({
         projects: [folder('ui', './libs/ui'), folder('app', './apps/app')],
@@ -520,7 +511,7 @@ test('Node API: project roots may be spelled with ./ or be absolute', () => {
 })
 
 test('Node API: discoverProjects reports sourceRoot as written', () => {
-  const root = scaffold({ 'nx.json': '{}', 'libs/ui/project.json': project('ui', './libs/ui/src') }, {})
+  const root = scaffold({ 'nx.json': '{}', 'libs/ui/project.json': project_json('ui', './libs/ui/src') }, {})
   assert.deepStrictEqual(
     discoverProjects(root).map((p) => p.sourceRoot),
     ['./libs/ui/src'],
@@ -530,14 +521,6 @@ test('Node API: discoverProjects reports sourceRoot as written', () => {
 // ---------------------------------------------------------------------------
 // Workspace discovery and lockfiles
 // ---------------------------------------------------------------------------
-
-const PACKAGES = {
-  'packages/a/package.json': '{"name":"a"}',
-  'packages/a/index.ts': 'export const a = 1\n',
-  'packages/b/package.json': '{"name":"b"}',
-  'packages/b/index.ts': "import {a} from '../a/index'\nexport const b = a\n",
-}
-const CHANGE_A = { 'packages/a/index.ts': 'export const a = 2\n' }
 
 // Rust 2.2.2 found no projects in these.
 for (const [name, files] of [
@@ -550,7 +533,7 @@ for (const [name, files] of [
   ],
 ]) {
   test(`${name} with a leading ./`, () => {
-    assertAffected(
+    assert_affected(
       {
         ...files,
         'libs/ui/package.json': '{"name":"ui"}',
@@ -567,13 +550,13 @@ for (const [name, files] of [
 test('yarn lockfile change with a ./packages/* workspaces glob', () => {
   const lock = (version) =>
     `# yarn lockfile v1\n\n\nlodash@^4.0.0:\n  version "${version}"\n  resolved "https://e.com/${version}.tgz"\n`
-  assertAffected(
+  assert_affected(
     {
       'nx.json': '{}',
       'package.json': '{"name":"r","workspaces":["./packages/*"]}',
       'yarn.lock': lock('4.1.0'),
       'packages/a/package.json': '{"name":"a","dependencies":{"lodash":"^4.0.0"}}',
-      'packages/a/project.json': project('a', 'packages/a/src'),
+      'packages/a/project.json': project_json('a', 'packages/a/src'),
       'packages/a/src/index.ts': "import l from 'lodash'; export const q=l;\n",
     },
     { 'yarn.lock': lock('4.2.0') },
@@ -597,27 +580,19 @@ test('pnpm-workspace.yaml without packages is an error', () => {
 })
 
 test('pnpm-workspace.yaml with a YAML alias for packages', () => {
-  const list = { 'package.json': '{}', 'pnpm-workspace.yaml': 'x: &globs\n  - packages/*\npackages: *globs\n' }
-  assertAffected({ ...PACKAGES, ...list }, CHANGE_A, ['a', 'b'])
+  assert_affected({ ...PACKAGES, ...PNPM_ALIAS_WORKSPACE }, CHANGE_A, ['a', 'b'])
 })
 
-const WORKSPACE_FILES = {
-  'package.json': (workspaces) => ({ 'package.json': JSON.stringify({ name: 'root', workspaces }) }),
-  'package.json, object form': (packages) => ({
-    'package.json': JSON.stringify({ name: 'root', workspaces: { packages } }),
-  }),
-  pnpm: (globs) => ({
-    'package.json': '{"name":"root"}',
-    'pnpm-workspace.yaml': `packages:\n${globs.map((glob) => `  - '${glob}'\n`).join('')}`,
-  }),
-  turbo: (workspaces) => ({ 'turbo.json': '{}', 'package.json': JSON.stringify({ name: 'root', workspaces }) }),
-}
-
 // Rust 2.2.2 found no projects in these.
-for (const [name, files] of Object.entries(WORKSPACE_FILES)) {
+for (const [name, kind] of [
+  ['package.json', 'npm'],
+  ['package.json, object form', 'npm object form'],
+  ['pnpm', 'pnpm'],
+  ['turbo', 'turbo'],
+]) {
   for (const glob of ['packages/*/', '{packages,apps}/*', 'packages/{a,b}']) {
     test(`workspaces glob ${glob} in ${name}`, () => {
-      assertAffected({ ...PACKAGES, ...files([glob]) }, CHANGE_A, ['a', 'b'])
+      assert_affected({ ...PACKAGES, ...WORKSPACE_FILES[kind]([glob]) }, CHANGE_A, ['a', 'b'])
     })
   }
 }
@@ -625,14 +600,13 @@ for (const [name, files] of Object.entries(WORKSPACE_FILES)) {
 // Rust 2.2.2 required a name.
 test('workspace root package.json without a name', () => {
   const root = { 'package.json': '{"private":true,"workspaces":["packages/*"]}' }
-  assertAffected({ ...PACKAGES, ...root }, CHANGE_A, ['a', 'b'])
+  assert_affected({ ...PACKAGES, ...root }, CHANGE_A, ['a', 'b'])
 })
 
 // rush.json has comments by default; Rust 2.2.2 failed to parse them.
 test('rush.json with comments', () => {
-  const projects = ['a', 'b'].map((n) => ({ packageName: n, projectFolder: `packages/${n}` }))
-  const rush = { 'rush.json': `/* Rush */\n// config\n${JSON.stringify({ projects })}\n` }
-  assertAffected({ ...PACKAGES, ...rush }, CHANGE_A, ['a', 'b'])
+  const rush = { 'rush.json': rush_json('', '/* Rush */\n// config\n') }
+  assert_affected({ ...PACKAGES, ...rush }, CHANGE_A, ['a', 'b'])
 })
 
 test('rush.json without a usable project list is an error', () => {
@@ -653,11 +627,11 @@ test('rush.json without a usable project list is an error', () => {
 // Rust 2.2.2 skipped these projects.
 for (const [name, content] of [
   ['comments and a trailing comma', '{ // ui\n  "name": "ui",\n  "sourceRoot": "libs/ui/src", /* x */\n}\n'],
-  ['a byte order mark', `\uFEFF${project('ui')}`],
+  ['a byte order mark', `\uFEFF${project_json('ui')}`],
   ['a null target', '{"name":"ui","sourceRoot":"libs/ui/src","targets":{"build":null}}'],
 ]) {
   test(`project.json with ${name}`, () => {
-    assertAffected(workspace(EXACT, IMPORT_UI, { 'libs/ui/project.json': content }), CHANGE, BOTH)
+    assert_affected(workspace(EXACT, IMPORT_UI, { 'libs/ui/project.json': content }), CHANGE, BOTH)
   })
 }
 
@@ -665,7 +639,7 @@ for (const [name, content] of [
 test('namedInputs with a brace pattern', () => {
   const namedInputs = { default: ['{workspaceRoot}/{babel,jest}.config.js'] }
   const files = { 'nx.json': JSON.stringify({ namedInputs }), 'babel.config.js': 'module.exports = 1\n' }
-  assertAffected(workspace(EXACT, IMPORT_UI, files), { 'babel.config.js': 'module.exports = 2\n' }, BOTH)
+  assert_affected(workspace(EXACT, IMPORT_UI, files), { 'babel.config.js': 'module.exports = 2\n' }, BOTH)
 })
 
 // `src/a.spec.ts` is the only file of `app` that imports `ui`.
@@ -678,7 +652,7 @@ for (const [name, pattern, expected] of [
       'apps/app/tsconfig.app.json': JSON.stringify({ exclude: [pattern] }),
       'apps/app/src/a.spec.ts': IMPORT_UI,
     }
-    assertAffected(workspace(EXACT, 'export {}\n', files), CHANGE, expected)
+    assert_affected(workspace(EXACT, 'export {}\n', files), CHANGE, expected)
   })
 }
 
@@ -756,7 +730,7 @@ for (const [name, file, lock] of [
 ]) {
   test(`lockfile change, ${name}`, () => {
     const files = { 'package.json': '{"name":"root","dependencies":{"debug":"^4.0.0"}}', [file]: lock('1.0.0') }
-    assertAffected(
+    assert_affected(
       workspace(EXACT, "import debug from 'debug'\nexport const y = debug\n", files),
       { [file]: lock('1.0.1') },
       ['app'],
@@ -780,14 +754,14 @@ for (const [key, value] of [
   ['core.quotePath', 'true'],
 ]) {
   test(`git config ${key}=${value}`, () => {
-    assertAffected(workspace(EXACT, IMPORT_UI), CHANGE, BOTH, {
+    assert_affected(workspace(EXACT, IMPORT_UI), CHANGE, BOTH, {
       config: { [key]: value },
     })
   })
 }
 
 test('GIT_EXTERNAL_DIFF is ignored', posix, () => {
-  assertAffected(workspace(EXACT, IMPORT_UI), CHANGE, BOTH, {
+  assert_affected(workspace(EXACT, IMPORT_UI), CHANGE, BOTH, {
     env: { GIT_EXTERNAL_DIFF: 'true' },
   })
 })
@@ -795,7 +769,7 @@ test('GIT_EXTERNAL_DIFF is ignored', posix, () => {
 // Rust 2.2.2 counted the lines between two joined hunks as changed.
 test('git config diff.interHunkContext does not widen the change', () => {
   const lib = (n) => `export const a = ${n}\n\nexport const x = 1\n\nexport const c = ${n}\n`
-  assertAffected(
+  assert_affected(
     workspace(EXACT, IMPORT_UI, { 'libs/ui/src/index.ts': lib(1) }),
     { 'libs/ui/src/index.ts': lib(2) },
     ['ui'],
@@ -805,7 +779,7 @@ test('git config diff.interHunkContext does not widen the change', () => {
 
 // A textconv filter shows something other than the lines of the file.
 test('git config diff.<driver>.textconv is ignored', posix, () => {
-  assertAffected(workspace(EXACT, IMPORT_UI, { '.gitattributes': '*.ts diff=upper\n' }), CHANGE, BOTH, {
+  assert_affected(workspace(EXACT, IMPORT_UI, { '.gitattributes': '*.ts diff=upper\n' }), CHANGE, BOTH, {
     config: { 'diff.upper.textconv': 'true' },
   })
 })
@@ -813,7 +787,7 @@ test('git config diff.<driver>.textconv is ignored', posix, () => {
 // Git prints "Binary files differ" for these, without line numbers. Rust 2.2.2 missed `app`.
 for (const attribute of ['-diff', 'binary']) {
   test(`generated source marked ${attribute} in .gitattributes is traced`, () => {
-    assertAffected(
+    assert_affected(
       workspace(EXACT, IMPORT_UI, {
         '.gitattributes': `*.gen.ts ${attribute}\n`,
         'libs/ui/src/index.ts': "export * from './api [v1].gen'\n",
@@ -827,7 +801,7 @@ for (const attribute of ['-diff', 'binary']) {
 
 test('source with a NUL character is traced', () => {
   const lib = (n) => `const separator = '\0'\nexport const x = ${n}\n`
-  assertAffected(
+  assert_affected(
     workspace(EXACT, IMPORT_UI, { 'libs/ui/src/index.ts': lib(1) }),
     { 'libs/ui/src/index.ts': lib(2) },
     BOTH,
@@ -835,7 +809,7 @@ test('source with a NUL character is traced', () => {
 })
 
 test('a binary asset is still only a changed file', () => {
-  assertAffected(workspace(EXACT, IMPORT_UI, { 'libs/ui/src/logo.png': '\0a' }), { 'libs/ui/src/logo.png': '\0b' }, [
+  assert_affected(workspace(EXACT, IMPORT_UI, { 'libs/ui/src/logo.png': '\0a' }), { 'libs/ui/src/logo.png': '\0b' }, [
     'ui',
   ])
 })
@@ -843,7 +817,7 @@ test('a binary asset is still only a changed file', () => {
 // Rust 2.2.2 missed `app`: it split the diff header at its last " b/".
 for (const dir of ['plan b', 'b b b']) {
   test(`changed file in the directory "${dir}"`, () => {
-    assertAffected(
+    assert_affected(
       workspace(EXACT, IMPORT_UI, {
         'libs/ui/src/index.ts': `export {x} from './${dir}/value'\n`,
         [`libs/ui/src/${dir}/value.ts`]: X1,
@@ -860,7 +834,7 @@ const decomposed = process.platform === 'darwin' ? [] : ['e\u0301']
 for (const dir of ['é', '日本', ...decomposed, '[id]', '(group)', '$x', '#h', 'a%20b', "it's", '-dash']) {
   // Rust 2.2.2 missed the non-ASCII ones.
   test(`changed file in the directory ${dir}`, () => {
-    assertAffected(
+    assert_affected(
       workspace(EXACT, IMPORT_UI, {
         'libs/ui/src/index.ts': `export {x} from ${JSON.stringify(`./${dir}/value`)}\n`,
         [`libs/ui/src/${dir}/value.ts`]: X1,
@@ -916,12 +890,12 @@ for (const [name, files, change] of [
   ],
   ['tsconfig.base.json', { 'tsconfig.base.json': latin1(`// caf\xe9\n${tsconfig(EXACT)}`) }, CHANGE],
 ]) {
-  test(`Latin-1 character in ${name}`, () => assertAffected(workspace(EXACT, IMPORT_UI, files), change, BOTH))
+  test(`Latin-1 character in ${name}`, () => assert_affected(workspace(EXACT, IMPORT_UI, files), change, BOTH))
 }
 
 test('a 5 MB line and a 20 MB file do not hide the change', () => {
   const filler = `export const blob = '${'a'.repeat(5_000_000)}'\n${'// filler filler\n'.repeat(900_000)}`
-  assertAffected(
+  assert_affected(
     workspace(EXACT, IMPORT_UI, { 'libs/ui/src/index.ts': filler + X1 }),
     { 'libs/ui/src/index.ts': filler + X2 },
     BOTH,
@@ -935,16 +909,16 @@ test('a 5 MB line and a 20 MB file do not hide the change', () => {
 
 test('parentheses nested around assignments', () => {
   const source = `import {x} from '@acme/ui'; let a; console.log(${'(a = '.repeat(32)}x${')'.repeat(32)})\n`
-  assertAffected(workspace(EXACT, source), CHANGE, BOTH)
+  assert_affected(workspace(EXACT, source), CHANGE, BOTH)
 })
 
 test('array literals nested 300 deep', () => {
   const source = `let q = ${'['.repeat(300)}1${']'.repeat(300)}\n${IMPORT_UI}`
-  assertAffected(workspace(EXACT, source), CHANGE, BOTH)
+  assert_affected(workspace(EXACT, source), CHANGE, BOTH)
 })
 
 test('comment between async and its arrow parameter', () => {
-  assertAffected(workspace(EXACT, "import {x} from '@acme/ui'; export const f = async/**/y => y + x;\n"), CHANGE, BOTH)
+  assert_affected(workspace(EXACT, "import {x} from '@acme/ui'; export const f = async/**/y => y + x;\n"), CHANGE, BOTH)
 })
 
 const LIB = `export enum Events { Login = 'a' }
@@ -975,12 +949,12 @@ function symbolWorkspace(source, { ext = 'tsx', second, extra = {} } = {}) {
       '@r/ui': ['libs/ui/src/index.ts'],
       '@r/app': [`apps/app/src/main.${ext}`],
     }),
-    'libs/ui/project.json': project('ui'),
+    'libs/ui/project.json': project_json('ui'),
     'libs/ui/src/index.ts': LIB,
-    'apps/app/project.json': project('app', 'apps/app/src'),
+    'apps/app/project.json': project_json('app', 'apps/app/src'),
     [`apps/app/src/main.${ext}`]: source,
     ...(second && {
-      'apps/b/project.json': project('second', 'apps/b/src'),
+      'apps/b/project.json': project_json('second', 'apps/b/src'),
       'apps/b/src/m.ts': second,
     }),
     ...extra,
@@ -1067,7 +1041,7 @@ const SYMBOL_CASES = [
 ]
 
 for (const [name, source, options, expected = BOTH] of SYMBOL_CASES) {
-  test(name, () => assertAffected(symbolWorkspace(source, options), LIB_CHANGE, expected))
+  test(name, () => assert_affected(symbolWorkspace(source, options), LIB_CHANGE, expected))
 }
 
 const HELPER = "import { helper } from '@r/ui';\n"
@@ -1075,18 +1049,7 @@ const OPTS = "import { Opts } from '@r/ui';\n"
 const EVENTS = "import { Events } from '@r/ui';\n"
 const C = 'declare const c: any;\n'
 const F = 'declare const f: any;\n'
-/** A project importing `name` from the app file. */
-const consumer = (name) =>
-  name === 'default'
-    ? "import probe from '@r/app';\nexport const z = probe;\n"
-    : `import { ${name} } from '@r/app';\nexport type Z = typeof ${name};\nexport const z = ${name};\n`
 const PROBE = 'export const probe = () => helper();\n'
-
-const nested = (depth, inner, wrap) => {
-  let out = inner
-  for (let i = 0; i < depth; i++) out = wrap(out)
-  return out
-}
 
 /** [name, source, name that `second` imports from the app file (optional), extension, expected]. */
 const SYNTAX_CASES = [
@@ -1281,7 +1244,7 @@ const SYNTAX_CASES = [
 
 for (const [name, source, probe, ext = 'ts', expected = probe ? ALL : BOTH] of SYNTAX_CASES) {
   test(`syntax: ${name}`, () => {
-    assertAffected(symbolWorkspace(source, { ext, second: probe && consumer(probe) }), LIB_CHANGE, expected)
+    assert_affected(symbolWorkspace(source, { ext, second: probe && app_consumer(probe) }), LIB_CHANGE, expected)
   })
 }
 
@@ -1301,8 +1264,8 @@ for (const [name, source, probe = 'probe'] of [
   ['using declaration', `${F}using p = f(OLD);\nexport const probe = () => p;\n`],
 ]) {
   test(`changed line: ${name}`, () => {
-    assertAffected(
-      symbolWorkspace(source.replace('OLD', '1'), { ext: 'ts', second: consumer(probe) }),
+    assert_affected(
+      symbolWorkspace(source.replace('OLD', '1'), { ext: 'ts', second: app_consumer(probe) }),
       { 'apps/app/src/main.ts': source.replace('OLD', '2') },
       ['app', 'second'],
     )
@@ -1310,7 +1273,7 @@ for (const [name, source, probe = 'probe'] of [
 }
 
 test('asset reference after an apostrophe inside a string', () => {
-  assertAffected(
+  assert_affected(
     symbolWorkspace('export const n=1;\n', {
       ext: 'ts',
       extra: {
@@ -1329,7 +1292,7 @@ for (const depth of [12, 16, 20, 28]) {
     let element = '<B/>'
     for (let i = 0; i < depth; i++) element = `<A x={[${element}]}/>`
     const source = `${WIDGET}export const P = () => ${element};\nexport const Q = () => <Widget/>;\n`
-    assertAffected(symbolWorkspace(source), LIB_CHANGE, BOTH, {
+    assert_affected(symbolWorkspace(source), LIB_CHANGE, BOTH, {
       timeout: 10_000,
     })
   })
@@ -1339,7 +1302,7 @@ for (const depth of [12, 16, 20, 28]) {
 // would own every file and be affected by any change.
 test('Nx packages selected by ** do not include the workspace root', () => {
   const root = { 'nx.json': '{}', 'package.json': '{"name":"root","workspaces":["**"]}' }
-  assertAffected({ ...PACKAGES, ...root }, CHANGE_A, ['a', 'b'])
+  assert_affected({ ...PACKAGES, ...root }, CHANGE_A, ['a', 'b'])
 })
 
 test('tsconfig exclude inherited through an extends with a dot in its name and no .json', () => {
@@ -1348,7 +1311,7 @@ test('tsconfig exclude inherited through an extends with a dot in its name and n
     'apps/app/tsconfig.app.json': '{"extends":"../../tsconfig.paths"}',
     'apps/app/src/a.spec.ts': IMPORT_UI,
   }
-  assertAffected(workspace(EXACT, 'export {}\n', files), CHANGE, ['ui'])
+  assert_affected(workspace(EXACT, 'export {}\n', files), CHANGE, ['ui'])
 })
 
 // `exports` naming build output. Without the source at the same path, Rust 2.2.2 misses `a` too.
@@ -1398,10 +1361,10 @@ for (const [name, fields, specifier, output] of OUTPUT_EXPORTS) {
     ['built', { [`packages/lib/${output}`]: 'export const u = 1;\n' }],
   ]) {
     test(`build output named by ${name} leads to its source, ${state}`, () => {
-      assertAffected(outputWorkspace(fields, specifier), UTIL_CHANGE, ['@x/a', '@x/lib'], { ignored })
+      assert_affected(outputWorkspace(fields, specifier), UTIL_CHANGE, ['@x/a', '@x/lib'], { ignored })
     })
     test(`build output named by ${name} does not lead to src/index, ${state}`, () => {
-      assertAffected(outputWorkspace(fields, specifier), LIB_INDEX_CHANGE, ['@x/lib'], { ignored })
+      assert_affected(outputWorkspace(fields, specifier), LIB_INDEX_CHANGE, ['@x/lib'], { ignored })
     })
   }
 }
@@ -1414,20 +1377,20 @@ for (const [state, ignored] of [
   const files = () => outputWorkspace({ main: './dist/internal/util.js' }, '@x/lib')
 
   test(`build output named by main: an existing src/index wins, ${state}`, () => {
-    assertAffected(files(), LIB_INDEX_CHANGE, ['@x/a', '@x/lib'], { ignored })
-    assertAffected(files(), UTIL_CHANGE, ['@x/lib'], { ignored })
+    assert_affected(files(), LIB_INDEX_CHANGE, ['@x/a', '@x/lib'], { ignored })
+    assert_affected(files(), UTIL_CHANGE, ['@x/lib'], { ignored })
   })
   test(`build output named by main leads to its source without a src/index, ${state}`, () => {
     const { 'packages/lib/src/index.ts': _, ...withoutIndex } = files()
-    assertAffected(withoutIndex, UTIL_CHANGE, ['@x/a', '@x/lib'], { ignored })
+    assert_affected(withoutIndex, UTIL_CHANGE, ['@x/a', '@x/lib'], { ignored })
   })
 }
 
 test('build output without a source at the same path does not lead to src/index', () => {
   const files = outputWorkspace({ exports: { './gone': './dist/gone.js' } }, '@x/lib/gone')
   const ignored = { 'packages/lib/dist/gone.js': 'export const u = 1;\n' }
-  assertAffected(files, LIB_INDEX_CHANGE, ['@x/lib'])
-  assertAffected(files, LIB_INDEX_CHANGE, ['@x/lib'], { ignored })
+  assert_affected(files, LIB_INDEX_CHANGE, ['@x/lib'])
+  assert_affected(files, LIB_INDEX_CHANGE, ['@x/lib'], { ignored })
 })
 
 test('build output of a package without src mirrors the package directory', () => {
@@ -1435,17 +1398,17 @@ test('build output of a package without src mirrors the package directory', () =
   delete files['packages/lib/src/index.ts']
   delete files['packages/lib/src/internal/util.ts']
   files['packages/lib/util.ts'] = 'export const u = 1;\n'
-  assertAffected(files, { 'packages/lib/util.ts': 'export const u = 2;\n' }, ['@x/a', '@x/lib'])
+  assert_affected(files, { 'packages/lib/util.ts': 'export const u = 2;\n' }, ['@x/a', '@x/lib'])
 })
 
 // `sources` of @x/lib, whose project.json sets `sourceRoot`. Each case names the file that
 // `specifier` stands for and one that it does not.
 const nxOutputWorkspace = (fields, specifier, sourceRoot, sources) => ({
   'nx.json': '{}',
-  'packages/lib/project.json': project('@x/lib', sourceRoot),
+  'packages/lib/project.json': project_json('@x/lib', sourceRoot),
   'packages/lib/package.json': JSON.stringify({ name: '@x/lib', ...fields }),
   ...Object.fromEntries(sources.map((path) => [`packages/lib/${path}`, 'export const u = 1;\n'])),
-  'packages/a/project.json': project('@x/a', 'packages/a/src'),
+  'packages/a/project.json': project_json('@x/a', 'packages/a/src'),
   'packages/a/src/index.ts': `import { u } from '${specifier}';\nexport const a = u;\n`,
 })
 
@@ -1495,7 +1458,7 @@ for (const [name, fields, specifier, sourceRoot, imported, other, extra = []] of
   test(name, () => {
     const files = nxOutputWorkspace(fields, specifier, sourceRoot, [imported, other, ...extra])
     const change = 'export const u = 2;\n'
-    assertAffected(files, { [`packages/lib/${imported}`]: change }, ['@x/a', '@x/lib'])
-    assertAffected(files, { [`packages/lib/${other}`]: change }, ['@x/lib'])
+    assert_affected(files, { [`packages/lib/${imported}`]: change }, ['@x/a', '@x/lib'])
+    assert_affected(files, { [`packages/lib/${other}`]: change }, ['@x/lib'])
   })
 }

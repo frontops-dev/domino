@@ -63,6 +63,14 @@ export function write(path, contents) {
 
 export const read = (path) => readFileSync(path, 'utf8')
 
+/** Write each file of `{ path: contents }` under `root`; null deletes it. */
+export function apply_files(root, files) {
+  for (const [path, contents] of Object.entries(files)) {
+    if (contents === null) rmSync(join(root, path))
+    else write(join(root, path), contents)
+  }
+}
+
 function runGit(dir, args) {
   const result = spawnSync('git', args, { cwd: dir, encoding: 'utf8' })
   if (result.status !== 0) {
@@ -92,6 +100,22 @@ export function git_in(dir, args) {
 /** A git command whose failure the test tolerates. */
 export const try_git = (dir, args) => spawnSync('git', args, { cwd: dir, encoding: 'utf8' })
 
+/**
+ * A new repository with `files` and the symlinks `links` (path to target) committed on `main`.
+ * Afterwards the git `config` is set and `ignored` (untracked build output) is written.
+ */
+export function commit_files(files, { links = {}, config = {}, ignored = {} } = {}) {
+  const root = tempdir()
+  git_in(root, ['init', '-q'])
+  apply_files(root, files)
+  for (const [path, target] of Object.entries(links)) symlinkSync(target, join(root, path))
+  git_in(root, ['add', '.'])
+  git_in(root, ['commit', '-q', '-m', 'initial'])
+  for (const [key, value] of Object.entries(config)) git_in(root, ['config', key, value])
+  apply_files(root, ignored)
+  return root
+}
+
 export const range = (start, end) => Array.from({ length: end - start }, (_, i) => start + i)
 export const isEmpty = (value) => value.length === 0
 export const J = (base, part) => (Array.isArray(base) ? base.join(part) : join(base, part))
@@ -114,6 +138,32 @@ export function runCli(cwd, args, env = {}, timeout = 60_000) {
   const result = spawnSync(DOMINO_BIN, args, { cwd, env: childEnv, encoding: 'utf8', timeout })
   if (result.error) throw result.error
   return result
+}
+
+/**
+ * Commit `files` (see `commit_files` for `setup`), apply `change` to the working tree without
+ * committing it, run `affected --base main --json` and compare the sorted projects with `expected`.
+ *
+ * `change` is `{ path: contents }` (see `apply_files`) or a function of the workspace root. `stage`
+ * runs `git add` after the change. `subdir` is where in the git repository the workspace is: `files`,
+ * `change` and the CLI's working directory are relative to it.
+ */
+export function assert_affected(
+  files,
+  change,
+  expected,
+  { args = [], env, timeout = 20_000, subdir = '', stage = false, ...setup } = {},
+) {
+  const placed = Object.entries(files).map(([path, contents]) => [join(subdir, path), contents])
+  const repo = commit_files(Object.fromEntries(placed), setup)
+  const root = join(repo, subdir)
+  if (typeof change === 'function') change(root)
+  else apply_files(root, change)
+  if (stage) git_in(repo, ['add', '-A'])
+  const result = runCli(root, ['affected', '--base', 'main', '--json', ...args], env, timeout)
+  assert.equal(result.status, 0, result.stderr)
+  assert.notEqual(result.stdout.trim(), '', 'no output at all: no project was discovered')
+  assert.deepStrictEqual(JSON.parse(result.stdout).sort(), expected)
 }
 
 /**
@@ -155,6 +205,60 @@ export function nx_project_files(projects) {
     ]),
   ]
 }
+
+// ---------------------------------------------------------------------------
+// Fixtures shared by the CLI case files
+// ---------------------------------------------------------------------------
+
+/** The contents of a `project.json`. */
+export const project_json = (name, sourceRoot = `libs/${name}/src`, extra = {}) =>
+  JSON.stringify({ name, sourceRoot, ...extra })
+
+/** A file that imports `name` from the app file, `@r/app`. */
+export const app_consumer = (name) =>
+  name === 'default'
+    ? "import probe from '@r/app';\nexport const z = probe;\n"
+    : `import { ${name} } from '@r/app';\nexport type Z = typeof ${name};\nexport const z = ${name};\n`
+
+/** `inner`, wrapped `depth` times by `wrap`. */
+export const nested = (depth, inner, wrap) => {
+  let out = inner
+  for (let i = 0; i < depth; i++) out = wrap(out)
+  return out
+}
+
+/** Two packages, `b` importing from `a`, without the files that make them a workspace. */
+export const PACKAGES = {
+  'packages/a/package.json': JSON.stringify({ name: 'a' }),
+  'packages/a/index.ts': 'export const a = 1;\n',
+  'packages/b/package.json': JSON.stringify({ name: 'b' }),
+  'packages/b/index.ts': "import { a } from '../a/index';\nexport const b = a;\n",
+}
+export const CHANGE_A = { 'packages/a/index.ts': 'export const a = 2;\n' }
+
+/** The files that declare a workspace with the given globs, by kind of workspace. */
+export const WORKSPACE_FILES = {
+  npm: (globs) => ({ 'package.json': JSON.stringify({ name: 'root', workspaces: globs }) }),
+  'npm object form': (globs) => ({
+    'package.json': JSON.stringify({ name: 'root', workspaces: { packages: globs } }),
+  }),
+  pnpm: (globs) => ({
+    'package.json': JSON.stringify({ name: 'root' }),
+    'pnpm-workspace.yaml': `packages:\n${globs.map((glob) => `  - '${glob}'\n`).join('')}`,
+  }),
+  turbo: (globs) => ({ 'turbo.json': '{}', 'package.json': JSON.stringify({ name: 'root', workspaces: globs }) }),
+}
+
+export const PNPM_ALIAS_WORKSPACE = {
+  'package.json': '{}',
+  'pnpm-workspace.yaml': 'x: &globs\n  - packages/*\npackages: *globs\n',
+}
+
+/** A `rush.json` for `PACKAGES`, with project folders `<prefix>packages/<name>`. */
+export const rush_json = (prefix, comment = '') =>
+  `${comment}${JSON.stringify({
+    projects: ['a', 'b'].map((n) => ({ packageName: n, projectFolder: `${prefix}packages/${n}` })),
+  })}\n`
 
 // ---------------------------------------------------------------------------
 // The three-project monorepo fixture

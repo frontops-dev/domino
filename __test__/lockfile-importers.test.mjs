@@ -1,32 +1,15 @@
 // Which files a lockfile change reaches: the importer that moved to another installed copy, what a
 // `require()` exposes, and optional peers. Rust 2.2.2 compares package names only.
 
-import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { git_in, runCli, tempdir, write } from './helpers.mjs'
+import { assert_affected, project_json } from './helpers.mjs'
 
 const json = JSON.stringify
-const project = (name, dir) => json({ name, sourceRoot: `${dir}/src` })
 
-/** `subdir` is where in the git repository the workspace is. */
-function assertAffected(files, change, expected, { args = [], subdir = '' } = {}) {
-  const repo = tempdir()
-  const root = join(repo, subdir)
-  const writeAll = (entries) => {
-    for (const [path, content] of Object.entries(entries)) write(join(root, path), content)
-  }
-  git_in(repo, ['init', '-q'])
-  writeAll(files)
-  git_in(repo, ['add', '.'])
-  git_in(repo, ['commit', '-q', '-m', 'a'])
-  writeAll(change)
-  git_in(repo, ['add', '.'])
-  const result = runCli(root, ['affected', '--base', 'main', '--json', ...args])
-  assert.equal(result.status, 0, result.stderr)
-  assert.deepStrictEqual(JSON.parse(result.stdout).sort(), expected)
-}
+const assertAffected = (files, change, expected, options) =>
+  assert_affected(files, change, expected, { stage: true, timeout: 60_000, ...options })
 
 /** Projects `one` and `two` in `apps/` and `root-user`, which has no manifest; all import `dep`. */
 const workspace = (dep) => ({
@@ -38,7 +21,7 @@ const workspace = (dep) => ({
       ['two', 'apps/two'],
       ['root-user', 'libs/root-user'],
     ].flatMap(([name, dir]) => [
-      [`${dir}/project.json`, project(name, dir)],
+      [`${dir}/project.json`, project_json(name, `${dir}/src`)],
       [`${dir}/src/index.ts`, `import x from '${dep}';\nexport const y = x;\n`],
     ]),
   ),
@@ -229,11 +212,11 @@ for (const [strategy, expected] of [
         ...Object.fromEntries(
           Object.entries(manifests).map(([dir, manifest]) => [join(dir, 'package.json'), json(manifest)]),
         ),
-        'apps/app/project.json': project('app', 'apps/app'),
+        'apps/app/project.json': project_json('app', 'apps/app/src'),
         'apps/app/src/index.ts': "import { y } from '../../../libs/ui/src/index';\nexport const z = y;\n",
-        'libs/own/project.json': project('own', 'libs/own'),
+        'libs/own/project.json': project_json('own'),
         'libs/own/src/index.ts': usesReact,
-        'libs/ui/project.json': project('ui', 'libs/ui'),
+        'libs/ui/project.json': project_json('ui'),
         'libs/ui/src/index.ts': usesReact,
         'package-lock.json': lock('18.0.0'),
       },
@@ -367,11 +350,11 @@ function requireRepo(source) {
     'nx.json': '{}',
     'package.json': '{}',
     'package-lock.json': npmLock({ 'node_modules/dep': { version: '1.0.0' } }, { dep: '1' }),
-    'libs/lib/project.json': project('lib', 'libs/lib'),
+    'libs/lib/project.json': project_json('lib'),
     'libs/lib/src/index.ts': source,
-    'libs/uses-it/project.json': project('uses-it', 'libs/uses-it'),
+    'libs/uses-it/project.json': project_json('uses-it'),
     'libs/uses-it/src/index.ts': user('withDep'),
-    'libs/uses-other/project.json': project('uses-other', 'libs/uses-other'),
+    'libs/uses-other/project.json': project_json('uses-other'),
     'libs/uses-other/src/index.ts': user('other'),
   }
 }
@@ -420,7 +403,7 @@ for (const [peer, expected] of [
         'nx.json': '{}',
         'package.json': '{}',
         'package-lock.json': lock('1.0.0'),
-        'libs/user/project.json': project('user', 'libs/user'),
+        'libs/user/project.json': project_json('user'),
         'libs/user/src/index.ts': "import dep from 'dep';\nexport const y = dep;\n",
       },
       { 'package-lock.json': lock('1.0.1') },
@@ -438,9 +421,9 @@ const twoDeps = (version) =>
 const usersOfTwoDeps = {
   'nx.json': '{}',
   'package.json': '{}',
-  'libs/a/project.json': project('a', 'libs/a'),
+  'libs/a/project.json': project_json('a'),
   'libs/a/src/index.ts': "import x from 'dep';\nexport const y = x;\n",
-  'libs/b/project.json': project('b', 'libs/b'),
+  'libs/b/project.json': project_json('b'),
   'libs/b/src/index.ts': "import x from 'other';\nexport const y = x;\n",
 }
 
@@ -497,9 +480,9 @@ for (const [title, change, expected] of [
         'nx.json': '{}',
         'package.json': json({ name: 'root', dependencies: { resolve: '^1.0.0', 'left-pad': '^1.0.0' } }),
         'yarn.lock': berry({}),
-        'libs/a/project.json': project('a', 'libs/a'),
+        'libs/a/project.json': project_json('a'),
         'libs/a/src/index.ts': "import x from 'resolve';\nexport const y = x;\n",
-        'libs/b/project.json': project('b', 'libs/b'),
+        'libs/b/project.json': project_json('b'),
         'libs/b/src/index.ts': "import x from 'left-pad';\nexport const y = x;\n",
       },
       { 'yarn.lock': berry(change) },
@@ -522,9 +505,9 @@ test('npm: a package becomes a workspace link while another copy of the version 
       'nx.json': '{}',
       'package.json': '{}',
       'package-lock.json': lock({ version: '1.0.0' }),
-      'libs/uses-a/project.json': project('uses-a', 'libs/uses-a'),
+      'libs/uses-a/project.json': project_json('uses-a'),
       'libs/uses-a/src/index.ts': "import x from 'a';\nexport const y = x;\n",
-      'libs/uses-ms/project.json': project('uses-ms', 'libs/uses-ms'),
+      'libs/uses-ms/project.json': project_json('uses-ms'),
       'libs/uses-ms/src/index.ts': "import x from 'ms';\nexport const y = x;\n",
     },
     { 'package-lock.json': lock({ resolved: 'libs/ms', link: true }) },

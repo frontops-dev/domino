@@ -1,14 +1,12 @@
 // Change tracing: git settings, changed line -> symbol, symbol -> dependents.
 
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { chmodSync, rmSync } from 'node:fs'
+import { chmodSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { DOMINO_BIN, git_in, tempdir, write } from './helpers.mjs'
+import { apply_files, assert_affected, commit_files, git_in, project_json, runCli, tempdir } from './helpers.mjs'
 
-const project = (name) => JSON.stringify({ name, sourceRoot: `libs/${name}/src` })
 const INDEX = 'libs/lib/src/index.ts'
 const XY = 'export const x = 1;\nexport const y = 1;\n'
 const XY2 = 'export const x = 2;\nexport const y = 1;\n'
@@ -21,50 +19,22 @@ const ALL = ['app', 'lib', 'other']
 const workspace = (lib, app = use('x'), extra = {}) => ({
   'nx.json': '{}',
   'tsconfig.base.json': JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@a/lib': [INDEX] } } }),
-  'libs/lib/project.json': project('lib'),
-  'libs/app/project.json': project('app'),
-  'libs/other/project.json': project('other'),
+  'libs/lib/project.json': project_json('lib'),
+  'libs/app/project.json': project_json('app'),
+  'libs/other/project.json': project_json('other'),
   [INDEX]: lib,
   'libs/app/src/main.ts': app,
   'libs/other/src/main.ts': use('y'),
   ...extra,
 })
 
-function commit(files) {
-  const root = tempdir()
-  git_in(root, ['init', '-q'])
-  apply(root, files)
-  git_in(root, ['add', '-A'])
-  git_in(root, ['commit', '-q', '-m', 'a'])
-  return root
-}
-
-/** Write each file; null deletes it. */
-function apply(root, files) {
-  for (const [path, content] of Object.entries(files)) {
-    if (content === null) rmSync(join(root, path))
-    else write(join(root, path), content)
-  }
-}
-
-function affected(root, { cwd = root, env = {}, args = ['--base', 'main'] } = {}) {
-  const result = spawnSync(DOMINO_BIN, ['affected', ...args, '--json'], {
-    cwd,
-    env: { ...process.env, ...env },
-    encoding: 'utf8',
-    timeout: 20_000,
-  })
-  assert.ifError(result.error)
+function affected(root, { cwd = root, args = ['--base', 'main'] } = {}) {
+  const result = runCli(cwd, ['affected', ...args, '--json'], {}, 20_000)
   assert.equal(result.status, 0, result.stderr)
   return JSON.parse(result.stdout).sort()
 }
 
-function check(files, change, expected, options) {
-  const root = commit(files)
-  if (typeof change === 'function') change(root)
-  else apply(root, change)
-  assert.deepStrictEqual(affected(root, options), expected)
-}
+const check = assert_affected
 
 // ---------------------------------------------------------------------------
 // 1. Git settings of the user must not change the result. A miss here is total: [] and exit 0.
@@ -82,7 +52,7 @@ for (const [key, value] of [
       workspace(XY),
       (root) => {
         git_in(root, ['config', key, value])
-        apply(root, { [INDEX]: XY2 })
+        apply_files(root, { [INDEX]: XY2 })
       },
       BOTH,
     )
@@ -98,7 +68,7 @@ test('a diff driver command from .gitattributes', () => {
     workspace(XY, use('x'), { '.gitattributes': '*.ts diff=up\n' }),
     (root) => {
       git_in(root, ['config', 'diff.up.command', 'true'])
-      apply(root, { [INDEX]: XY2 })
+      apply_files(root, { [INDEX]: XY2 })
     },
     BOTH,
   )
@@ -138,7 +108,7 @@ fixed(
   workspace(XY, use('x'), { '.gitattributes': '*.ts diff=up\n' }),
   (root) => {
     git_in(root, ['config', 'diff.up.textconv', 'wc -l <'])
-    apply(root, { [INDEX]: XY2 })
+    apply_files(root, { [INDEX]: XY2 })
   },
   BOTH,
 )
@@ -149,7 +119,7 @@ fixed(
   workspace('export const x = 1;\nexport const y = 1;\nexport const z = 1;\n'),
   (root) => {
     git_in(root, ['config', 'diff.interHunkContext', '10'])
-    apply(root, { [INDEX]: 'export const x = 2;\nexport const y = 1;\nexport const z = 2;\n' })
+    apply_files(root, { [INDEX]: 'export const x = 2;\nexport const y = 1;\nexport const z = 2;\n' })
   },
   BOTH,
 )
@@ -163,7 +133,7 @@ fixed(
 )
 
 fixed('empty file added', 'a diff without hunks is dropped', workspace(XY), (root) => {
-  apply(root, { 'libs/lib/src/empty.ts': '' })
+  apply_files(root, { 'libs/lib/src/empty.ts': '' })
   git_in(root, ['add', '-A'])
 }, ['lib'])
 
@@ -199,7 +169,7 @@ for (const [key, value] of [
       workspace(XY),
       (root) => {
         git_in(root, ['config', key, value])
-        apply(root, { [INDEX]: XY2 })
+        apply_files(root, { [INDEX]: XY2 })
       },
       BOTH,
     )
@@ -209,12 +179,12 @@ for (const [key, value] of [
 for (const dir of ['mono', 'my repo', '[m]', 'a/b']) {
   test(`workspace in the subfolder "${dir}" of the git repository`, () => {
     const files = Object.fromEntries(Object.entries(workspace(XY)).map(([k, v]) => [`${dir}/${k}`, v]))
-    const root = commit({ ...files, 'outside.ts': '1\n' })
+    const root = commit_files({ ...files, 'outside.ts': '1\n' })
     const cwd = join(root, dir)
-    apply(root, { 'outside.ts': '2\n' })
+    apply_files(root, { 'outside.ts': '2\n' })
     assert.deepStrictEqual(affected(root, { cwd }), [], 'a change outside the workspace')
     // A pure deletion reads the base revision, whose paths are relative to the repository root
-    apply(root, { [`${dir}/${INDEX}`]: 'export const y = 1;\n' })
+    apply_files(root, { [`${dir}/${INDEX}`]: 'export const y = 1;\n' })
     assert.deepStrictEqual(affected(root, { cwd }), BOTH)
   })
 }
@@ -224,9 +194,9 @@ test('committed on the branch, then reverted in the working tree', () => {
     workspace(XY),
     (root) => {
       git_in(root, ['checkout', '-q', '-b', 'f'])
-      apply(root, { [INDEX]: XY2 })
+      apply_files(root, { [INDEX]: XY2 })
       git_in(root, ['commit', '-q', '-am', 'b'])
-      apply(root, { [INDEX]: XY })
+      apply_files(root, { [INDEX]: XY })
     },
     [],
   )
@@ -237,10 +207,10 @@ test('detached head after merging main: only the branch side counts', () => {
     workspace(XY),
     (root) => {
       git_in(root, ['checkout', '-q', '-b', 'f'])
-      apply(root, { [INDEX]: XY2 })
+      apply_files(root, { [INDEX]: XY2 })
       git_in(root, ['commit', '-q', '-am', 'b'])
       git_in(root, ['checkout', '-q', 'main'])
-      apply(root, { 'libs/other/src/z.ts': 'export const z = 1;\n' })
+      apply_files(root, { 'libs/other/src/z.ts': 'export const z = 1;\n' })
       git_in(root, ['add', '-A'])
       git_in(root, ['commit', '-q', '-m', 'c'])
       git_in(root, ['checkout', '-q', 'f'])
@@ -256,7 +226,7 @@ test('no merge base: compares with the base itself', () => {
     workspace(XY),
     (root) => {
       git_in(root, ['checkout', '-q', '--orphan', 'f'])
-      apply(root, { [INDEX]: XY2 })
+      apply_files(root, { [INDEX]: XY2 })
       git_in(root, ['add', '-A'])
       git_in(root, ['commit', '-q', '-m', 'b'])
     },
@@ -265,9 +235,9 @@ test('no merge base: compares with the base itself', () => {
 })
 
 test('shallow clone and linked worktree', () => {
-  const origin = commit(workspace(XY))
+  const origin = commit_files(workspace(XY))
   git_in(origin, ['checkout', '-q', '-b', 'f'])
-  apply(origin, { [INDEX]: XY2 })
+  apply_files(origin, { [INDEX]: XY2 })
   git_in(origin, ['commit', '-q', '-am', 'b'])
   const clone = join(tempdir(), 'clone')
   git_in(origin, ['clone', '-q', '--depth', '1', '--no-single-branch', `file://${origin}`, clone])
@@ -331,17 +301,17 @@ for (const [name, source] of Object.entries(DECLARATIONS)) {
     const lines = source.split('\n')
     const app = `import { x } from '@a/lib';\nexport type U = typeof x;\nexport const u = x as any;\n`
     const wrap = (body) => `export const y = 1;\n${body.join('\n')}\n`
-    const root = commit(workspace(wrap(lines), app))
+    const root = commit_files(workspace(wrap(lines), app))
     lines.forEach((line, i) => {
       if (line.startsWith('export {')) return // a comment there changes no export
       const edited = [...lines]
       edited[i] = `${line} // edited`
-      apply(root, { [INDEX]: wrap(edited) })
+      apply_files(root, { [INDEX]: wrap(edited) })
       assert.deepStrictEqual(affected(root), BOTH, `edit line ${i + 1}: ${line}`)
       if (i === 0 || /^export (interface|class) x \{$/.test(line)) return // a line above the declaration is outside it
       if (/^export function/.test(line)) return
       const inserted = [...lines.slice(0, i), '  // inserted', ...lines.slice(i)]
-      apply(root, { [INDEX]: wrap(inserted) })
+      apply_files(root, { [INDEX]: wrap(inserted) })
       assert.deepStrictEqual(affected(root), BOTH, `insert before line ${i + 1}: ${line}`)
     })
   })
@@ -375,7 +345,7 @@ function randomGraph(seed) {
   const files = { 'nx.json': '{}' }
   const paths = {}
   for (const name of projects) {
-    files[`libs/${name}/project.json`] = project(name)
+    files[`libs/${name}/project.json`] = project_json(name)
     paths[`@w/${name}`] = [`libs/${name}/src/index.ts`]
     let barrel = modules
       .filter((m) => m.name === name)
@@ -448,8 +418,8 @@ function randomGraph(seed) {
 test('random dependency graphs with a known answer', () => {
   for (let seed = 1; seed <= 60; seed++) {
     const { files, change, expected } = randomGraph(seed)
-    const root = commit(files)
-    apply(root, change)
+    const root = commit_files(files)
+    apply_files(root, change)
     assert.deepStrictEqual(affected(root), expected, `seed ${seed}`)
   }
 })

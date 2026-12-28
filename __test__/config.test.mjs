@@ -1,42 +1,20 @@
 // Workspace discovery, configuration and lockfile cases.
 
-import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { join } from 'node:path'
 import test from 'node:test'
 
 import {
-  DOMINO_BIN,
-  git_in,
-  tempdir,
-  write,
+  assert_affected,
+  CHANGE_A,
+  PACKAGES,
+  PNPM_ALIAS_WORKSPACE,
+  project_json,
+  rush_json,
+  WORKSPACE_FILES,
 } from './helpers.mjs'
 
 const json = JSON.stringify
 
-function scaffold(files, change) {
-  const root = tempdir()
-  git_in(root, ['init', '-q'])
-  for (const [path, content] of Object.entries(files)) write(join(root, path), content)
-  git_in(root, ['add', '.'])
-  git_in(root, ['commit', '-q', '-m', 'a'])
-  for (const [path, content] of Object.entries(change)) write(join(root, path), content)
-  return root
-}
-
-function assertAffected(files, change, expected, args = []) {
-  const result = spawnSync(DOMINO_BIN, ['affected', '--base', 'main', '--json', ...args], {
-    cwd: scaffold(files, change),
-    encoding: 'utf8',
-    timeout: 20_000,
-  })
-  assert.ifError(result.error)
-  assert.equal(result.status, 0, result.stderr)
-  assert.notEqual(result.stdout.trim(), '', 'no output at all: no project was discovered')
-  assert.deepStrictEqual(JSON.parse(result.stdout).sort(), [...expected].sort())
-}
-
-const project = (name, sourceRoot, extra = {}) => json({ name, sourceRoot, ...extra })
+const assertAffected = (files, change, expected) => assert_affected(files, change, [...expected].sort())
 
 // ---------------------------------------------------------------------------
 // Lockfiles. Shapes are copied from files written by npm 10, pnpm 7/8/9/10, yarn 1/4 and bun 1.4.
@@ -48,11 +26,11 @@ function lockWorkspace(name, lock, importers, dependencies, extra = {}) {
     'nx.json': '{}',
     'package.json': json({ name: 'root', dependencies }),
     [name]: lock,
-    'libs/none/project.json': project('none', 'libs/none/src'),
+    'libs/none/project.json': project_json('none', 'libs/none/src'),
     'libs/none/src/index.ts': 'export const none = 1;\n',
   }
   for (const [name, specifier] of Object.entries(importers)) {
-    files[`libs/${name}/project.json`] = project(name, `libs/${name}/src`)
+    files[`libs/${name}/project.json`] = project_json(name, `libs/${name}/src`)
     files[`libs/${name}/src/index.ts`] = `import x from '${specifier}';\nexport const y = x;\n`
   }
   return { ...files, ...extra }
@@ -351,24 +329,6 @@ for (const [name, source] of LOCK_IMPORTS) {
 // Package workspaces
 // ---------------------------------------------------------------------------
 
-const PACKAGES = {
-  'packages/a/package.json': json({ name: 'a' }),
-  'packages/a/index.ts': 'export const a = 1;\n',
-  'packages/b/package.json': json({ name: 'b' }),
-  'packages/b/index.ts': "import { a } from '../a/index';\nexport const b = a;\n",
-}
-const CHANGE_A = { 'packages/a/index.ts': 'export const a = 2;\n' }
-
-const workspaceFiles = {
-  npm: (globs) => ({ 'package.json': json({ name: 'root', workspaces: globs }) }),
-  'npm object form': (globs) => ({ 'package.json': json({ name: 'root', workspaces: { packages: globs } }) }),
-  pnpm: (globs) => ({
-    'package.json': json({ name: 'root' }),
-    'pnpm-workspace.yaml': `packages:\n${globs.map((glob) => `  - '${glob}'\n`).join('')}`,
-  }),
-  turbo: (globs) => ({ 'turbo.json': '{}', 'package.json': json({ name: 'root', workspaces: globs }) }),
-}
-
 const WORKSPACE_GLOBS = [
   [['./packages/*'], ['a', 'b']],
   [['./packages/a', './packages/b'], ['a', 'b']],
@@ -378,7 +338,7 @@ const WORKSPACE_GLOBS = [
   [['{packages,apps}/*'], ['a', 'b']],
   [['packages/{a,b}'], ['a', 'b']],
 ]
-for (const [kind, files] of Object.entries(workspaceFiles)) {
+for (const [kind, files] of Object.entries(WORKSPACE_FILES)) {
   for (const [globs, expected] of WORKSPACE_GLOBS) {
     test(`${kind} workspaces ${json(globs)}`, () =>
       assertAffected({ ...PACKAGES, ...files(globs) }, CHANGE_A, expected))
@@ -394,26 +354,23 @@ test('workspace root package.json without a name', () =>
 
 test('package.json with a byte order mark', () =>
   assertAffected(
-    { ...PACKAGES, ...workspaceFiles.npm(['packages/*']), 'packages/a/package.json': `\uFEFF${json({ name: 'a' })}` },
+    { ...PACKAGES, ...WORKSPACE_FILES.npm(['packages/*']), 'packages/a/package.json': `\uFEFF${json({ name: 'a' })}` },
     CHANGE_A,
     ['a', 'b'],
   ))
 
 test('pnpm-workspace.yaml with a YAML alias for packages', () =>
   assertAffected(
-    { ...PACKAGES, 'package.json': '{}', 'pnpm-workspace.yaml': 'x: &globs\n  - packages/*\npackages: *globs\n' },
+    { ...PACKAGES, ...PNPM_ALIAS_WORKSPACE },
     CHANGE_A,
     ['a', 'b'],
   ))
 
-const rush = (prefix, comment = '') =>
-  `${comment}${json({ projects: ['a', 'b'].map((n) => ({ packageName: n, projectFolder: `${prefix}packages/${n}` })) })}\n`
-
 test('rush.json with comments', () =>
-  assertAffected({ ...PACKAGES, 'rush.json': rush('', '/* Rush */\n// config\n') }, CHANGE_A, ['a', 'b']))
+  assertAffected({ ...PACKAGES, 'rush.json': rush_json('', '/* Rush */\n// config\n') }, CHANGE_A, ['a', 'b']))
 
 test('rush.json with ./ project folders', () =>
-  assertAffected({ ...PACKAGES, 'rush.json': rush('./') }, CHANGE_A, ['a', 'b']))
+  assertAffected({ ...PACKAGES, 'rush.json': rush_json('./') }, CHANGE_A, ['a', 'b']))
 
 // ---------------------------------------------------------------------------
 // Nx
@@ -422,9 +379,9 @@ test('rush.json with ./ project folders', () =>
 const nx = (extra = {}) => ({
   'nx.json': '{}',
   'tsconfig.base.json': json({ compilerOptions: { baseUrl: '.', paths: { '@acme/ui': ['libs/ui/src/index.ts'] } } }),
-  'libs/ui/project.json': project('ui', 'libs/ui/src'),
+  'libs/ui/project.json': project_json('ui', 'libs/ui/src'),
   'libs/ui/src/index.ts': 'export const x = 1;\n',
-  'apps/app/project.json': project('app', 'apps/app/src'),
+  'apps/app/project.json': project_json('app', 'apps/app/src'),
   'apps/app/src/main.ts': "import { x } from '@acme/ui';\nconsole.log(x);\n",
   ...extra,
 })
@@ -432,32 +389,32 @@ const CHANGE_UI = { 'libs/ui/src/index.ts': 'export const x = 2;\n' }
 
 for (const sourceRoot of ['./libs/ui/src', 'libs//ui/src', 'libs/./ui/src']) {
   test(`sourceRoot ${sourceRoot}`, () =>
-    assertAffected(nx({ 'libs/ui/project.json': project('ui', sourceRoot) }), CHANGE_UI, ['app', 'ui']))
+    assertAffected(nx({ 'libs/ui/project.json': project_json('ui', sourceRoot) }), CHANGE_UI, ['app', 'ui']))
 }
 
 for (const sourceRoot of ['.', './src']) {
   test(`standalone workspace, root project with sourceRoot ${sourceRoot}`, () =>
     assertAffected(
-      { 'nx.json': '{}', 'project.json': project('root', sourceRoot), 'src/index.ts': 'export const a = 1;\n' },
+      { 'nx.json': '{}', 'project.json': project_json('root', sourceRoot), 'src/index.ts': 'export const a = 1;\n' },
       { 'src/index.ts': 'export const a = 2;\n' },
       ['root'],
     ))
 }
 
 test('Nx projects that only have a package.json', () =>
-  assertAffected({ ...PACKAGES, ...workspaceFiles.npm(['packages/*']), 'nx.json': '{}' }, CHANGE_A, ['a', 'b']))
+  assertAffected({ ...PACKAGES, ...WORKSPACE_FILES.npm(['packages/*']), 'nx.json': '{}' }, CHANGE_A, ['a', 'b']))
 
 for (const [name, content] of [
   ['comments and a trailing comma', '{ // ui\n  "name": "ui",\n  "sourceRoot": "libs/ui/src", /* x */\n}\n'],
-  ['a byte order mark', `\uFEFF${project('ui', 'libs/ui/src')}`],
-  ['a null target', project('ui', 'libs/ui/src', { targets: { build: null } })],
+  ['a byte order mark', `\uFEFF${project_json('ui', 'libs/ui/src')}`],
+  ['a null target', project_json('ui', 'libs/ui/src', { targets: { build: null } })],
 ]) {
   test(`project.json with ${name}`, () =>
     assertAffected(nx({ 'libs/ui/project.json': content }), CHANGE_UI, ['app', 'ui']))
 }
 
 const DEPLOY = (implicitDependencies) => ({
-  'libs/deploy/project.json': project('deploy', 'libs/deploy/src', { implicitDependencies }),
+  'libs/deploy/project.json': project_json('deploy', 'libs/deploy/src', { implicitDependencies }),
   'libs/deploy/src/index.ts': 'export {};\n',
 })
 
@@ -466,7 +423,7 @@ test('implicitDependencies with a brace pattern', () =>
 
 test('implicitDependencies with a tag', () =>
   assertAffected(
-    nx({ ...DEPLOY(['tag:scope:ui']), 'libs/ui/project.json': project('ui', 'libs/ui/src', { tags: ['scope:ui'] }) }),
+    nx({ ...DEPLOY(['tag:scope:ui']), 'libs/ui/project.json': project_json('ui', 'libs/ui/src', { tags: ['scope:ui'] }) }),
     CHANGE_UI,
     ['app', 'deploy', 'ui'],
   ))

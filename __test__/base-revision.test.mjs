@@ -1,21 +1,18 @@
 // Changes that only a comparison with the base revision shows: imports, re-exports, removed exports.
 
-import assert from 'node:assert/strict'
-import { rmSync } from 'node:fs'
 import test from 'node:test'
 
-import { git_in, join, runCli, tempdir, write } from './helpers.mjs'
+import { assert_affected, project_json } from './helpers.mjs'
 
-const project = (name) => JSON.stringify({ name, sourceRoot: `libs/${name}/src` })
 const json = JSON.stringify
 
 /** `ui` (`@a/ui`), `app` (uses `Button`) and `other` (uses `Card`), plus `files`. */
 const workspace = (files) => ({
   'nx.json': '{}',
   'tsconfig.base.json': json({ compilerOptions: { baseUrl: '.', paths: { '@a/ui': ['libs/ui/src/index.ts'] } } }),
-  'libs/ui/project.json': project('ui'),
-  'libs/app/project.json': project('app'),
-  'libs/other/project.json': project('other'),
+  'libs/ui/project.json': project_json('ui'),
+  'libs/app/project.json': project_json('app'),
+  'libs/other/project.json': project_json('other'),
   'libs/ui/src/index.ts': `export * from './card';\nexport * from './button';\n`,
   'libs/ui/src/button.ts': 'export const Button = 1;\n',
   'libs/ui/src/card.ts': 'export const Card = 1;\n',
@@ -24,26 +21,9 @@ const workspace = (files) => ({
   ...files,
 })
 
-/** Write each file; null deletes it. */
-function apply(root, files) {
-  for (const [path, content] of Object.entries(files)) {
-    if (content === null) rmSync(join(root, path))
-    else write(join(root, path), content)
-  }
-}
-
-function check(files, change, expected) {
-  const root = tempdir()
-  git_in(root, ['init', '-q'])
-  apply(root, workspace(files))
-  git_in(root, ['add', '-A'])
-  git_in(root, ['commit', '-q', '-m', 'base'])
-  apply(root, change)
-  git_in(root, ['add', '-A']) // a rename is only seen between tracked files
-  const result = runCli(root, ['affected', '--base', 'main', '--json'])
-  assert.equal(result.status, 0, result.stderr)
-  assert.deepStrictEqual(JSON.parse(result.stdout).sort(), expected)
-}
+// `stage`: a rename is only seen between tracked files
+const check = (files, change, expected) =>
+  assert_affected(workspace(files), change, expected, { stage: true, timeout: 60_000 })
 
 const CARD = 'libs/ui/src/card.ts'
 const INDEX = 'libs/ui/src/index.ts'

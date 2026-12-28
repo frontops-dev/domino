@@ -1478,7 +1478,8 @@ for (const changed of ['a', 'b']) {
       files[`apps/${name}/src/x.ts`] = 'export const x = 1;\n'
       files[`apps/${name}/src/main.ts`] = "import { x } from '~/x';\nexport const y = x;\n"
       files[`libs/u${name}/project.json`] = project_json(`u${name}`)
-      files[`libs/u${name}/src/index.ts`] = `export { y } from '../../../apps/${name}/src/main';\n`
+      files[`libs/u${name}/src/index.ts`] =
+        `import { y } from '../../../apps/${name}/src/main';\nexport const z = y;\n`
     }
     assert_affected(files, { [`apps/${changed}/src/x.ts`]: 'export const x = 2;\n' }, [changed, `u${changed}`])
   })

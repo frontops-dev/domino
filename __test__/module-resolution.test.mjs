@@ -1,8 +1,5 @@
-// Module resolution cases found by generating repositories and comparing Rust 2.2.2, the first Blood
-// preview and TypeScript 6's own `ts.resolveModuleName`. Every expectation is the correct answer
-// (TypeScript or Node), not what a given build prints. Run with DOMINO_BIN=<binary> node --test.
-//
-// `todo` marks the cases Rust 2.2.2 gets wrong as well: they are gaps, not regressions of the rewrite.
+// Module resolution cases. Every expectation is what TypeScript (`ts.resolveModuleName`) or Node
+// resolves.
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -10,11 +7,10 @@ import { symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { DOMINO_BIN, git_in, tempdir, write } from '../helpers.mjs'
+import { DOMINO_BIN, git_in, tempdir, write } from './helpers.mjs'
 
 const X1 = 'export const x = 1;\n'
 const X2 = 'export const x = 2;\n'
-const RUST_TOO = { todo: 'also wrong in Rust 2.2.2' }
 
 const project = (name, sourceRoot = `libs/${name}/src`) => JSON.stringify({ name, sourceRoot })
 const tsconfig = (paths, options = { baseUrl: '.' }) => JSON.stringify({ compilerOptions: { ...options, paths } })
@@ -56,7 +52,7 @@ const BOTH = ['app', 'ui']
 const UP = '../../../libs/ui'
 
 // ---------------------------------------------------------------------------
-// Regressions: Rust 2.2.2 is right, the preview is not
+// Paths and package entries
 // ---------------------------------------------------------------------------
 
 for (const sourceRoot of ['./libs/ui/src', './libs/ui', 'libs//ui/src', 'libs/ui/./src']) {
@@ -70,7 +66,6 @@ for (const sourceRoot of ['./libs/ui/src', './libs/ui', 'libs//ui/src', 'libs/ui
 }
 
 for (const sourceRoot of ['.', './', './src']) {
-  // Rust finds `app` and forgets `root`; the preview printed [].
   test(`project at the workspace root with sourceRoot ${sourceRoot}`, () => {
     const { 'libs/ui/project.json': _, ...files } = workspace('../../../src/a')
     check(
@@ -145,7 +140,7 @@ test('foo.d.ts wins over foo/index.ts', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Guards: failed on the preview, or risky and untested
+// Aliases, extensions and symlinks
 // ---------------------------------------------------------------------------
 
 for (const name of ['.hidden', '...rest']) {
@@ -169,7 +164,7 @@ for (const name of ['[id]', '(group)', '@slot', 'a+b', 'a b', 'UPPER', 'a.b.c', 
   })
 }
 
-// Rust 2.2.2 missed these: git quotes such paths unless told not to.
+// Git quotes such paths unless told not to.
 for (const name of ['ü', '日本']) {
   test(`non-ASCII file name ${name}.ts`, () => {
     check(workspace(`${UP}/src/${name}`, { [`libs/ui/src/${name}.ts`]: X1 }), `libs/ui/src/${name}.ts`, BOTH)
@@ -228,10 +223,10 @@ for (const [name, configs] of [
 }
 
 // ---------------------------------------------------------------------------
-// Gaps: wrong in Rust 2.2.2 as well
+// `exports`, `imports`, `baseUrl` and less common alias patterns
 // ---------------------------------------------------------------------------
 
-test('@acme/ui/src/button when the package has a src directory', RUST_TOO, () => {
+test('@acme/ui/src/button when the package has a src directory', () => {
   check(
     workspace('@acme/ui/src/button', { 'libs/ui/package.json': pkg({}), 'libs/ui/src/button.ts': X1 }),
     'libs/ui/src/button.ts',
@@ -245,7 +240,7 @@ for (const [name, exports, specifier] of [
   ['./* with conditions', { './*': { types: './src/components/*.tsx', default: './dist/*.js' } }, '@acme/ui/button'],
   ['./*.js', { './*.js': './src/components/*.tsx' }, '@acme/ui/button.js'],
 ]) {
-  test(`package exports pattern ${name}`, RUST_TOO, () => {
+  test(`package exports pattern ${name}`, () => {
     check(
       workspace(specifier, { 'libs/ui/package.json': pkg({ exports }), 'libs/ui/src/components/button.tsx': X1 }),
       'libs/ui/src/components/button.tsx',
@@ -254,7 +249,7 @@ for (const [name, exports, specifier] of [
   })
 }
 
-test('package exports entry other than an existing src/index.ts', RUST_TOO, () => {
+test('package exports entry other than an existing src/index.ts', () => {
   check(
     workspace('@acme/ui', {
       'libs/ui/package.json': pkg({ exports: './src/main.ts' }),
@@ -270,7 +265,7 @@ for (const [name, imports, specifier] of [
   ['an exact key', { '#x': './src/lib/x.ts' }, '#x'],
   ['a pattern', { '#lib/*': './src/lib/*.ts' }, '#lib/x'],
 ]) {
-  test(`package.json imports: ${name}`, RUST_TOO, () => {
+  test(`package.json imports: ${name}`, () => {
     check(
       workspace('ui', {
         'libs/ui/package.json': JSON.stringify({ name: 'ui', imports }),
@@ -283,7 +278,7 @@ for (const [name, imports, specifier] of [
   })
 }
 
-test("a library's own tsconfig paths", RUST_TOO, () => {
+test("a library's own tsconfig paths", () => {
   check(
     workspace('ui', {
       'libs/ui/tsconfig.json': tsconfig({ '@/*': ['./src/*'] }, {}),
@@ -295,7 +290,7 @@ test("a library's own tsconfig paths", RUST_TOO, () => {
   )
 })
 
-test('paths in a root tsconfig.json without tsconfig.base.json', RUST_TOO, () => {
+test('paths in a root tsconfig.json without tsconfig.base.json', () => {
   check(
     workspace('@q/ui', { 'tsconfig.json': tsconfig({ '@q/ui': ['libs/ui/src/index.ts'] }), 'libs/ui/src/index.ts': X1 }),
     'libs/ui/src/index.ts',
@@ -310,7 +305,7 @@ for (const [key, target, specifier] of [
   ['@acme/*/testing', 'libs/*/src', '@acme/ui/testing'],
   ['*', 'libs/*/src', 'ui'],
 ]) {
-  test(`alias pattern ${key}`, RUST_TOO, () => {
+  test(`alias pattern ${key}`, () => {
     check(
       workspace(specifier, {
         'tsconfig.base.json': tsconfig({ [key]: [target] }),
@@ -323,7 +318,7 @@ for (const [key, target, specifier] of [
   })
 }
 
-test('import relative to baseUrl', RUST_TOO, () => {
+test('import relative to baseUrl', () => {
   check(
     workspace('libs/ui/src/button', { 'tsconfig.base.json': tsconfig(undefined), 'libs/ui/src/button.ts': X1 }),
     'libs/ui/src/button.ts',
@@ -331,7 +326,7 @@ test('import relative to baseUrl', RUST_TOO, () => {
   )
 })
 
-test('tsconfig extends ./tsconfig.paths without .json', RUST_TOO, () => {
+test('tsconfig extends ./tsconfig.paths without .json', () => {
   check(
     workspace('@q/ui', {
       'tsconfig.base.json': '{"extends":"./tsconfig.paths"}',
@@ -347,7 +342,7 @@ for (const [name, specifier] of [
   ['..', '..'],
   ['../.', '../.'],
 ]) {
-  test(`${name} is a directory, not the sibling file`, RUST_TOO, () => {
+  test(`${name} is a directory, not the sibling file`, () => {
     check(
       workspace('', {
         'libs/ui/src/utils.ts': X1,
@@ -362,11 +357,11 @@ for (const [name, specifier] of [
   })
 }
 
-test('./types.js naming a hand-written types.d.ts', RUST_TOO, () => {
+test('./types.js naming a hand-written types.d.ts', () => {
   check(workspace(`${UP}/src/types.js`, { 'libs/ui/src/types.d.ts': X1 }), 'libs/ui/src/types.d.ts', BOTH)
 })
 
-test('dist built from a package without src does not hide the source entry named by types', RUST_TOO, () => {
+test('dist built from a package without src does not hide the source entry named by types', () => {
   check(
     workspace('@acme/ui', {
       '.gitignore': 'dist\n',
@@ -381,7 +376,7 @@ test('dist built from a package without src does not hide the source entry named
 })
 
 for (const query of ['?url', '?react']) {
-  test(`asset import with ${query}`, RUST_TOO, () => {
+  test(`asset import with ${query}`, () => {
     check(
       workspace('', {
         'libs/ui/src/logo.svg': '<svg a="1"/>\n',
@@ -393,6 +388,6 @@ for (const query of ['?url', '?react']) {
   })
 }
 
-test('directory whose name ends in " b"', RUST_TOO, () => {
+test('directory whose name ends in " b"', () => {
   check(workspace(`${UP}/src/plan b/a`, { 'libs/ui/src/plan b/a.ts': X1 }), 'libs/ui/src/plan b/a.ts', BOTH)
 })

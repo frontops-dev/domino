@@ -1,13 +1,12 @@
-// New syntax cases, in the style of regressions.test.mjs. Each app file uses something from `ui`,
-// whose exports all change. `second` imports from the app file. Cases marked TODO_BOTH are ones the
-// Rust binary gets wrong as well, so they are `todo`: they do not fail the run.
+// Syntax cases, in the style of regressions.test.mjs. Each app file uses something from `ui`, whose
+// exports all change. `second` imports from the app file.
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { DOMINO_BIN, git_in, tempdir, write } from '../helpers.mjs'
+import { DOMINO_BIN, git_in, tempdir, write } from './helpers.mjs'
 
 function assertAffected(files, change, expected, timeout = 10_000) {
   const root = tempdir()
@@ -251,11 +250,10 @@ const OWN = [
 for (const [name, ...args] of OWN) test(`changed line: ${name}`, () => assertAffected(...changed(...args)))
 
 // ---------------------------------------------------------------------------
-// Wrong in the Rust binary too
+// Destructuring, several declarators, namespaces and import types
 // ---------------------------------------------------------------------------
 
-const TODO_BOTH = { todo: 'the Rust binary misses this too' }
-const BOTH_WRONG = [
+const MORE_USES = [
   ['destructured export', `${H}export const { probe } = helper() as any;\n`],
   ['renaming destructured export', `${H}export const { a: probe } = helper() as any;\n`],
   ['array destructured export', `${H}export const [probe] = helper() as any;\n`],
@@ -271,10 +269,10 @@ const BOTH_WRONG = [
   ['import type', `export type probe = import('@r/ui').Opts;\n`],
   ['typeof import type', `export type probe = typeof import('@r/ui');\n`],
 ]
-for (const [name, source] of BOTH_WRONG) {
-  test(`both: ${name}`, TODO_BOTH, () => assertAffected(symbolWorkspace(source, PROBE), LIB_CHANGE, ['app', 'second', 'ui']))
+for (const [name, source] of MORE_USES) {
+  test(`use: ${name}`, () => assertAffected(symbolWorkspace(source, PROBE), LIB_CHANGE, ['app', 'second', 'ui']))
 }
-const BOTH_WRONG_OWN = [
+const MORE_OWN = [
   ['destructured export', 'declare const f: any;\nexport const { probe } = f({\n  a: OLD,\n});\n'],
   ['two exports on one line', 'export const a = 1; export const probe = OLD;\n'],
   ['type alias, first line after =', 'type P =\n  | OLD\n  | 5;\nexport type { P as probe };\n'],
@@ -283,6 +281,6 @@ const BOTH_WRONG_OWN = [
   ['heritage line of a class exported later', 'declare const f: any;\nclass P extends f(OLD) {\n  a = 1;\n}\nexport { P as probe };\n'],
   ['namespace member', 'export namespace probe {\n  export const a = OLD;\n}\n'],
 ]
-for (const [name, source] of BOTH_WRONG_OWN) {
-  test(`both, changed line: ${name}`, TODO_BOTH, () => assertAffected(...changed(source)))
+for (const [name, source] of MORE_OWN) {
+  test(`changed line: ${name}`, () => assertAffected(...changed(source)))
 }

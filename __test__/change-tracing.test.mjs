@@ -1,12 +1,4 @@
 // Change tracing: git settings, changed line -> symbol, symbol -> dependents.
-//
-// Three groups:
-//   1. fails on the first preview, fixed in the source since (reading the git diff)
-//   2. guards: right today, no other test covers them
-//   3. KNOWN: wrong in Rust 2.2.2 and in the rewrite alike. `todo` keeps the suite green while they
-//      fail; drop it from a case once it is fixed.
-//
-// DOMINO_BIN=.../domino NAPI_RS_NATIVE_LIBRARY_PATH=.../domino.linux-x64-gnu.node node --test __test__/gaps/semantics.test.mjs
 
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -14,7 +6,7 @@ import { chmodSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { DOMINO_BIN, git_in, tempdir, write } from '../helpers.mjs'
+import { DOMINO_BIN, git_in, tempdir, write } from './helpers.mjs'
 
 const project = (name) => JSON.stringify({ name, sourceRoot: `libs/${name}/src` })
 const INDEX = 'libs/lib/src/index.ts'
@@ -79,7 +71,7 @@ function check(files, change, expected, options) {
 // ---------------------------------------------------------------------------
 
 for (const [key, value] of [
-  ['color.ui', 'always'], // Rust 2.2.2 got the two color settings right, the rest of this table wrong
+  ['color.ui', 'always'],
   ['color.diff', 'always'],
   ['diff.noprefix', 'true'],
   ['diff.mnemonicPrefix', 'true'],
@@ -129,7 +121,7 @@ test('changed asset with a non-ASCII name', () => {
   )
 })
 
-// Rust 2.2.2 was wrong in all of these too. The second argument is what caused it.
+// The second argument is what makes the diff hard to read.
 const fixed = (name, _cause, files, change, expected) => test(name, () => check(files, change, expected))
 
 fixed(
@@ -288,7 +280,6 @@ test('shallow clone and linked worktree', () => {
 })
 
 test('unresolved merge conflict in the changed file', () => {
-  // Rust 2.2.2 gave up on the unparsable file and missed `app`.
   check(
     workspace(XY),
     { [INDEX]: '<<<<<<< HEAD\nexport const x = 2;\n=======\nexport const x = 3;\n>>>>>>> f\nexport const y = 1;\n' },
@@ -342,12 +333,13 @@ for (const [name, source] of Object.entries(DECLARATIONS)) {
     const wrap = (body) => `export const y = 1;\n${body.join('\n')}\n`
     const root = commit(workspace(wrap(lines), app))
     lines.forEach((line, i) => {
+      if (line.startsWith('export {')) return // a comment there changes no export
       const edited = [...lines]
       edited[i] = `${line} // edited`
       apply(root, { [INDEX]: wrap(edited) })
       assert.deepStrictEqual(affected(root), BOTH, `edit line ${i + 1}: ${line}`)
       if (i === 0 || /^export (interface|class) x \{$/.test(line)) return // a line above the declaration is outside it
-      if (/^export (function|\{)/.test(line)) return
+      if (/^export function/.test(line)) return
       const inserted = [...lines.slice(0, i), '  // inserted', ...lines.slice(i)]
       apply(root, { [INDEX]: wrap(inserted) })
       assert.deepStrictEqual(affected(root), BOTH, `insert before line ${i + 1}: ${line}`)
@@ -478,39 +470,33 @@ test('a barrel chain and a dependency chain of 3000 files', () => {
 })
 
 // ---------------------------------------------------------------------------
-// 3. KNOWN: missed by Rust 2.2.2 too
+// 3. Symbols that a changed line does not show, and less common ways to use one
 // ---------------------------------------------------------------------------
 
-const known = (name, reason, files, change, expected, options) =>
-  test(name, { todo: reason }, () => check(files, change, expected, options))
-
+const traced = (name, files, change, expected, options) =>
+  test(name, () => check(files, change, expected, options))
 
 {
-  // At column 0 only the wrapper of an unexported declaration is hit, which yields no symbol.
-  const reason = 'the first line of an unexported declaration maps to no symbol'
   for (const [name, before, after] of [
     ['one-line function', 'function helper() { return 1; }\n', 'function helper() { return 2; }\n'],
     ['function signature', 'function helper(a = 1) {\n  return a;\n}\n', 'function helper(a = 2) {\n  return a;\n}\n'],
     ['class heritage', 'class helper extends A {\n  m() {}\n}\n', 'class helper extends B {\n  m() {}\n}\n'],
   ]) {
-    known(
+    traced(
       `edit the first line of a private ${name}`,
-      reason,
       workspace(`${before}export const x = () => helper;\n${Y}`),
       { [INDEX]: `${after}export const x = () => helper;\n${Y}` },
       BOTH,
     )
   }
-  known(
+  traced(
     'edit a one-line private type',
-    reason,
     workspace(`type Kind = 'a';\nexport interface x { kind: Kind }\n${Y}`, "import type { x } from '@a/lib';\nexport type U = x;\n"),
     { [INDEX]: `type Kind = 'b';\nexport interface x { kind: Kind }\n${Y}` },
     BOTH,
   )
-  known(
+  traced(
     'edit the signature of a function exported below',
-    reason,
     workspace(`function x(a = 1) {\n  return a;\n}\nexport { x };\n${Y}`),
     { [INDEX]: `function x(a = 2) {\n  return a;\n}\nexport { x };\n${Y}` },
     BOTH,
@@ -524,17 +510,15 @@ for (const [name, before, after] of [
   ['indented export', '  export const x = 1;\n', '  export const x = 2;\n'],
   ['assignment to an export', 'export function x() {}\nx.title = 1;\n', 'export function x() {}\nx.title = 2;\n'],
 ]) {
-  known(`changed line maps to no or another symbol: ${name}`, 'not mapped', workspace(before + Y), { [INDEX]: after + Y }, BOTH)
+  traced(`changed line: ${name}`, workspace(before + Y), { [INDEX]: after + Y }, BOTH)
 }
 
 {
-  const reason = 'a hunk that also adds lines ignores the lines it removes'
   const change = (after) => ({ [INDEX]: after })
-  known('export renamed', reason, workspace(XY), change('export const z = 1;\nexport const y = 1;\n'), BOTH)
-  known('export deleted next to an edited one', reason, workspace(XY), change('export const y = 2;\n'), ALL)
-  known(
+  traced('export renamed', workspace(XY), change('export const z = 1;\nexport const y = 1;\n'), BOTH)
+  traced('export deleted next to an edited one', workspace(XY), change('export const y = 2;\n'), ALL)
+  traced(
     'specifier removed from a one-line export list',
-    reason,
     workspace('const x = 1, y = 1;\nexport { x, y };\n'),
     change('const x = 1, y = 1;\nexport { y };\n'),
     ['app', 'lib', 'other'],
@@ -542,27 +526,23 @@ for (const [name, before, after] of [
 }
 
 {
-  const reason = 'a changed import or export * line maps to no symbol'
   const parts = { 'libs/lib/src/a.ts': XY, 'libs/lib/src/b.ts': XY2 }
-  known(
+  traced(
     'import path changed',
-    reason,
     workspace(`import { x as v } from './a';\nexport const x = v;\n${Y}`, use('x'), parts),
     { [INDEX]: `import { x as v } from './b';\nexport const x = v;\n${Y}` },
     BOTH,
   )
-  known('export * path changed', reason, workspace("export * from './a';\n", use('x'), parts), { [INDEX]: "export * from './b';\n" }, ALL)
-  known('export * removed', reason, workspace(`export * from './a';\n${Y}`, use('x'), parts), { [INDEX]: Y }, BOTH)
-  known(
+  traced('export * path changed', workspace("export * from './a';\n", use('x'), parts), { [INDEX]: "export * from './b';\n" }, ALL)
+  traced('export * removed', workspace(`export * from './a';\n${Y}`, use('x'), parts), { [INDEX]: Y }, BOTH)
+  traced(
     'path of a multi-line re-export changed',
-    reason,
     workspace("export {\n  x,\n  y,\n} from './a';\n", use('x'), parts),
     { [INDEX]: "export {\n  x,\n  y,\n} from './b';\n" },
     ALL,
   )
-  known(
+  traced(
     'file deleted together with its export * line',
-    'symbols of a deleted file are not traced',
     workspace(`export * from './a';\n${Y}`, use('x'), { 'libs/lib/src/a.ts': 'export const x = 1;\n' }),
     { 'libs/lib/src/a.ts': null, [INDEX]: Y },
     BOTH,
@@ -579,41 +559,37 @@ for (const [name, source] of [
   ['require() destructured', "const { x } = require('@a/lib');\nexport const u = x;\n"],
   ['import type query', "export type U = import('@a/lib').x;\n"],
 ]) {
-  known(`namespace use: ${name}`, 'only L.x on a static namespace import is traced', workspace(XY, source), { [INDEX]: XY2 }, BOTH)
+  traced(`namespace use: ${name}`, workspace(XY, source), { [INDEX]: XY2 }, BOTH)
 }
 
 for (const [name, barrel] of [
   ['export * as', "export * as ns from './a';\n"],
   ['import * as, then export', "import * as ns from './a';\nexport { ns };\n"],
 ]) {
-  known(
+  traced(
     `namespace re-export: ${name}`,
-    'namespace re-exports are not traced',
     workspace(barrel + Y, "import { ns } from '@a/lib';\nexport const u = ns.x;\n", { 'libs/lib/src/a.ts': 'export const x = 1;\n' }),
     { 'libs/lib/src/a.ts': 'export const x = 2;\n' },
     BOTH,
   )
 }
 
-known(
+traced(
   'default function used by name in its own file',
-  'only "default" is traced, not the local name',
   workspace(`export default function make() {\n  return 1;\n}\nexport const x = () => make();\n${Y}`),
   { [INDEX]: `export default function make() {\n  return 2;\n}\nexport const x = () => make();\n${Y}` },
   BOTH,
 )
 
-known(
+traced(
   'Angular templateUrl of a component used by another project',
-  'an asset named by a string marks the owner but is not traced further',
   workspace(`@Component({ templateUrl: './t.html' })\nexport class x {}\n${Y}`, use('x'), { 'libs/lib/src/t.html': '<a/>' }),
   { 'libs/lib/src/t.html': '<b/>' },
   BOTH,
 )
 
-known(
+traced(
   'second binding of a changed JSON import',
-  'only the first binding of the import is traced',
   workspace(`import t, { a } from './t.json';\nexport const x = a;\nexport const w = t;\n${Y}`, use('x'), {
     'libs/lib/src/t.json': '{"a":1}',
   }),
@@ -621,10 +597,5 @@ known(
   BOTH,
 )
 
-known(
-  'changed file in a directory with a double quote in its name',
-  'git escapes the quote and the path is not unescaped',
-  workspace(`export * from './a"b/m';\n`, use('x'), { 'libs/lib/src/a"b/m.ts': XY }),
-  { 'libs/lib/src/a"b/m.ts': XY2 },
-  BOTH,
-)
+test('changed file in a directory with a double quote in its name', { skip: process.platform === 'win32' }, () =>
+  check(workspace(`export * from './a"b/m';\n`, use('x'), { 'libs/lib/src/a"b/m.ts': XY }), { 'libs/lib/src/a"b/m.ts': XY2 }, BOTH))

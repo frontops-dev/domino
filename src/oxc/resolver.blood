@@ -996,14 +996,181 @@ priv fn WorkspaceResolver.bare_candidates(r: WorkspaceResolver, context_dir: str
 }
 
 /// The indexed source file that the `package.json` of alias `ai` names for `subpath` (`"."` or
-/// `"./sub"`), without touching the disk. `.None` when it names none, or only build output.
+/// `"./sub"`), without touching the disk: a file it names, else the source of the build output it
+/// names. `.None` when neither is indexed.
 priv fn WorkspaceResolver.package_source_entry(r: WorkspaceResolver, ai: u64, subpath: str) -> Option<str> {
     let manifest: view PackageManifest = r.manifests[r.alias_manifests[ai]]
     let alias: view WorkspaceAlias = r.aliases[ai]
     let targets: Vec<str> = manifest.exports.matching(subpath)
-    if r.first_source_target(alias, targets) is .Some(p) { return .Some(move p) }
-    if subpath != "." { return .None }
-    r.first_source_target(alias, manifest.mains)
+    let is_entry: bool = subpath == "."
+    if r.first_source_target(alias, targets) is .Some(p) {
+        let hit: str = p.clone()
+        return .Some(r.source_of_build(alias, targets, hit, is_entry))
+    }
+    if !is_entry { return r.mapped_source(alias.package_dir, alias.target_dir, targets) }
+    if r.first_source_target(alias, manifest.mains) is .Some(p) {
+        let hit: str = p.clone()
+        return .Some(r.source_of_build(alias, manifest.mains, hit, true))
+    }
+    if r.mapped_entry(alias.package_dir, alias.target_dir, targets) is .Some(p) { return .Some(move p) }
+    r.mapped_entry(alias.package_dir, alias.target_dir, manifest.mains)
+}
+
+/// `mapped_source` for the package itself, where an index in `source_dir` wins: bundlers often name
+/// the output after the package, so `dist/button.js` may come from `src/index.ts`.
+priv fn WorkspaceResolver.mapped_entry(
+    r: WorkspaceResolver,
+    package_dir: str,
+    source_dir: str,
+    targets: Vec<str>,
+) -> Option<str> {
+    let .Some(mapped) = r.mapped_source(package_dir, source_dir, targets) else { return .None }
+    if r.resolve_path_candidate_fast(domino.path_join(source_dir, "index")) is .Some(index) {
+        if !is_declaration_file(index) { return .Some(move index) }
+    }
+    .Some(move mapped)
+}
+
+/// `hit`, the file that `targets` name, unless it is JavaScript with a TypeScript source: some output
+/// directories (`lib`, `out`) are indexed, and a build in them must not hide what it was built from.
+priv fn WorkspaceResolver.source_of_build(
+    r: WorkspaceResolver,
+    alias: WorkspaceAlias,
+    targets: Vec<str>,
+    hit: str,
+    is_entry: bool,
+) -> str {
+    if is_typescript_file(hit) { return hit.clone() }
+    let mapped: Option<str> = if is_entry {
+        r.mapped_entry(alias.package_dir, alias.target_dir, targets)
+    } else {
+        r.mapped_source(alias.package_dir, alias.target_dir, targets)
+    }
+    let .Some(source) = mapped else { return hit.clone() }
+    if is_typescript_file(source) { return source }
+    hit.clone()
+}
+
+/// The indexed source of the first of `targets` that lies in an output directory, as
+/// `./dist/esm/a.js` does for `src/a.ts`. Only a file at the same path below `source_dir`, or below
+/// the package itself, counts. Declarations come last: their directory is the least certain.
+priv fn WorkspaceResolver.mapped_source(
+    r: WorkspaceResolver,
+    package_dir: str,
+    source_dir: str,
+    targets: Vec<str>,
+) -> Option<str> {
+    let pass: u64 = 0u64
+    while pass < 2u64 {
+        let i: u64 = 0u64
+        while i < targets.len() {
+            let target: str = targets[i].clone()
+            i += 1u64
+            let is_declaration: bool = is_declaration_file(target)
+            if is_declaration != (pass == 1u64) { continue }
+            let whole: Option<str> = r.first_mapped(package_dir, source_dir, output_source_names(target, false))
+            // `dist/types/a.d.ts` may be built from `types/a.ts` or from `a.ts`: with both, neither
+            if whole.is_some() && !is_declaration { return whole }
+            let below_format: Option<str> = r.first_mapped(package_dir, source_dir, output_source_names(target, true))
+            if whole.is_none() {
+                if below_format.is_some() { return below_format }
+            } else if below_format.is_none() {
+                return whole
+            }
+        }
+        pass += 1u64
+    }
+    .None
+}
+
+/// First of `names`, relative to `source_dir` and then to `package_dir`, that is an indexed
+/// implementation file.
+priv fn WorkspaceResolver.first_mapped(
+    r: WorkspaceResolver,
+    package_dir: str,
+    source_dir: str,
+    names: Vec<str>,
+) -> Option<str> {
+    let bases: Vec<str> = [source_dir.clone(), package_dir.clone()]
+    let b: u64 = 0u64
+    while b < bases.len() {
+        let i: u64 = 0u64
+        while i < names.len() {
+            let path: str = domino.path_normalize(domino.path_join(bases[b], names[i]))
+            i += 1u64
+            let .Some(rel) = domino.strip_prefix_path(path, r.cwd) else { continue }
+            if !r.may_name_source(rel) { continue }
+            let .Some(hit) = r.resolve_path_candidate_fast(path) else { continue }
+            if is_declaration_file(hit) { continue }
+            if is_typescript_file(hit) || domino.path_starts_with(domino.path_join(r.cwd, hit), source_dir) {
+                return .Some(move hit)
+            }
+        }
+        b += 1u64
+    }
+    .None
+}
+
+priv fn is_output_directory(name: str) -> bool {
+    name == "dist" || name == "build" || name == "lib" || name == "out" || is_format_directory(name)
+}
+
+priv fn is_format_directory(name: str) -> bool {
+    name == "esm" || name == "cjs" || name == "es" || name == "umd"
+}
+
+/// Paths below the source directory that a build may have turned into the package-relative `target`,
+/// best first, spelled with the JavaScript extension that stands for the TypeScript one too. Empty
+/// when `target` is not in an output directory. `below_format` drops a format directory as well
+/// (`dist/esm/a.js`), and is empty when there is none.
+pub fn output_source_names(target: str, below_format: bool) -> Vec<str> {
+    let rel: str = domino.normalize_rel_path(target)
+    let .Some(at) = first_slash(rel) else { return [] }
+    let top: str = rel[0u64..at].clone()
+    if !is_output_directory(top) { return [] }
+    let rest: str = rel[at + 1u64..rel.len()].clone()
+    let is_declaration: bool = is_declaration_file(rest)
+    if below_format {
+        let .Some(next) = first_slash(rest) else { return [] }
+        let format: str = rest[0u64..next].clone()
+        let is_types: bool = is_declaration && (format == "types" || format == "typings")
+        if !is_types && !is_format_directory(format) { return [] }
+        let below: str = rest[next + 1u64..rest.len()].clone()
+        rest = move below
+    }
+    if rest.is_empty() { return [] }
+
+    let out: Vec<str> = []
+    let n: u64 = rest.len()
+    if rest.ends_with(".d.ts") {
+        let stem: str = rest[0u64..n - 5u64].clone()
+        out.push("${stem}.js")
+    } else if is_declaration {
+        // `.d.mts` or `.d.cts`; bundlers write these and `.mjs`, `.cjs` for a plain `.ts` too
+        let stem: str = rest[0u64..n - 6u64].clone()
+        if rest.ends_with(".d.mts") {
+            out.push("${stem}.mjs")
+        } else {
+            out.push("${stem}.cjs")
+        }
+        out.push("${stem}.js")
+    } else {
+        out.push(rest.clone())
+        if rest.ends_with(".mjs") || rest.ends_with(".cjs") {
+            let stem: str = rest[0u64..n - 4u64].clone()
+            out.push("${stem}.js")
+        }
+    }
+    out
+}
+
+priv fn first_slash(path: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == 47u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
 }
 
 /// First of `targets` that is an indexed implementation file. JavaScript outside the source
@@ -1018,12 +1185,15 @@ priv fn WorkspaceResolver.first_source_target(r: WorkspaceResolver, alias: Works
         if !r.may_name_source(rel) { continue }
         let .Some(hit) = r.resolve_path_candidate_fast(target_abs) else { continue }
         if is_declaration_file(hit) { continue }
-        let is_typescript: bool = hit.ends_with(".ts") || hit.ends_with(".tsx") || hit.ends_with(".mts") || hit.ends_with(".cts")
-        if is_typescript || domino.path_starts_with(domino.path_join(r.cwd, hit), alias.target_dir) {
+        if is_typescript_file(hit) || domino.path_starts_with(domino.path_join(r.cwd, hit), alias.target_dir) {
             return .Some(move hit)
         }
     }
     .None
+}
+
+priv fn is_typescript_file(path: str) -> bool {
+    path.ends_with(".ts") || path.ends_with(".tsx") || path.ends_with(".mts") || path.ends_with(".cts")
 }
 
 pub fn is_declaration_file(path: str) -> bool {
@@ -1183,6 +1353,8 @@ priv fn WorkspaceResolver.resolve_package_import(
                 }
                 i += 1u64
             }
+            let source_dir: str = domino.path_join(dir, "src")
+            if r.mapped_source(dir, source_dir, targets) is .Some(p) { return .Some(move p) }
             return r.resolve_disk_target(dir, targets)
         }
         let .Some(parent) = domino.path_parent(dir) else { return .None }
@@ -1466,11 +1638,13 @@ priv fn WorkspaceResolver.resolve_directory(r: WorkspaceResolver, dir: str, is_p
 
     // A build leaves files that are not analyzed (`dist/index.js`): they must not hide a source entry
     let disk_hit: Option<str> = .None
+    let mains: Vec<str> = []
     let fields: [str; 3] = ["main", "module", "types"]
     let i: u64 = 0u64
     while i < 3u64 {
         if pkg.get_view(fields[i]) is .Some(fv) {
             if fv.as_str() is .Some(entry_rel) {
+                mains.push(entry_rel.clone())
                 if r.resolve_main_field(dir, entry_rel) is .Some(p) {
                     if r.known_files.contains(p) { return .Some(move p) }
                     if disk_hit.is_none() { disk_hit = .Some(move p) }
@@ -1484,6 +1658,9 @@ priv fn WorkspaceResolver.resolve_directory(r: WorkspaceResolver, dir: str, is_p
         if disk_hit.is_none() { disk_hit = .Some(move p) }
     }
     if r.resolve_covered_target(dir, targets) is .Some(p) { return .Some(move p) }
+    let source_dir: str = domino.path_join(dir, "src")
+    if r.mapped_entry(dir, source_dir, mains) is .Some(p) { return .Some(move p) }
+    if r.mapped_entry(dir, source_dir, targets) is .Some(p) { return .Some(move p) }
     if disk_hit is .Some(p) { return .Some(move p) }
     r.resolve_disk_target(dir, targets)
 }

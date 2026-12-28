@@ -719,6 +719,61 @@ test "subpath patterns prefer the exact key, then the longest prefix" {
     assert(subpath_targets("{\"#lib/*\":\"./lib/*.ts\"}", "#lib/a/b") == "./lib/a/b.ts")
 }
 
+/// `output_source_names` joined with `|`.
+priv fn source_names(target: str, below_format: bool) -> str {
+    let names: Vec<str> = output_source_names(target, below_format)
+    std.text.join(names, "|")
+}
+
+test "output_source_names maps build output to source paths" {
+    assert(source_names("./dist/internal/util.js", false) == "internal/util.js")
+    assert(source_names("dist/util", false) == "util")
+    assert(source_names("./dist/util.mjs", false) == "util.mjs|util.js")
+    assert(source_names("./dist/util.d.ts", false) == "util.js")
+    assert(source_names("./dist/util.d.cts", false) == "util.cjs|util.js")
+    assert(source_names("./esm/util.js", false) == "util.js")
+    assert(source_names("./dist/util.js", true) == "")
+    assert(source_names("./dist/esm/util.js", true) == "util.js")
+    assert(source_names("./dist/types/util.d.ts", true) == "util.js")
+    assert(source_names("./dist/types/util.js", true) == "")
+    assert(source_names("./src/util.ts", false) == "")
+    assert(source_names("../dist/util.js", false) == "")
+    assert(source_names("./dist", false) == "")
+}
+
+/// What `specifier` resolves to for a package `@x/lib` in `/repo/lib` with the `exports` given as JSON.
+priv fn resolve_through_exports(exports: str, specifier: str, target_dir: str, files: Vec<str>) -> str {
+    let .Some(field) = domino.parse_json(exports) else { return "invalid JSON" }
+    let r = resolver_with("@none-*", "none/*", "", files)
+    r.aliases.push(WorkspaceAlias { name: "@x/lib", target_dir: target_dir.clone(), package_dir: "/repo/lib" })
+    r.aliases_map.insert("@x/lib", 0u64)
+    r.alias_manifests.push(0u64)
+    r.manifests.push(PackageManifest { exports: SubpathTable.from_field(field), mains: [] })
+    r.resolve_in_dir_fast("/repo/app/src", specifier) ?? "none"
+}
+
+test "exports of build output resolve to the source at the same path" {
+    let files: Vec<str> = [
+        "lib/src/index.ts", "lib/src/internal/util.ts", "lib/src/types/index.ts", "lib/src/a.tsx",
+    ]
+    let src: str = "/repo/lib/src"
+    let pattern: str = "{\"./_internal/*\":\"./dist/internal/*\"}"
+    assert(resolve_through_exports(pattern, "@x/lib/_internal/util.js", src, files) == "lib/src/internal/util.ts")
+    assert(resolve_through_exports(pattern, "@x/lib/_internal/none.js", src, files) == "none")
+    let formats: str = "{\"./b\":{\"types\":\"./dist/types/a.d.ts\",\"import\":\"./dist/esm/a.mjs\"}}"
+    assert(resolve_through_exports(formats, "@x/lib/b", src, files) == "lib/src/a.tsx")
+    // `src/types/index.ts` and `src/index.ts` could both be the source, so neither is taken
+    let unclear: str = "{\"./b\":\"./dist/types/index.d.ts\"}"
+    assert(resolve_through_exports(unclear, "@x/lib/b", src, files) == "none")
+}
+
+test "a build in an indexed directory does not hide its source" {
+    let files: Vec<str> = ["lib/util.ts", "lib/out/util.js", "lib/out/only.js"]
+    let exports: str = "{\"./*\":\"./out/*.js\"}"
+    assert(resolve_through_exports(exports, "@x/lib/util", "/repo/lib", files) == "lib/util.ts")
+    assert(resolve_through_exports(exports, "@x/lib/only", "/repo/lib", files) == "lib/out/only.js")
+}
+
 // ---------------------------------------------------------------------------
 // Top-level items and module uses
 // ---------------------------------------------------------------------------

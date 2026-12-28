@@ -33,6 +33,8 @@ pub struct Importer {
     pub base: str
     /// Package name -> range, or the resolved version for pnpm.
     pub dependencies: Map<str, str>
+    /// The names it declares as a peer and nothing else, so another importer provides the copy.
+    pub peer_only: Set<str>
 }
 
 /// A package.json of the workspace and the directory it is in.
@@ -207,6 +209,26 @@ priv fn json_dependencies(obj: std.json.Value) -> Map<str, str> {
     deps
 }
 
+/// The names in `peerDependencies` that no other field of the manifest has.
+priv fn json_peer_only(obj: std.json.Value) -> Set<str> {
+    let peers: Map<str, str> = Map.new()
+    collect_json_dep_map(obj, "peerDependencies", mut peers)
+    let provided: Map<str, str> = Map.new()
+    collect_json_dep_map(obj, "optionalDependencies", mut provided)
+    collect_json_dep_map(obj, "devDependencies", mut provided)
+    collect_json_dep_map(obj, "dependencies", mut provided)
+    let out: Set<str> = Set.new()
+    let names: [str] = peers.keys_view()
+    let i: u64 = 0u64
+    while i < names.len() {
+        if !provided.contains(names[i]) {
+            let _ = out.insert(names[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
 /// Optional peers that are not followed: they only matter for type checking, and half of the
 /// packages of a workspace may name one, so each bump would affect nearly everything.
 priv fn is_types_only_package(name: str) -> bool {
@@ -304,6 +326,7 @@ priv fn parse_npm_lockfile(content: str) -> LockfileData fails { DominoError } {
                                 dir: key.clone(),
                                 base: move key,
                                 dependencies: json_dependencies(val),
+                                peer_only: json_peer_only(val),
                             })
                         } else if val.get_view("link").is_some() {
                             local_keys.push(move key)
@@ -320,7 +343,7 @@ priv fn parse_npm_lockfile(content: str) -> LockfileData fails { DominoError } {
         // Version 1 does not say which packages are direct
         let top_level: Map<str, str> = Map.new()
         collect_json_dep_map(parsed, "dependencies", mut top_level)
-        importers.push(Importer { dir: "", base: "", dependencies: move top_level })
+        importers.push(Importer { dir: "", base: "", dependencies: move top_level, peer_only: Set.new() })
         parse_npm_v1_deps(deps_val, "", mut packages, 0u64)
     }
 
@@ -639,6 +662,7 @@ priv fn parse_pnpm_lockfile(content: str) -> LockfileData fails { DominoError } 
                                     dir: move dir,
                                     base: "",
                                     dependencies: pnpm_importer_dependencies(doc, imp_val),
+                                    peer_only: Set.new(),
                                 })
                             }
                             cur = doc.next_child(imp_map, v_id)
@@ -648,7 +672,7 @@ priv fn parse_pnpm_lockfile(content: str) -> LockfileData fails { DominoError } 
                     // Before version 9, a lockfile without workspaces has them at the top level
                     let root_deps: Map<str, str> = pnpm_importer_dependencies(doc, root)
                     if root_deps.len() > 0u64 {
-                        importers.push(Importer { dir: "", base: "", dependencies: move root_deps })
+                        importers.push(Importer { dir: "", base: "", dependencies: move root_deps, peer_only: Set.new() })
                     }
                 }
 
@@ -720,6 +744,7 @@ priv fn parse_yarn_lockfile(content: str, manifests: Vec<Manifest>) -> LockfileD
                 dir: manifests[i].dir.clone(),
                 base: "",
                 dependencies: json_dependencies(parsed),
+                peer_only: json_peer_only(parsed),
             })
         }
         i += 1u64
@@ -804,9 +829,12 @@ priv fn parse_yarn_berry_packages(content: str, mut local_keys: Vec<str>) -> (Ma
                     if doc.get(entry, "dependencies") is .Some(did) {
                         yaml_collect_dep_map(doc, did, true, mut deps)
                     }
-                    let integrity: Option<str> = match doc.get(entry, "checksum") {
-                        .Some(cid) => yaml_scalar_str(doc, cid)
-                        .None => .None
+                    // Yarn's own patches change with yarn, not with the package
+                    let integrity: Option<str> = .None
+                    if !resolution.contains("builtin<") {
+                        if doc.get(entry, "checksum") is .Some(cid) {
+                            integrity = yaml_scalar_str(doc, cid)
+                        }
                     }
                     packages.insert(move key_str, PackageInfo {
                         version: pinned_version(version_str, source),
@@ -963,7 +991,12 @@ priv fn parse_bun_lockfile(content: str) -> LockfileData fails { DominoError } {
                     let entry: view std.json.Value = values[i]
                     // Packages nested for a member are keyed by its name; the root has none
                     let base: str = if keys[i].is_empty() { "" } else { json_text(entry, "name") }
-                    importers.push(Importer { dir: keys[i].clone(), base: move base, dependencies: json_dependencies(entry) })
+                    importers.push(Importer {
+                        dir: keys[i].clone(),
+                        base: move base,
+                        dependencies: json_dependencies(entry),
+                        peer_only: json_peer_only(entry),
+                    })
                     i += 1u64
                 }
             }
@@ -1044,7 +1077,11 @@ priv const NOT_INSTALLED: u64 = 18446744073709551614u64
 
 /// A dependency declared by an importer.
 priv struct DirectEdge {
+    /// Of the importer.
+    pub dir: str
     pub name: str
+    /// Whether the lockfile says which package it is; otherwise `targets` are all candidates.
+    pub is_exact: bool
     pub targets: Vec<u64>
 }
 
@@ -1061,7 +1098,6 @@ priv struct LockGraph {
     pub ids: Vec<str>
     /// The id with the ids of the resolved dependencies.
     pub shapes: Vec<str>
-    pub by_key: Map<str, u64>
     /// Per package: name of a dependency -> the package it resolves to.
     pub resolved: Vec<Map<str, u64>>
     pub dependents: Map<u64, Vec<u64>>
@@ -1266,7 +1302,12 @@ priv fn build_lock_graph(data: LockfileData) -> LockGraph {
                     link: move link,
                 })
             }
-            direct.push(DirectEdge { name: move name, targets: move targets })
+            direct.push(DirectEdge {
+                dir: dir.clone(),
+                name: move name,
+                is_exact: node != NOT_INSTALLED,
+                targets: move targets,
+            })
             d += 1u64
         }
         m += 1u64
@@ -1275,7 +1316,6 @@ priv fn build_lock_graph(data: LockfileData) -> LockGraph {
     LockGraph {
         ids: move ids,
         shapes: move shapes,
-        by_key: move by_key,
         resolved: move resolved,
         dependents: move dependents,
         direct: move direct,
@@ -1312,6 +1352,20 @@ priv fn integrity_changed(before: Option<str>, after: Option<str>) -> bool {
     false
 }
 
+/// Whether none of `copies`, the packages of the same name and version in the other lockfile, has the
+/// content of `info` although a checksum of one can be compared. Copies can differ in their checksum.
+priv fn content_changed(info: PackageInfo, copies: Vec<u64>, other_infos: [PackageInfo]) -> bool {
+    let differs: bool = false
+    let i: u64 = 0u64
+    while i < copies.len() {
+        let twin: view PackageInfo = other_infos[copies[i]]
+        if twin.integrity.is_some() && twin.integrity == info.integrity { return false }
+        if integrity_changed(twin.integrity, info.integrity) { differs = true }
+        i += 1u64
+    }
+    differs
+}
+
 /// Empty `queue`, adding everything that depends on its members to `reached`.
 priv fn reach_dependents(dependents: Map<u64, Vec<u64>>, mut queue: Vec<u64>, mut reached: Set<u64>) {
     while !queue.is_empty() {
@@ -1328,23 +1382,31 @@ priv fn reach_dependents(dependents: Map<u64, Vec<u64>>, mut queue: Vec<u64>, mu
     }
 }
 
-/// Add the direct dependencies of `data` that reach a package `other` does not have in the same
+/// Find the direct dependencies of `data` that reach a package `other` does not have in the same
 /// form. Packages are compared by content, so one that only moved within the lockfile is unchanged.
+/// They go to `moved` under their importer and to `repointed`, or to `names` when their version is a
+/// guess.
 priv fn collect_affected_direct(
     data: LockfileData,
     graph: LockGraph,
     other: LockfileData,
     other_graph: LockGraph,
-    mut out: Set<str>,
+    mut names: Set<str>,
+    mut moved: Map<str, Set<str>>,
+    mut repointed: Set<str>,
 ) {
     let compare_integrity: bool = data.integrity_scope == other.integrity_scope
     let other_infos: [PackageInfo] = other.packages.values_view()
     let other_shapes: Set<str> = Set.with_capacity(other_graph.shapes.len())
-    let other_by_id: Map<str, u64> = Map.with_capacity(other_graph.ids.len())
+    let other_by_id: Map<str, Vec<u64>> = Map.with_capacity(other_graph.ids.len())
+    // By the whole key, so without the workspace packages, which have no number
+    let other_keys: [str] = other.packages.keys_view()
+    let other_by_key: Map<str, u64> = Map.with_capacity(other_keys.len())
     let o: u64 = 0u64
     while o < other_graph.ids.len() {
         let _ = other_shapes.insert(other_graph.shapes[o].clone())
-        other_by_id.insert(other_graph.ids[o].clone(), o)
+        other_by_id.push_entry(other_graph.ids[o].clone(), o)
+        other_by_key.insert(other_keys[o].clone(), o)
         o += 1u64
     }
 
@@ -1356,14 +1418,19 @@ priv fn collect_affected_direct(
     while i < keys.len() {
         let changed: bool = !other_shapes.contains(graph.shapes[i])
         if !changed {
-            // Two copies of one version can swap their dependencies
-            if other_graph.by_key.get_cloned(keys[i]) is .Some(same_key) {
-                changed = other_graph.ids[same_key] == graph.ids[i] && other_graph.shapes[same_key] != graph.shapes[i]
+            let is_compared: bool = false
+            if other_by_key.get_cloned(keys[i]) is .Some(same_key) {
+                if other_graph.ids[same_key] == graph.ids[i] {
+                    // Two copies of one version can swap their dependencies
+                    changed = other_graph.shapes[same_key] != graph.shapes[i]
+                        || (compare_integrity && integrity_changed(other_infos[same_key].integrity, infos[i].integrity))
+                    is_compared = true
+                }
             }
-        }
-        if !changed && compare_integrity {
-            if other_by_id.get_cloned(graph.ids[i]) is .Some(same_id) {
-                changed = integrity_changed(other_infos[same_id].integrity, infos[i].integrity)
+            if !is_compared && compare_integrity {
+                if other_by_id.get_view(graph.ids[i]) is .Some(copies) {
+                    changed = content_changed(infos[i], copies, other_infos)
+                }
             }
         }
         if changed && reached.insert(i) {
@@ -1380,7 +1447,12 @@ priv fn collect_affected_direct(
         let t: u64 = 0u64
         while t < edge.targets.len() {
             if reached.contains(edge.targets[t]) {
-                let _ = out.insert(edge.name.clone())
+                if edge.is_exact {
+                    let _ = repointed.insert(edge.name.clone())
+                    add_to_set(mut moved, edge.dir.clone(), edge.name.clone())
+                } else {
+                    let _ = names.insert(edge.name.clone())
+                }
                 break
             }
             t += 1u64
@@ -1479,16 +1551,16 @@ priv fn moved_direct_edges(current: LockGraph, previous: LockGraph) -> Vec<str> 
 
 /// The direct dependencies a lockfile change affects.
 pub struct AffectedDependencies {
-    /// Names whose installed content changed, their own or that of anything below them.
+    /// Names affected for every importer: the lockfile does not say which version one of them gets.
     pub names: Set<str>
-    /// Importer directory -> names that resolve to another copy there although nothing new was
-    /// installed, or that it started or stopped declaring.
+    /// Importer directory -> names whose copy there has other content now, its own or that of
+    /// anything below it, or that it started or stopped declaring.
     pub moved: Map<str, Set<str>>
     /// Every name in `moved`.
     pub moved_names: Set<str>
-    /// The names in `moved` that an importer declares in both revisions.
+    /// The names in `moved` without those that an importer only started or stopped declaring.
     pub repointed: Set<str>
-    /// Importer directory -> the names it declares.
+    /// Importer directory -> the names it declares, except as a peer only.
     pub declared: Map<str, Set<str>>
 }
 
@@ -1526,7 +1598,8 @@ priv fn add_to_set(mut sets: Map<str, Set<str>>, move key: str, move value: str)
     let _ = values[slot].insert(move value)
 }
 
-/// Importer directory -> the names it declares.
+/// Importer directory -> the names it declares, except as a peer only: such a name does not decide
+/// which copy the files below get.
 priv fn declared_names(importers: Vec<Importer>) -> Map<str, Set<str>> {
     let out: Map<str, Set<str>> = Map.new()
     let i: u64 = 0u64
@@ -1536,7 +1609,9 @@ priv fn declared_names(importers: Vec<Importer>) -> Map<str, Set<str>> {
         let deps: [str] = importers[i].dependencies.keys_view()
         let d: u64 = 0u64
         while d < deps.len() {
-            add_to_set(mut out, importers[i].dir.clone(), deps[d].clone())
+            if !importers[i].peer_only.contains(deps[d]) {
+                add_to_set(mut out, importers[i].dir.clone(), deps[d].clone())
+            }
             d += 1u64
         }
         i += 1u64
@@ -1570,11 +1645,11 @@ pub fn affected_direct_dependencies(current: LockfileData, previous: LockfileDat
     let current_graph: LockGraph = build_lock_graph(current)
     let previous_graph: LockGraph = build_lock_graph(previous)
     let names: Set<str> = Set.new()
-    collect_affected_direct(current, current_graph, previous, previous_graph, mut names)
-    collect_affected_direct(previous, previous_graph, current, current_graph, mut names)
-
     let moved: Map<str, Set<str>> = Map.new()
     let repointed: Set<str> = Set.new()
+    collect_affected_direct(current, current_graph, previous, previous_graph, mut names, mut moved, mut repointed)
+    collect_affected_direct(previous, previous_graph, current, current_graph, mut names, mut moved, mut repointed)
+
     let edges: Vec<str> = moved_direct_edges(current_graph, previous_graph)
     let i: u64 = 0u64
     while i < edges.len() {

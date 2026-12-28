@@ -642,7 +642,7 @@ priv fn find_affected_internal(
                     }
                 }
                 if deps_opt is .Some(affected_deps) {
-                    std.Log.debug("Found ${affected_deps.names.len()} affected direct dependencies, ${affected_deps.moved.len()} importers with moved ones")
+                    std.Log.debug("Found affected direct dependencies: ${affected_deps.moved_names.len()} in ${affected_deps.moved.len()} importers, ${affected_deps.names.len()} everywhere")
                     if !affected_deps.is_empty() {
                         state.visited = Set.new()
                         let empty_completed: Set<str> = Set.new()

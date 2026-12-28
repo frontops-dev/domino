@@ -114,6 +114,113 @@ test('pnpm: changed content still reaches every importer', () => {
   )
 })
 
+/** pnpm 9: `versions` are those of `t` in `one` and `two`; only the copy with j@1.0.0 depends on `s`. */
+const twoTrees = (s, versions) => {
+  const lock = `lockfileVersion: '9.0'
+
+importers:
+
+  .: {}
+
+  apps/one:
+    dependencies:
+      t:
+        specifier: ^1
+        version: 1.0.0(j@${versions[0]})
+
+  apps/two:
+    dependencies:
+      t:
+        specifier: ^1
+        version: 1.0.0(j@${versions[1]})
+
+packages:
+
+  j@1.0.0:
+    resolution: {integrity: sha512-j1}
+
+  j@2.0.0:
+    resolution: {integrity: sha512-j2}
+
+  s@${s}:
+    resolution: {integrity: sha512-s${s}}
+
+  t@1.0.0:
+    resolution: {integrity: sha512-t}
+
+snapshots:
+
+  j@1.0.0:
+    dependencies:
+      s: ${s}
+
+  j@2.0.0: {}
+
+  s@${s}: {}
+
+  t@1.0.0(j@1.0.0):
+    dependencies:
+      j: 1.0.0
+
+  t@1.0.0(j@2.0.0):
+    dependencies:
+      j: 2.0.0
+`
+  return { 'pnpm-lock.yaml': lock }
+}
+
+// `root-user` has no manifest above it that declares `t`, so it may get any copy
+for (const [title, versions, expected] of [
+  ['only the importer with that copy', ['1.0.0', '2.0.0'], ['one', 'root-user']],
+  ['both importers when they share it', ['1.0.0', '1.0.0'], ['one', 'root-user', 'two']],
+]) {
+  test(`pnpm: a change below one copy reaches ${title}`, () =>
+    assertAffected(
+      { ...workspace('t'), ...twoTrees('1.0.0', versions) },
+      twoTrees('1.0.1', versions),
+      expected,
+    ))
+}
+
+test('npm: a member moves to a version that is new in the lockfile', () => {
+  const lock = (own) =>
+    json({
+      lockfileVersion: 3,
+      packages: {
+        '': { workspaces: ['apps/*'], dependencies: { react: '*' } },
+        'apps/one': { dependencies: { react: '*' } },
+        'apps/two': { dependencies: { react: '*' } },
+        'node_modules/react': { version: '17.0.0' },
+        ...own,
+      },
+    })
+  assertAffected(
+    { ...workspace('react'), 'package-lock.json': lock({}) },
+    { 'package-lock.json': lock({ 'apps/one/node_modules/react': { version: '18.0.0' } }) },
+    ['one'],
+  )
+})
+
+test('npm: a hoisted copy changes for every member that uses it', () => {
+  const lock = (version) =>
+    json({
+      lockfileVersion: 3,
+      packages: {
+        '': { workspaces: ['apps/*'] },
+        'apps/one': { dependencies: { react: '18' } },
+        'apps/two': { dependencies: { react: '17' } },
+        'node_modules/react': { version },
+        'apps/one/node_modules/react': { version: '18.0.0' },
+      },
+    })
+  // Nothing above `root-user` declares it
+  assertAffected(
+    { ...workspace('react'), 'package-lock.json': lock('17.0.0') },
+    { 'package-lock.json': lock('17.0.1') },
+    ['root-user', 'two'],
+  )
+})
+
 /** Like `importers`, but `one` declares nothing when its version is missing. */
 const optionalOne = (root, one) => {
   const lock = importers('react', root, one ?? 'NONE', '17.0.0')
@@ -304,3 +411,80 @@ test('a workspace below the root of the git repository compares its own base loc
 
 test('a lockfile that is new since the base affects the users of everything in it', () =>
   assertAffected(usersOfTwoDeps, { 'package-lock.json': twoDeps('1.0.0') }, ['a', 'b']))
+
+// ---------------------------------------------------------------------------
+// Copies with the same name and version but another checksum
+// ---------------------------------------------------------------------------
+
+/** Yarn berry writes a second entry, with its own checksum, for the packages it patches itself. */
+const berry = ({ leftPad = '1.0.0', npm = 'aaa', patch = 'bbb' }) => `__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"left-pad@npm:^1.0.0":
+  version: ${leftPad}
+  resolution: "left-pad@npm:${leftPad}"
+  checksum: 10c0/${leftPad}
+  languageName: node
+  linkType: hard
+
+"resolve@npm:^1.0.0":
+  version: 1.22.0
+  resolution: "resolve@npm:1.22.0"
+  checksum: 10c0/${npm}
+  languageName: node
+  linkType: hard
+
+"resolve@patch:resolve@npm%3A^1.0.0#optional!builtin<compat/resolve>":
+  version: 1.22.0
+  resolution: "resolve@patch:resolve@npm%3A1.22.0#optional!builtin<compat/resolve>::version=1.22.0&hash=c3c19d"
+  checksum: 10c0/${patch}
+  languageName: node
+  linkType: hard
+`
+
+for (const [title, change, expected] of [
+  ['another package changes', { leftPad: '1.0.1' }, ['b']],
+  ['only the patch changes', { patch: 'ccc' }, []],
+  ['the package itself changes', { npm: 'ccc' }, ['a']],
+]) {
+  test(`yarn berry: a package that yarn patches, ${title}`, () =>
+    assertAffected(
+      {
+        'nx.json': '{}',
+        'package.json': json({ name: 'root', dependencies: { resolve: '^1.0.0', 'left-pad': '^1.0.0' } }),
+        'yarn.lock': berry({}),
+        'libs/a/project.json': project('a', 'libs/a'),
+        'libs/a/src/index.ts': "import x from 'resolve';\nexport const y = x;\n",
+        'libs/b/project.json': project('b', 'libs/b'),
+        'libs/b/src/index.ts': "import x from 'left-pad';\nexport const y = x;\n",
+      },
+      { 'yarn.lock': berry(change) },
+      expected,
+    ))
+}
+
+test('npm: a package becomes a workspace link while another copy of the version stays', () => {
+  const lock = (ms) =>
+    npmLock(
+      {
+        'node_modules/a': { version: '1.0.0', dependencies: { ms: '1' } },
+        'node_modules/a/node_modules/ms': { version: '1.0.0' },
+        'node_modules/ms': ms,
+      },
+      { a: '1', ms: '1' },
+    )
+  assertAffected(
+    {
+      'nx.json': '{}',
+      'package.json': '{}',
+      'package-lock.json': lock({ version: '1.0.0' }),
+      'libs/uses-a/project.json': project('uses-a', 'libs/uses-a'),
+      'libs/uses-a/src/index.ts': "import x from 'a';\nexport const y = x;\n",
+      'libs/uses-ms/project.json': project('uses-ms', 'libs/uses-ms'),
+      'libs/uses-ms/src/index.ts': "import x from 'ms';\nexport const y = x;\n",
+    },
+    { 'package-lock.json': lock({ resolved: 'libs/ms', link: true }) },
+    ['uses-ms'],
+  )
+})

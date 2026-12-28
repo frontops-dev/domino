@@ -1350,3 +1350,90 @@ test('tsconfig exclude inherited through an extends with a dot in its name and n
   }
   assertAffected(workspace(EXACT, 'export {}\n', files), CHANGE, ['ui'])
 })
+
+// `exports` naming build output. Without the source at the same path, Rust 2.2.2 misses `a` too.
+const outputWorkspace = (fields, specifier) => ({
+  'package.json': '{"name":"root","private":true,"workspaces":["packages/*"]}',
+  '.gitignore': 'dist\n',
+  'packages/lib/package.json': JSON.stringify({ name: '@x/lib', ...fields }),
+  'packages/lib/src/index.ts': 'export const u = 0;\n',
+  'packages/lib/src/internal/util.ts': 'export const u = 1;\n',
+  'packages/a/package.json': '{"name":"@x/a"}',
+  'packages/a/src/index.ts': `import { u } from '${specifier}';\nexport const a = u;\n`,
+})
+const UTIL_CHANGE = { 'packages/lib/src/internal/util.ts': 'export const u = 2;\n' }
+const LIB_INDEX_CHANGE = { 'packages/lib/src/index.ts': 'export const u = 9;\n' }
+const OUTPUT_EXPORTS = [
+  [
+    'a pattern key',
+    { exports: { '.': './dist/index.js', './_internal/*': './dist/internal/*' } },
+    '@x/lib/_internal/util.js',
+    'dist/internal/util.js',
+  ],
+  [
+    'an exact key',
+    { exports: { './util': './dist/internal/util.js' } },
+    '@x/lib/util',
+    'dist/internal/util.js',
+  ],
+  [
+    'esm, cjs and types directories',
+    {
+      exports: {
+        './util': {
+          types: './dist/types/internal/util.d.ts',
+          import: './dist/esm/internal/util.mjs',
+          require: './dist/cjs/internal/util.cjs',
+        },
+      },
+    },
+    '@x/lib/util',
+    'dist/esm/internal/util.mjs',
+  ],
+]
+
+for (const [name, fields, specifier, output] of OUTPUT_EXPORTS) {
+  for (const [state, ignored] of [
+    ['not built', {}],
+    ['built', { [`packages/lib/${output}`]: 'export const u = 1;\n' }],
+  ]) {
+    test(`build output named by ${name} leads to its source, ${state}`, () => {
+      assertAffected(outputWorkspace(fields, specifier), UTIL_CHANGE, ['@x/a', '@x/lib'], { ignored })
+    })
+    test(`build output named by ${name} does not lead to src/index, ${state}`, () => {
+      assertAffected(outputWorkspace(fields, specifier), LIB_INDEX_CHANGE, ['@x/lib'], { ignored })
+    })
+  }
+}
+
+// Bundlers often name the output after the package, so for the package itself src/index wins.
+for (const [state, ignored] of [
+  ['not built', {}],
+  ['built', { 'packages/lib/dist/internal/util.js': 'export const u = 1;\n' }],
+]) {
+  const files = () => outputWorkspace({ main: './dist/internal/util.js' }, '@x/lib')
+
+  test(`build output named by main: an existing src/index wins, ${state}`, () => {
+    assertAffected(files(), LIB_INDEX_CHANGE, ['@x/a', '@x/lib'], { ignored })
+    assertAffected(files(), UTIL_CHANGE, ['@x/lib'], { ignored })
+  })
+  test(`build output named by main leads to its source without a src/index, ${state}`, () => {
+    const { 'packages/lib/src/index.ts': _, ...withoutIndex } = files()
+    assertAffected(withoutIndex, UTIL_CHANGE, ['@x/a', '@x/lib'], { ignored })
+  })
+}
+
+test('build output without a source at the same path does not lead to src/index', () => {
+  const files = outputWorkspace({ exports: { './gone': './dist/gone.js' } }, '@x/lib/gone')
+  const ignored = { 'packages/lib/dist/gone.js': 'export const u = 1;\n' }
+  assertAffected(files, LIB_INDEX_CHANGE, ['@x/lib'])
+  assertAffected(files, LIB_INDEX_CHANGE, ['@x/lib'], { ignored })
+})
+
+test('build output of a package without src mirrors the package directory', () => {
+  const files = outputWorkspace({ exports: { './tool': './dist/util.js' } }, '@x/lib/tool')
+  delete files['packages/lib/src/index.ts']
+  delete files['packages/lib/src/internal/util.ts']
+  files['packages/lib/util.ts'] = 'export const u = 1;\n'
+  assertAffected(files, { 'packages/lib/util.ts': 'export const u = 2;\n' }, ['@x/a', '@x/lib'])
+})

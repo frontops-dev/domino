@@ -359,7 +359,7 @@ priv fn find_affected_internal(
         let base_path: str = base_path_of(source_files[chf])
         if analyzer.files.contains(changed_path) {
             if base_sources.get_view(base_path) is .Some(base_view) {
-                let base_source: str = base_view.clone()
+                let base_source: str = base_view.to_owned()
                 let changes: domino.semantic.FileChanges = analyzer.find_changes_since_base(
                     changed_path,
                     base_path,

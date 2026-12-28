@@ -21,6 +21,10 @@ needed. When a case is unclear, report too much, or warn.
   out.push(trim_trailing_slash(rest))
   ```
 
+  The same goes for a name bound by `is .Some(x)`: copy it first. Use `.to_owned()` for a view, such as
+  what `Map.get_view` returns, and `.clone()` for an owned value.
+- Check new names against the reserved words: `requires`, `ensures`, `needs`, `region`, `race` and
+  `linear` are among them.
 - `std.sys.Fs.read_text` fails on invalid UTF-8. Use `read_text_lossy` (`src/utils.blood`) for files
   from the user's repository, so one bad byte does not drop a file.
 - Follow the surrounding code where it differs from the `blood` skill, such as written types and

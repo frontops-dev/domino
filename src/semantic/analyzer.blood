@@ -912,7 +912,8 @@ priv fn WorkspaceAnalyzer.push_star_changes(
     if a.exports.get_view(file_path) is .Some(exports) {
         let e: u64 = 0u64
         while e < exports.len() {
-            let _ = seen.insert(exports[e].exported_name.clone())
+            // `*` in `wanted` stands for the whole namespace, not for another `export *` line
+            if exports[e].exported_name != "*" { let _ = seen.insert(exports[e].exported_name.clone()) }
             e += 1u64
         }
     }

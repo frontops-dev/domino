@@ -129,6 +129,19 @@ test('a removed export * behind export * as reaches users of the namespace', () 
   )
 })
 
+test('a removed export * does not reach users of a module that is still exported', () => {
+  check(
+    {
+      [INDEX]: `export * as api from './api';\n`,
+      'libs/ui/src/api.ts': `export * from './card';\nexport * from './button';\n`,
+      'libs/app/src/main.ts': `import { api } from '@a/ui';\nexport const app = api.Button;\n`,
+      'libs/other/src/main.ts': `import * as card from '../../ui/src/card';\nexport const other = card.Card;\n`,
+    },
+    { 'libs/ui/src/api.ts': `export * from './card';\n`, 'libs/ui/src/button.ts': null },
+    ['app', 'ui'],
+  )
+})
+
 test('an export removed from a renamed file reaches its users', () => {
   // `./card` names both paths. The padding keeps the files similar enough for a rename.
   const padding = Array.from({ length: 20 }, (_, i) => `// shared line ${i}\n`).join('')

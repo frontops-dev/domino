@@ -201,6 +201,49 @@ test('npm: a member moves to a version that is new in the lockfile', () => {
   )
 })
 
+// `ui` has `react` as a peer, so it may get the copy of `app` although the root has its own
+for (const [strategy, expected] of [
+  ['direct', ['ui']],
+  ['full', ['app', 'ui']],
+]) {
+  test(`npm: the copy of an app changes for a library with a peer dependency (${strategy})`, () => {
+    const manifests = {
+      '': { workspaces: ['apps/*', 'libs/*'], devDependencies: { react: '17' } },
+      'apps/app': { dependencies: { react: '18' } },
+      'libs/own': { peerDependencies: { react: '*' }, devDependencies: { react: '17' } },
+      'libs/ui': { peerDependencies: { react: '*' } },
+    }
+    const lock = (version) =>
+      json({
+        lockfileVersion: 3,
+        packages: {
+          ...manifests,
+          'node_modules/react': { version: '17.0.0' },
+          'apps/app/node_modules/react': { version },
+        },
+      })
+    const usesReact = "import x from 'react';\nexport const y = x;\n"
+    assertAffected(
+      {
+        'nx.json': '{}',
+        ...Object.fromEntries(
+          Object.entries(manifests).map(([dir, manifest]) => [join(dir, 'package.json'), json(manifest)]),
+        ),
+        'apps/app/project.json': project('app', 'apps/app'),
+        'apps/app/src/index.ts': "import { y } from '../../../libs/ui/src/index';\nexport const z = y;\n",
+        'libs/own/project.json': project('own', 'libs/own'),
+        'libs/own/src/index.ts': usesReact,
+        'libs/ui/project.json': project('ui', 'libs/ui'),
+        'libs/ui/src/index.ts': usesReact,
+        'package-lock.json': lock('18.0.0'),
+      },
+      { 'package-lock.json': lock('18.0.1') },
+      expected,
+      { args: ['--lockfile-strategy', strategy] },
+    )
+  })
+}
+
 test('npm: a hoisted copy changes for every member that uses it', () => {
   const lock = (version) =>
     json({

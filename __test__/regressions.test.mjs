@@ -1437,3 +1437,65 @@ test('build output of a package without src mirrors the package directory', () =
   files['packages/lib/util.ts'] = 'export const u = 1;\n'
   assertAffected(files, { 'packages/lib/util.ts': 'export const u = 2;\n' }, ['@x/a', '@x/lib'])
 })
+
+// `sources` of @x/lib, whose project.json sets `sourceRoot`. Each case names the file that
+// `specifier` stands for and one that it does not.
+const nxOutputWorkspace = (fields, specifier, sourceRoot, sources) => ({
+  'nx.json': '{}',
+  'packages/lib/project.json': project('@x/lib', sourceRoot),
+  'packages/lib/package.json': JSON.stringify({ name: '@x/lib', ...fields }),
+  ...Object.fromEntries(sources.map((path) => [`packages/lib/${path}`, 'export const u = 1;\n'])),
+  'packages/a/project.json': project('@x/a', 'packages/a/src'),
+  'packages/a/src/index.ts': `import { u } from '${specifier}';\nexport const a = u;\n`,
+})
+
+for (const [name, fields, specifier, sourceRoot, imported, other, extra = []] of [
+  [
+    'a source named beside build output wins over src/index',
+    { exports: { '.': { types: './dist/main.d.ts', default: './src/main.js' } } },
+    '@x/lib',
+    'packages/lib/src',
+    'src/main.js',
+    'src/index.ts',
+  ],
+  [
+    'main in a source directory called lib wins over its index',
+    { main: './lib/main.js' },
+    '@x/lib',
+    'packages/lib/lib',
+    'lib/main.js',
+    'lib/index.ts',
+  ],
+  [
+    'build output of a directory entry leads to its index, not to a file in the package root',
+    { exports: { './cfg': './dist/config.js' } },
+    '@x/lib/cfg',
+    'packages/lib',
+    'src/config/index.ts',
+    'config.ts',
+  ],
+  [
+    'hand-written lib/test.js is not replaced by test.ts in the package root',
+    { exports: { './*': './lib/*.js' } },
+    '@x/lib/test',
+    'packages/lib',
+    'lib/test.js',
+    'test.ts',
+  ],
+  [
+    'lib/tool.js with a declaration beside it is a build of tool.ts',
+    { exports: { './*': './lib/*.js' } },
+    '@x/lib/tool',
+    'packages/lib',
+    'tool.ts',
+    'other.ts',
+    ['lib/tool.js', 'lib/tool.d.ts'],
+  ],
+]) {
+  test(name, () => {
+    const files = nxOutputWorkspace(fields, specifier, sourceRoot, [imported, other, ...extra])
+    const change = 'export const u = 2;\n'
+    assertAffected(files, { [`packages/lib/${imported}`]: change }, ['@x/a', '@x/lib'])
+    assertAffected(files, { [`packages/lib/${other}`]: change }, ['@x/lib'])
+  })
+}

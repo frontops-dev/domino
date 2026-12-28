@@ -1003,15 +1003,9 @@ priv fn WorkspaceResolver.package_source_entry(r: WorkspaceResolver, ai: u64, su
     let alias: view WorkspaceAlias = r.aliases[ai]
     let targets: Vec<str> = manifest.exports.matching(subpath)
     let is_entry: bool = subpath == "."
-    if r.first_source_target(alias, targets) is .Some(p) {
-        let hit: str = p.clone()
-        return .Some(r.source_of_build(alias, targets, hit, is_entry))
-    }
+    if r.first_source_target(alias, targets, is_entry) is .Some(p) { return .Some(move p) }
     if !is_entry { return r.mapped_source(alias.package_dir, alias.target_dir, targets) }
-    if r.first_source_target(alias, manifest.mains) is .Some(p) {
-        let hit: str = p.clone()
-        return .Some(r.source_of_build(alias, manifest.mains, hit, true))
-    }
+    if r.first_source_target(alias, manifest.mains, true) is .Some(p) { return .Some(move p) }
     if r.mapped_entry(alias.package_dir, alias.target_dir, targets) is .Some(p) { return .Some(move p) }
     r.mapped_entry(alias.package_dir, alias.target_dir, manifest.mains)
 }
@@ -1031,24 +1025,37 @@ priv fn WorkspaceResolver.mapped_entry(
     .Some(move mapped)
 }
 
-/// `hit`, the file that `targets` name, unless it is JavaScript with a TypeScript source: some output
-/// directories (`lib`, `out`) are indexed, and a build in them must not hide what it was built from.
+/// `hit`, the JavaScript that `target` names, or the TypeScript it was built from: some output
+/// directories (`lib`, `out`) are indexed, git-ignored files included, and a build must not hide its
+/// source. Only a declaration file beside `hit` tells a build from a hand-written file.
 priv fn WorkspaceResolver.source_of_build(
     r: WorkspaceResolver,
     alias: WorkspaceAlias,
-    targets: Vec<str>,
+    target: str,
     hit: str,
     is_entry: bool,
 ) -> str {
-    if is_typescript_file(hit) { return hit.clone() }
-    let mapped: Option<str> = if is_entry {
-        r.mapped_entry(alias.package_dir, alias.target_dir, targets)
-    } else {
-        r.mapped_source(alias.package_dir, alias.target_dir, targets)
+    if is_typescript_file(hit) || !r.has_declaration_beside(hit) { return hit.clone() }
+    let targets: Vec<str> = [target.clone()]
+    let .Some(mapped) = r.mapped_source(alias.package_dir, alias.target_dir, targets) else { return hit.clone() }
+    // Also when `mapped` is `hit`: then the output directory is the source directory
+    if !is_typescript_file(mapped) { return hit.clone() }
+    if !is_entry { return mapped }
+    r.mapped_entry(alias.package_dir, alias.target_dir, targets) ?? mapped
+}
+
+/// True when the index holds the declaration file of the JavaScript file `path`.
+priv fn WorkspaceResolver.has_declaration_beside(r: WorkspaceResolver, path: str) -> bool {
+    let n: u64 = path.len()
+    if path.ends_with(".js") {
+        let stem: str = path[0u64..n - 3u64].clone()
+        return r.known_files.contains("${stem}.d.ts")
     }
-    let .Some(source) = mapped else { return hit.clone() }
-    if is_typescript_file(source) { return source }
-    hit.clone()
+    if n < 4u64 { return false }
+    let stem: str = path[0u64..n - 4u64].clone()
+    if path.ends_with(".mjs") { return r.known_files.contains("${stem}.d.mts") }
+    if path.ends_with(".cjs") { return r.known_files.contains("${stem}.d.cts") }
+    path.ends_with(".jsx") && r.known_files.contains("${stem}.d.ts")
 }
 
 /// The indexed source of the first of `targets` that lies in an output directory, as
@@ -1121,7 +1128,8 @@ priv fn is_format_directory(name: str) -> bool {
 
 /// Paths below the source directory that a build may have turned into the package-relative `target`,
 /// best first, spelled with the JavaScript extension that stands for the TypeScript one too. Empty
-/// when `target` is not in an output directory. `below_format` drops a format directory as well
+/// when `target` is not in an output directory. `a/index` comes last: a bundler names the output of
+/// an entry `src/a/index.ts` `a.js` as well. `below_format` drops a format directory as well
 /// (`dist/esm/a.js`), and is empty when there is none.
 pub fn output_source_names(target: str, below_format: bool) -> Vec<str> {
     let rel: str = domino.normalize_rel_path(target)
@@ -1145,6 +1153,7 @@ pub fn output_source_names(target: str, below_format: bool) -> Vec<str> {
     if rest.ends_with(".d.ts") {
         let stem: str = rest[0u64..n - 5u64].clone()
         out.push("${stem}.js")
+        out.push("${stem}/index")
     } else if is_declaration {
         // `.d.mts` or `.d.cts`; bundlers write these and `.mjs`, `.cjs` for a plain `.ts` too
         let stem: str = rest[0u64..n - 6u64].clone()
@@ -1154,11 +1163,16 @@ pub fn output_source_names(target: str, below_format: bool) -> Vec<str> {
             out.push("${stem}.cjs")
         }
         out.push("${stem}.js")
+        out.push("${stem}/index")
     } else {
         out.push(rest.clone())
         if rest.ends_with(".mjs") || rest.ends_with(".cjs") {
             let stem: str = rest[0u64..n - 4u64].clone()
             out.push("${stem}.js")
+            out.push("${stem}/index")
+        } else if rest.ends_with(".js") {
+            let stem: str = rest[0u64..n - 3u64].clone()
+            out.push("${stem}/index")
         }
     }
     out
@@ -1174,11 +1188,18 @@ priv fn first_slash(path: str) -> Option<u64> {
 }
 
 /// First of `targets` that is an indexed implementation file. JavaScript outside the source
-/// directory does not count: it is a build or a shim, and would hide the sources.
-priv fn WorkspaceResolver.first_source_target(r: WorkspaceResolver, alias: WorkspaceAlias, targets: Vec<str>) -> Option<str> {
+/// directory does not count: it is a build or a shim, and would hide the sources. `is_entry` when
+/// `targets` are those of the package itself.
+priv fn WorkspaceResolver.first_source_target(
+    r: WorkspaceResolver,
+    alias: WorkspaceAlias,
+    targets: Vec<str>,
+    is_entry: bool,
+) -> Option<str> {
     let i: u64 = 0u64
     while i < targets.len() {
-        let target_abs: str = domino.path_normalize(domino.path_join(alias.package_dir, targets[i]))
+        let target: str = targets[i].clone()
+        let target_abs: str = domino.path_normalize(domino.path_join(alias.package_dir, target))
         i += 1u64
         if is_declaration_file(target_abs) { continue }
         let .Some(rel) = domino.strip_prefix_path(target_abs, r.cwd) else { continue }
@@ -1186,7 +1207,7 @@ priv fn WorkspaceResolver.first_source_target(r: WorkspaceResolver, alias: Works
         let .Some(hit) = r.resolve_path_candidate_fast(target_abs) else { continue }
         if is_declaration_file(hit) { continue }
         if is_typescript_file(hit) || domino.path_starts_with(domino.path_join(r.cwd, hit), alias.target_dir) {
-            return .Some(move hit)
+            return .Some(r.source_of_build(alias, target, hit, is_entry))
         }
     }
     .None

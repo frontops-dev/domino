@@ -726,15 +726,15 @@ priv fn source_names(target: str, below_format: bool) -> str {
 }
 
 test "output_source_names maps build output to source paths" {
-    assert(source_names("./dist/internal/util.js", false) == "internal/util.js")
+    assert(source_names("./dist/internal/util.js", false) == "internal/util.js|internal/util/index")
     assert(source_names("dist/util", false) == "util")
-    assert(source_names("./dist/util.mjs", false) == "util.mjs|util.js")
-    assert(source_names("./dist/util.d.ts", false) == "util.js")
-    assert(source_names("./dist/util.d.cts", false) == "util.cjs|util.js")
-    assert(source_names("./esm/util.js", false) == "util.js")
+    assert(source_names("./dist/util.mjs", false) == "util.mjs|util.js|util/index")
+    assert(source_names("./dist/util.d.ts", false) == "util.js|util/index")
+    assert(source_names("./dist/util.d.cts", false) == "util.cjs|util.js|util/index")
+    assert(source_names("./esm/util.js", false) == "util.js|util/index")
     assert(source_names("./dist/util.js", true) == "")
-    assert(source_names("./dist/esm/util.js", true) == "util.js")
-    assert(source_names("./dist/types/util.d.ts", true) == "util.js")
+    assert(source_names("./dist/esm/util.js", true) == "util.js|util/index")
+    assert(source_names("./dist/types/util.d.ts", true) == "util.js|util/index")
     assert(source_names("./dist/types/util.js", true) == "")
     assert(source_names("./src/util.ts", false) == "")
     assert(source_names("../dist/util.js", false) == "")
@@ -768,10 +768,29 @@ test "exports of build output resolve to the source at the same path" {
 }
 
 test "a build in an indexed directory does not hide its source" {
-    let files: Vec<str> = ["lib/util.ts", "lib/out/util.js", "lib/out/only.js"]
+    let files: Vec<str> = [
+        "lib/util.ts", "lib/out/util.js", "lib/out/util.d.ts", "lib/out/only.js",
+        "lib/test.ts", "lib/out/test.js",
+    ]
     let exports: str = "{\"./*\":\"./out/*.js\"}"
     assert(resolve_through_exports(exports, "@x/lib/util", "/repo/lib", files) == "lib/util.ts")
     assert(resolve_through_exports(exports, "@x/lib/only", "/repo/lib", files) == "lib/out/only.js")
+    // Without a declaration file beside it, the output is taken for hand-written
+    assert(resolve_through_exports(exports, "@x/lib/test", "/repo/lib", files) == "lib/out/test.js")
+}
+
+test "a target that is a source itself is not mapped through another target or the index" {
+    let mixed: str = "{\".\":{\"types\":\"./dist/main.d.ts\",\"default\":\"./src/main.js\"}}"
+    let in_src: Vec<str> = ["lib/src/main.js", "lib/src/index.ts"]
+    assert(resolve_through_exports(mixed, "@x/lib", "/repo/lib/src", in_src) == "lib/src/main.js")
+    let in_lib: Vec<str> = ["lib/lib/main.js", "lib/lib/main.d.ts", "lib/lib/index.ts"]
+    assert(resolve_through_exports("\"./lib/main.js\"", "@x/lib", "/repo/lib/lib", in_lib) == "lib/lib/main.js")
+}
+
+test "build output of a directory entry leads to its index before a file in the package root" {
+    let files: Vec<str> = ["lib/config.ts", "lib/src/config/index.ts"]
+    let exports: str = "{\"./cfg\":\"./dist/config.js\"}"
+    assert(resolve_through_exports(exports, "@x/lib/cfg", "/repo/lib/src", files) == "lib/src/config/index.ts")
 }
 
 // ---------------------------------------------------------------------------

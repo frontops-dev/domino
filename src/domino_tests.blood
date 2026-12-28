@@ -494,6 +494,7 @@ priv fn affected_names(joined: str) -> AffectedDependencies {
         moved_names: Set.new(),
         repointed: Set.new(),
         declared: Map.new(),
+        peers: Map.new(),
     }
 }
 
@@ -974,6 +975,20 @@ test "a name declared only as a peer does not decide which copy a file gets" {
     assert(match_affected_dependency("react", affected, "apps/x/index.ts") == .Some("react"))
     assert(match_affected_dependency("react", affected, "libs/peer/index.ts") == .Some("react"))
     assert(match_affected_dependency("react", affected, "libs/dev/index.ts").is_none())
+
+    // The copy of the root is only one of those the library may get
+    let rooted: str = lock.replace("\"\": {}", "\"\": { \"devDependencies\": { \"react\": \"17\" } }")
+    let rooted_previous: LockfileData = parse_lockfile(rooted, PackageManager.Npm, [])?
+    let rooted_current: LockfileData = parse_lockfile(rooted.replace("18.0.0", "18.0.1"), PackageManager.Npm, [])?
+    let app: AffectedDependencies = affected_direct_dependencies(rooted_current, rooted_previous)
+    assert(match_affected_dependency("react", app, "libs/peer/index.ts") == .Some("react"))
+    assert(match_affected_dependency("react", app, "libs/dev/index.ts").is_none())
+    assert(match_affected_dependency("react", app, "libs/none/index.ts").is_none())
+
+    let root_bumped: LockfileData = parse_lockfile(rooted.replace("17.0.0", "17.0.1"), PackageManager.Npm, [])?
+    let root: AffectedDependencies = affected_direct_dependencies(root_bumped, rooted_previous)
+    assert(match_affected_dependency("react", root, "libs/peer/index.ts") == .Some("react"))
+    assert(match_affected_dependency("react", root, "apps/x/index.ts").is_none())
 }
 
 test "an importer that starts or stops declaring a package gets another copy" {

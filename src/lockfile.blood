@@ -33,7 +33,8 @@ pub struct Importer {
     pub base: str
     /// Package name -> range, or the resolved version for pnpm.
     pub dependencies: Map<str, str>
-    /// The names it declares as a peer and nothing else, so another importer provides the copy.
+    /// The names it declares as a peer and nothing else. Its files may get the copy of any importer
+    /// that uses it, or the one a directory above has.
     pub peer_only: Set<str>
 }
 
@@ -1562,6 +1563,8 @@ pub struct AffectedDependencies {
     pub repointed: Set<str>
     /// Importer directory -> the names it declares, except as a peer only.
     pub declared: Map<str, Set<str>>
+    /// Importer directory -> the names it declares as a peer only.
+    pub peers: Map<str, Set<str>>
 }
 
 pub fn AffectedDependencies.is_empty(affected: AffectedDependencies) -> bool {
@@ -1570,7 +1573,8 @@ pub fn AffectedDependencies.is_empty(affected: AffectedDependencies) -> bool {
 
 /// Whether the package `name` is affected for an import in `file`. As in Node's lookup, the nearest
 /// directory above the file that declares the package decides which copy it gets. A directory that
-/// stopped declaring it is in `moved`, so it is found before the ones above.
+/// stopped declaring it is in `moved`, so it is found before the ones above. One that declares it as
+/// a peer only may get the copy of any importer, so a change to one of them is enough.
 priv fn AffectedDependencies.affects(affected: AffectedDependencies, name: str, file: str) -> bool {
     if affected.names.contains(name) { return true }
     if !affected.moved_names.contains(name) { return false }
@@ -1582,6 +1586,9 @@ priv fn AffectedDependencies.affects(affected: AffectedDependencies, name: str, 
         }
         if affected.declared.get_view(dir) is .Some(declared) {
             if declared.contains(name) { return false }
+        }
+        if affected.peers.get_view(dir) is .Some(peers) {
+            if peers.contains(name) && affected.repointed.contains(name) { return true }
         }
         if dir.is_empty() { break }
         let outer: str = path_parent(dir) ?? ""
@@ -1598,7 +1605,7 @@ priv fn add_to_set(mut sets: Map<str, Set<str>>, move key: str, move value: str)
     let _ = values[slot].insert(move value)
 }
 
-/// Importer directory -> the names it declares, except as a peer only: such a name does not decide
+/// Importer directory -> the names it declares, except as a peer only: such a name does not settle
 /// which copy the files below get.
 priv fn declared_names(importers: Vec<Importer>) -> Map<str, Set<str>> {
     let out: Map<str, Set<str>> = Map.new()
@@ -1613,6 +1620,22 @@ priv fn declared_names(importers: Vec<Importer>) -> Map<str, Set<str>> {
                 add_to_set(mut out, importers[i].dir.clone(), deps[d].clone())
             }
             d += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Importer directory -> the names it declares as a peer only.
+priv fn peer_only_names(importers: Vec<Importer>) -> Map<str, Set<str>> {
+    let out: Map<str, Set<str>> = Map.new()
+    let i: u64 = 0u64
+    while i < importers.len() {
+        let peers: [str] = importers[i].peer_only.items_view()
+        let p: u64 = 0u64
+        while p < peers.len() {
+            add_to_set(mut out, importers[i].dir.clone(), peers[p].clone())
+            p += 1u64
         }
         i += 1u64
     }
@@ -1684,6 +1707,7 @@ pub fn affected_direct_dependencies(current: LockfileData, previous: LockfileDat
         moved_names: move moved_names,
         repointed: move repointed,
         declared: move declared,
+        peers: peer_only_names(current.importers),
     }
 }
 

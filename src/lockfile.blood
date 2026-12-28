@@ -344,9 +344,9 @@ priv fn parse_npm_v1_deps(deps_val: std.json.Value, prefix: str, mut packages: M
                 let key: str = "${prefix}node_modules/${keys[i]}"
                 let nested_prefix: str = "${key}/"
                 let val: view std.json.Value = values[i]
-                let requires: Map<str, str> = Map.new()
-                collect_json_dep_map(val, "requires", mut requires)
-                packages.insert(move key, npm_package_info(val, move requires))
+                let required: Map<str, str> = Map.new()
+                collect_json_dep_map(val, "requires", mut required)
+                packages.insert(move key, npm_package_info(val, move required))
                 if val.get_view("dependencies") is .Some(nested) {
                     parse_npm_v1_deps(nested, nested_prefix, mut packages, depth + 1u64)
                 }

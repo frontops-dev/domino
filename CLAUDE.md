@@ -126,7 +126,7 @@ The true-affected detection follows this pipeline (see `src/core.blood`):
 4. **Symbol Resolution** → Identify which symbols (functions, classes, constants, etc.) were actually modified based on changed line ranges, and by comparing each changed file with its base revision (removed or renamed exports, changed import and re-export targets)
 5. **Reference Finding** → Recursively find all cross-file references to those symbols using the import/export graph
 6. **Asset References** → Changed _non-source_ files (HTML templates, stylesheets, JSON, images) are matched back to the source files that reference them, which then re-enter reference finding
-7. **Lockfile Changes** → Diff the lockfile to find changed direct dependencies, expand them transitively, and mark the source files importing them
+7. **Lockfile Changes** → Diff the lockfile to find changed direct dependencies, expand them transitively, and mark the source files importing them. A change counts for the workspace members whose installed copy moved or changed (`AffectedDependencies`), not for every importer of that name
 7b. **Root tsconfig path aliases** → With the default `aliases` strategy, a `tsconfig.base.json` change limited to `compilerOptions.paths` is not global (decided in step 2): files mentioning a changed alias are marked. A binding import of it is traced as a changed symbol (private helpers included), a named re-export by name, an `export *` by every name importers take from the barrel except names the barrel exports explicitly, and a file reaching it without a binding (`require()`, `import()`, side-effect import, `export {} from`) has every export traced. The project-root scan skips `.git`, `node_modules`, files whose first 8 KiB are not UTF-8 and workspace-root project roots (walking such a project's `sourceRoot` instead, when it has one); the report gets one cause per project and alias (Step 5d in `core.blood`)
 8. **Implicit Dependencies** → Pull in projects declared as implicit or target-config dependents of an affected project
 9. **Project Mapping & Union** → Map affected files back to their owning projects, and union the semantic result with the global-invalidation result from step 2
@@ -180,7 +180,9 @@ reflect the order features were added, not execution order (`Step 6` appears twi
 - Reads `tsconfig.base.json` in the workspace root (or `tsconfig.json` when there is none) for `paths`
   and `baseUrl`. A project's own tsconfig comes first, for files in that project
 - Follows `exports` and `imports` in `package.json`, patterns included; `exports`, `main`, `module` and
-  `types` win over `src/index` when they name indexed source
+  `types` win over `src/index` when they name indexed source. Targets in a build directory (`dist`,
+  `build`, `lib`, `out`, ...) are mapped to the source of the same name (`source_of_build`); for the
+  package name itself an existing `src/index` wins over that mapping
 - Tries `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.d.ts`, `.d.mts`, `.d.cts`
 - Prefers TypeScript files over their JS counterparts, and maps `.js`/`.jsx`/`.mjs`/`.cjs`
   specifiers to TypeScript sources ("import with output extension")

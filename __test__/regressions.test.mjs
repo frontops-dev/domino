@@ -1462,3 +1462,24 @@ for (const [name, fields, specifier, sourceRoot, imported, other, extra = []] of
     assert_affected(files, { [`packages/lib/${other}`]: change }, ['@x/lib'])
   })
 }
+
+// A shared config that inherits `${configDir}` aliases stands for another directory in each project
+for (const changed of ['a', 'b']) {
+  test(`\${configDir} alias inherited by a shared config, ${changed} changes`, () => {
+    const files = {
+      'nx.json': '{}',
+      'tsconfig.base.json': '{}',
+      'tsconfig.shared.json': '{"extends":"./tsconfig.paths.json","compilerOptions":{"baseUrl":"."}}',
+      'tsconfig.paths.json': '{"compilerOptions":{"paths":{"~/*":["${configDir}/src/*"]}}}',
+    }
+    for (const name of ['a', 'b']) {
+      files[`apps/${name}/project.json`] = project_json(name, `apps/${name}/src`)
+      files[`apps/${name}/tsconfig.json`] = '{"extends":"../../tsconfig.shared.json"}'
+      files[`apps/${name}/src/x.ts`] = 'export const x = 1;\n'
+      files[`apps/${name}/src/main.ts`] = "import { x } from '~/x';\nexport const y = x;\n"
+      files[`libs/u${name}/project.json`] = project_json(`u${name}`)
+      files[`libs/u${name}/src/index.ts`] = `export { y } from '../../../apps/${name}/src/main';\n`
+    }
+    assert_affected(files, { [`apps/${changed}/src/x.ts`]: 'export const x = 2;\n' }, [changed, `u${changed}`])
+  })
+}

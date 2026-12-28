@@ -25,8 +25,7 @@ pub struct WorkspaceAlias {
 /// `paths` and `baseUrl` a project's own tsconfig sets, as opposed to those of the root one.
 pub struct LocalTsconfig {
     pub ts_paths: Vec<PathMapping>
-    pub base_url: Option<str>
-    /// `base_url` as a prefix of workspace-relative paths, see `workspace_prefix`.
+    /// `baseUrl` as a prefix of workspace-relative paths, see `workspace_prefix`.
     pub base_prefix: Option<str>
 }
 
@@ -426,7 +425,8 @@ priv fn load_root_tsconfig_paths(cwd: str) -> (Vec<PathMapping>, Option<str>) ne
     let merged: Map<str, (Vec<str>, str)> = Map.new()
     let base_url_out: Option<str> = .None
     let no_root: RootTsconfig = RootTsconfig { canonical: "", base_url: .None }
-    collect_tsconfig_recursive(tsconfig_path, cwd, no_root, mut active, mut merged, mut base_url_out, 0u64)
+    let uses_config_dir: bool = false
+    collect_tsconfig_recursive(tsconfig_path, cwd, no_root, mut active, mut merged, mut base_url_out, mut uses_config_dir, 0u64)
     let mappings: Vec<PathMapping> = path_mappings(merged, base_url_out)
     (move mappings, move base_url_out)
 }
@@ -469,6 +469,7 @@ priv fn load_local_tsconfigs(
 /// Index in `configs` of the `paths` and `baseUrl` that `config_path` sets or inherits from anything
 /// but the root tsconfig, `.None` when there are none. A config that sets neither shares the entry of
 /// the one it extends (`loaded`), so a large shared `paths` is read once and not once per project.
+/// Only an answer that does not depend on `project_dir` is recorded there.
 priv fn local_tsconfig_index(
     cwd: str,
     config_path: str,
@@ -478,12 +479,20 @@ priv fn local_tsconfig_index(
     mut loaded: Map<str, Option<u64>>,
 ) -> Option<u64> needs { std.sys.Fs } {
     let path: str = config_path.clone()
+    let chain: Vec<str> = []
     let depth: u64 = 0u64
     while depth < RESOLVER_MAX_EXTENDS_DEPTH {
         depth += 1u64
         let canonical: str = canonical_path(path)
-        if canonical == root.canonical { return .None }
-        if loaded.get_cloned(canonical) is .Some(known) { return known }
+        if canonical == root.canonical {
+            record_config_chain(mut loaded, chain, .None)
+            return .None
+        }
+        let cached: Option<Option<u64>> = loaded.get_cloned(canonical)
+        if cached is .Some(known) {
+            record_config_chain(mut loaded, chain, known)
+            return known
+        }
         let content: str = try { domino.read_text_lossy(path)? } catch {
             std.sys.IoError { .. } => return .None
         }
@@ -494,6 +503,7 @@ priv fn local_tsconfig_index(
             if ext_val.as_str() is .Some(single) {
                 let config_dir: str = domino.path_parent(path) ?? "."
                 let .Some(parent_path) = resolve_ts_extends(config_dir, single) else { return .None }
+                chain.push(move canonical)
                 path = parent_path
                 continue
             }
@@ -502,7 +512,8 @@ priv fn local_tsconfig_index(
         let active: Set<str> = Set.new()
         let merged: Map<str, (Vec<str>, str)> = Map.new()
         let base_url: Option<str> = .None
-        collect_tsconfig_recursive(path, project_dir, root, mut active, mut merged, mut base_url, 0u64)
+        let uses_config_dir: bool = false
+        collect_tsconfig_recursive(path, project_dir, root, mut active, mut merged, mut base_url, mut uses_config_dir, 0u64)
         let root_base: str = match root.base_url { .Some(b) => b.clone(), .None => "" }
         let own_base: Option<str> = match base_url {
             .Some(b) => if b == root_base { .None } else { .Some(b.clone()) }
@@ -515,12 +526,12 @@ priv fn local_tsconfig_index(
             let base_prefix: Option<str> = workspace_prefix(cwd, own_base)
             configs.push(LocalTsconfig {
                 ts_paths: move ts_paths,
-                base_url: move own_base,
                 base_prefix: move base_prefix,
             })
         }
-        // `${configDir}` stands for the project's directory, so such a config is not shared
-        if !content.contains("configDir") {
+        // `${configDir}` stands for the project's directory, so a config that uses or inherits it is
+        // not shared
+        if !uses_config_dir {
             let entry: Option<u64> = if is_own { .Some(at) } else { .None }
             loaded.insert(move canonical, entry)
         }
@@ -528,6 +539,15 @@ priv fn local_tsconfig_index(
         return .None
     }
     .None
+}
+
+/// Record `found` for every config of `chain`, which set nothing themselves.
+priv fn record_config_chain(mut loaded: Map<str, Option<u64>>, chain: Vec<str>, found: Option<u64>) {
+    let i: u64 = 0u64
+    while i < chain.len() {
+        loaded.insert(chain[i].clone(), found)
+        i += 1u64
+    }
 }
 
 priv fn sets_module_paths(config: std.json.Value) -> bool {
@@ -598,7 +618,8 @@ pub fn substitute_config_dir(value: str, root_dir: str) -> str {
 }
 
 /// Merge `paths` and `baseUrl` along `extends`. `active` holds the configs being loaded right now,
-/// so a cycle ends while a parent shared by two entries still counts for the later one. Reaching
+/// so a cycle ends while a parent shared by two entries still counts for the later one.
+/// `uses_config_dir` is set when any config on the way names `${configDir}`. Reaching
 /// `root` leaves `merged` empty: the root `paths` apply, and they are loaded already.
 priv fn collect_tsconfig_recursive(
     config_path: str,
@@ -607,6 +628,7 @@ priv fn collect_tsconfig_recursive(
     mut active: Set<str>,
     mut merged: Map<str, (Vec<str>, str)>,
     mut base_url_out: Option<str>,
+    mut uses_config_dir: bool,
     depth: u64,
 ) needs { std.sys.Fs } {
     if depth >= RESOLVER_MAX_EXTENDS_DEPTH { return }
@@ -618,7 +640,7 @@ priv fn collect_tsconfig_recursive(
     }
     if active.contains(canonical) { return }
     let _ = active.insert(canonical.clone())
-    merge_tsconfig_file(config_path, root_dir, root, mut active, mut merged, mut base_url_out, depth)
+    merge_tsconfig_file(config_path, root_dir, root, mut active, mut merged, mut base_url_out, mut uses_config_dir, depth)
     let _ = active.remove(canonical)
 }
 
@@ -629,11 +651,13 @@ priv fn merge_tsconfig_file(
     mut active: Set<str>,
     mut merged: Map<str, (Vec<str>, str)>,
     mut base_url_out: Option<str>,
+    mut uses_config_dir: bool,
     depth: u64,
 ) needs { std.sys.Fs } {
     let content: str = try { domino.read_text_lossy(config_path)? } catch {
         std.sys.IoError { .. } => return
     }
+    if content.contains("configDir") { uses_config_dir = true }
     let .Some(val) = domino.parse_jsonc(content) else { return }
     let config_dir: str = domino.path_parent(config_path) ?? "."
 
@@ -652,7 +676,7 @@ priv fn merge_tsconfig_file(
         let i: u64 = 0u64
         while i < specs.len() {
             if resolve_ts_extends(config_dir, specs[i]) is .Some(parent_path) {
-                collect_tsconfig_recursive(parent_path, root_dir, root, mut active, mut merged, mut base_url_out, depth + 1u64)
+                collect_tsconfig_recursive(parent_path, root_dir, root, mut active, mut merged, mut base_url_out, mut uses_config_dir, depth + 1u64)
             }
             i += 1u64
         }
@@ -1133,13 +1157,13 @@ priv fn is_format_directory(name: str) -> bool {
 /// (`dist/esm/a.js`), and is empty when there is none.
 pub fn output_source_names(target: str, below_format: bool) -> Vec<str> {
     let rel: str = domino.normalize_rel_path(target)
-    let .Some(at) = first_slash(rel) else { return [] }
+    let .Some(at) = domino.find_byte_from(rel, 47u8, 0u64) else { return [] }
     let top: str = rel[0u64..at].clone()
     if !is_output_directory(top) { return [] }
     let rest: str = rel[at + 1u64..rel.len()].clone()
     let is_declaration: bool = is_declaration_file(rest)
     if below_format {
-        let .Some(next) = first_slash(rest) else { return [] }
+        let .Some(next) = domino.find_byte_from(rest, 47u8, 0u64) else { return [] }
         let format: str = rest[0u64..next].clone()
         let is_types: bool = is_declaration && (format == "types" || format == "typings")
         if !is_types && !is_format_directory(format) { return [] }
@@ -1176,15 +1200,6 @@ pub fn output_source_names(target: str, below_format: bool) -> Vec<str> {
         }
     }
     out
-}
-
-priv fn first_slash(path: str) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < path.len() {
-        if path.byte(i) == 47u8 { return .Some(i) }
-        i += 1u64
-    }
-    .None
 }
 
 /// First of `targets` that is an indexed implementation file. JavaScript outside the source
@@ -1651,26 +1666,19 @@ priv fn WorkspaceResolver.resolve_main_field(r: WorkspaceResolver, dir: str, ent
 /// Files that merely exist on disk come last.
 priv fn WorkspaceResolver.resolve_directory(r: WorkspaceResolver, dir: str, is_package: bool) -> Option<str> needs { std.sys.Fs } {
     if !domino.is_existing_dir(dir) { return .None }
-    let .Some(pkg) = read_package_json(dir) else { return r.resolve_dir_index(dir) }
-    let targets: Vec<str> = exports_targets(pkg, ".")
+    let manifest: PackageManifest = read_manifest(dir)
+    let targets: Vec<str> = manifest.exports.matching(".")
     if is_package {
         if r.resolve_covered_target(dir, targets) is .Some(p) { return .Some(move p) }
     }
 
     // A build leaves files that are not analyzed (`dist/index.js`): they must not hide a source entry
     let disk_hit: Option<str> = .None
-    let mains: Vec<str> = []
-    let fields: [str; 3] = ["main", "module", "types"]
     let i: u64 = 0u64
-    while i < 3u64 {
-        if pkg.get_view(fields[i]) is .Some(fv) {
-            if fv.as_str() is .Some(entry_rel) {
-                mains.push(entry_rel.clone())
-                if r.resolve_main_field(dir, entry_rel) is .Some(p) {
-                    if r.known_files.contains(p) { return .Some(move p) }
-                    if disk_hit.is_none() { disk_hit = .Some(move p) }
-                }
-            }
+    while i < manifest.mains.len() {
+        if r.resolve_main_field(dir, manifest.mains[i]) is .Some(p) {
+            if r.known_files.contains(p) { return .Some(move p) }
+            if disk_hit.is_none() { disk_hit = .Some(move p) }
         }
         i += 1u64
     }
@@ -1680,7 +1688,7 @@ priv fn WorkspaceResolver.resolve_directory(r: WorkspaceResolver, dir: str, is_p
     }
     if r.resolve_covered_target(dir, targets) is .Some(p) { return .Some(move p) }
     let source_dir: str = domino.path_join(dir, "src")
-    if r.mapped_entry(dir, source_dir, mains) is .Some(p) { return .Some(move p) }
+    if r.mapped_entry(dir, source_dir, manifest.mains) is .Some(p) { return .Some(move p) }
     if r.mapped_entry(dir, source_dir, targets) is .Some(p) { return .Some(move p) }
     if disk_hit is .Some(p) { return .Some(move p) }
     r.resolve_disk_target(dir, targets)

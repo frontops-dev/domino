@@ -529,6 +529,9 @@ pub struct BaseModules {
     pub has_config_changes: bool
     /// Resolves against the source files of the base revision. Built when first needed.
     pub resolver: Option<domino.oxc.WorkspaceResolver>
+    /// `WorkspaceAnalyzer.imported_names_by_source`, built when first needed
+    pub names_by_source: Map<str, Vec<str>>
+    pub has_names_by_source: bool
 }
 
 pub fn BaseModules.new(
@@ -543,6 +546,8 @@ pub fn BaseModules.new(
         added: move added,
         has_config_changes: has_config_changes,
         resolver: .None,
+        names_by_source: Map.new(),
+        has_names_by_source: false,
     }
 }
 
@@ -710,20 +715,17 @@ priv fn exports_name(exports: [domino.Export], name: str) -> bool {
     false
 }
 
-/// Build the resolver of `modules`, when any source file came, went or moved.
-priv fn WorkspaceAnalyzer.prepare_base_resolver(a: WorkspaceAnalyzer, mut modules: BaseModules) needs { std.sys.Fs } {
+/// Build the resolver of `modules`, when any source file came, went or moved. It differs from the
+/// current one only in the source files it knows.
+priv fn WorkspaceAnalyzer.prepare_base_resolver(a: WorkspaceAnalyzer, mut modules: BaseModules) {
     if modules.resolver.is_some() { return }
     if modules.renames.is_empty() && modules.deleted.is_empty() && modules.added.is_empty() { return }
-    let known_files: Set<str> = a.resolver.known_files.clone()
-    remove_files(mut known_files, modules.added.items_view())
-    insert_source_files(mut known_files, modules.deleted.view_of())
-    insert_source_files(mut known_files, modules.renames.keys_view())
-    let resolver: domino.oxc.WorkspaceResolver = domino.oxc.WorkspaceResolver.new_with_pkg_dirs(
-        a.cwd,
-        a.projects.view_of(),
-        move known_files,
-        a.resolver.pkg_json_dirs.clone(),
-    )
+    let resolver: domino.oxc.WorkspaceResolver = a.resolver.clone()
+    remove_files(mut resolver.known_files, modules.added.items_view())
+    insert_source_files(mut resolver.known_files, modules.deleted.view_of())
+    insert_source_files(mut resolver.known_files, modules.renames.keys_view())
+    let known_entries: Set<str> = domino.oxc.known_source_entries(resolver.known_files)
+    resolver.known_entries = move known_entries
     modules.resolver = .Some(move resolver)
 }
 
@@ -855,7 +857,7 @@ pub fn WorkspaceAnalyzer.find_changes_since_base(
     }
 
     let exported: Vec<str> = links.exports.clone()
-    if !links.stars.is_empty() { a.push_star_changes(file_path, links.stars.view_of(), mut exported) }
+    if !links.stars.is_empty() { a.push_star_changes(file_path, links.stars.view_of(), mut modules, mut exported) }
 
     let seen: Set<str> = Set.new()
     let names: Vec<str> = []
@@ -905,6 +907,7 @@ priv fn WorkspaceAnalyzer.push_star_changes(
     a: WorkspaceAnalyzer,
     file_path: str,
     stars: [str],
+    mut modules: BaseModules,
     mut out: Vec<str>,
 ) needs { std.sys.Fs } {
     // An explicit export wins over the same name from `export *`
@@ -935,8 +938,11 @@ priv fn WorkspaceAnalyzer.push_star_changes(
         // A deleted or external module: any name that importers want and no other line provides
         let provided: Set<str> = Set.new()
         let _ = a.collect_star_names(file_path, mut provided)
-        let names_by_source: Map<str, Vec<str>> = a.imported_names_by_source()
-        let wanted: Vec<str> = a.names_wanted_from(file_path, names_by_source)
+        if !modules.has_names_by_source {
+            modules.names_by_source = a.imported_names_by_source()
+            modules.has_names_by_source = true
+        }
+        let wanted: Vec<str> = a.names_wanted_from(file_path, modules.names_by_source)
         let w: u64 = 0u64
         while w < wanted.len() {
             if wanted[w] != "default" && !provided.contains(wanted[w]) && seen.insert(wanted[w].clone()) {

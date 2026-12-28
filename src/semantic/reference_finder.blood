@@ -190,32 +190,21 @@ priv fn ReferenceFinder.find_refs_recursive(
     }
 
     if reexporters_opt is .Some(reexporters) {
+        // For `export * as ns`: a member of a member is not told apart
+        let ns_member: str = if member.is_empty() && symbol_name != "*" { symbol_name.clone() } else { "" }
         let i: u64 = 0u64
         while i < reexporters.len() {
             let entry: view ReexportIndexEntry = reexporters[i]
             if is_namespace_export(entry.export) {
-                // `export * as ns`: a member of a member is not told apart
-                if member.is_empty() && symbol_name != "*" {
-                    rf.find_refs_recursive(
-                        analyzer,
-                        entry.export.exported_name,
-                        symbol_name,
-                        entry.reexporting_file,
-                        mut all_refs,
-                        mut visited,
-                        mut prof,
-                    )?
-                } else {
-                    rf.find_refs_recursive(
-                        analyzer,
-                        entry.export.exported_name,
-                        "",
-                        entry.reexporting_file,
-                        mut all_refs,
-                        mut visited,
-                        mut prof,
-                    )?
-                }
+                rf.find_refs_recursive(
+                    analyzer,
+                    entry.export.exported_name,
+                    ns_member,
+                    entry.reexporting_file,
+                    mut all_refs,
+                    mut visited,
+                    mut prof,
+                )?
             } else if entry.export.exported_name == "*" {
                 rf.find_refs_recursive(
                     analyzer,

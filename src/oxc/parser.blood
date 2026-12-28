@@ -361,8 +361,7 @@ priv fn Parser.record_skipped_require(mut p: Parser) {
     let st = p.lex.save()
     p.lex.advance()
     if p.require_literal() is .Some(literal) {
-        p.record_dynamic_import(literal, false)
-        p.record_module_use(literal.start, literal.end - literal.start, literal.start)
+        p.record_loaded_module(literal, false)
     }
     p.lex.restore(st)
 }
@@ -508,8 +507,7 @@ priv fn Parser.try_skip_deep(mut p: Parser, what: u64, allow_jsx: bool) -> bool 
                 p.bump()
                 if is_module_text(p.lex.cur.kind) {
                     let literal: Token = p.lex.cur
-                    p.record_dynamic_import(literal, false)
-                    p.record_module_use(literal.start, literal.end - literal.start, literal.start)
+                    p.record_loaded_module(literal, false)
                 }
             }
             continue
@@ -699,6 +697,12 @@ priv fn Parser.root_names(p: Parser, from: u64) -> Vec<Span> {
 /// those declared since `decls` had `from` entries.
 priv fn Parser.push_pattern_element(mut p: Parser, start: u32, from: u64) {
     let names: Vec<Span> = p.root_names(from)
+    p.push_names_item(start, move names)
+}
+
+/// Record the top-level item that starts at `start`, ends before the current token and declares or
+/// changes `names`.
+priv fn Parser.push_names_item(mut p: Parser, start: u32, move names: Vec<Span>) {
     if names.is_empty() { return }
     let first: u32 = p.item_names.len().to_u32()
     let count: u32 = names.len().to_u32()
@@ -824,6 +828,16 @@ priv fn Parser.simple_pattern_keys(mut p: Parser) -> Option<Vec<Token>> {
     .Some(move keys)
 }
 
+/// Record a use of the member of `obj` that each of the pattern `keys` names.
+priv fn Parser.record_pattern_keys(mut p: Parser, obj: ExprInfo, keys: Vec<Token>) {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key: Token = keys[i]
+        p.record_member_at(obj.ident_start, obj.ident_len, key.start, key.end, key.start)
+        i += 1u64
+    }
+}
+
 /// `const { a, b: c } = obj` and `const m = await import('x')`: record which members of the
 /// initializer `init` are used. `pattern` is the lexer state at the start of the pattern, `name` the
 /// span of a plain identifier.
@@ -836,12 +850,7 @@ priv fn Parser.bind_initializer(mut p: Parser, init: ExprInfo, pattern: LexerSta
         let keys_opt: Option<Vec<Token>> = p.simple_pattern_keys()
         p.lex.restore(after)
         if keys_opt is .Some(keys) {
-            let i: u64 = 0u64
-            while i < keys.len() {
-                let key: Token = keys[i]
-                p.record_member_at(init.ident_start, init.ident_len, key.start, key.end, key.start)
-                i += 1u64
-            }
+            p.record_pattern_keys(init, keys)
         }
     } else if is_module && level != VARS_EXPORTED && name.end > name.start {
         p.take_module_use(init.ident_start)
@@ -880,12 +889,7 @@ priv fn Parser.bind_then_callback(mut p: Parser, loaded: ExprInfo) {
     p.lex.restore(before)
 
     if is_arrow && !keys.is_empty() {
-        let k: u64 = 0u64
-        while k < keys.len() {
-            let key: Token = keys[k]
-            p.record_member_at(loaded.ident_start, loaded.ident_len, key.start, key.end, key.start)
-            k += 1u64
-        }
+        p.record_pattern_keys(loaded, keys)
         return
     }
     if is_arrow {
@@ -1088,11 +1092,7 @@ priv fn Parser.parse_top_statement(mut p: Parser, start: u32) {
         names.push(p.assigned[i])
         i += 1u64
     }
-    if names.is_empty() { return }
-    let first: u32 = p.item_names.len().to_u32()
-    let count: u32 = names.len().to_u32()
-    p.item_names.append_move(move names)
-    p.push_item(TopItemKind.Decl, start, p.last_end, first, count)
+    p.push_names_item(start, move names)
 }
 
 priv fn Parser.parse_decorators(mut p: Parser, depth: u64) {
@@ -2971,6 +2971,12 @@ priv fn Parser.record_dynamic_import(mut p: Parser, literal: Token, is_type_only
     })
 }
 
+/// `record_dynamic_import`, and a use of the whole module until a member of it is seen.
+priv fn Parser.record_loaded_module(mut p: Parser, literal: Token, is_type_only: bool) {
+    p.record_dynamic_import(literal, is_type_only)
+    p.record_module_use(literal.start, literal.end - literal.start, literal.start)
+}
+
 priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
     if p.too_deep(depth + EXPR_HEADROOM) { p.skip_deep(SKIP_ITEM); return expr_none() }
     let k: TokenKind = p.lex.cur.kind
@@ -3061,8 +3067,7 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
             // `require('x')`
             let st = p.lex.save()
             if p.require_literal() is .Some(literal) {
-                p.record_dynamic_import(literal, false)
-                p.record_module_use(literal.start, literal.end - literal.start, literal.start)
+                p.record_loaded_module(literal, false)
                 p.bump()
                 return expr_ident(literal)
             }
@@ -3907,8 +3912,7 @@ priv fn Parser.parse_ts_import_type(mut p: Parser, depth: u64) {
         }
         if p.lex.cur.kind is .RParen { p.bump() }
         if literal.kind is .StrLit {
-            p.record_dynamic_import(literal, true)
-            p.record_module_use(literal.start, literal.end - literal.start, literal.start)
+            p.record_loaded_module(literal, true)
             if p.lex.cur.kind is .Dot {
                 p.bump()
                 if p.lex.is_ident_like() {

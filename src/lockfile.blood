@@ -86,16 +86,6 @@ pub fn lockfile_name(pm: PackageManager) -> str {
     }
 }
 
-pub fn has_lockfile_changed(changed_files: Vec<ChangedFile>, pm: PackageManager) -> bool {
-    let name: str = lockfile_name(pm)
-    let i: u64 = 0u64
-    while i < changed_files.len() {
-        if changed_files[i].file_path == name { return true }
-        i += 1u64
-    }
-    false
-}
-
 pub fn is_dependency_manifest(file_path: str, pm: Option<PackageManager>, lockfile_changed: bool) -> bool {
     if pm is .Some(p) {
         if file_path == lockfile_name(p) { return true }
@@ -394,16 +384,6 @@ priv fn find_last_substr(s: str, needle: str) -> Option<u64> {
         pos = idx + 1u64
     }
     last
-}
-
-priv fn find_byte_from(s: str, target: u8, start: u64) -> Option<u64> {
-    let n: u64 = s.len()
-    let i: u64 = start
-    while i < n {
-        if s.byte(i) == target { return .Some(i) }
-        i += 1u64
-    }
-    .None
 }
 
 priv fn rfind_byte(s: str, target: u8) -> Option<u64> {

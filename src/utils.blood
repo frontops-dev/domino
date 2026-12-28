@@ -695,8 +695,8 @@ pub fn LineIndex.offset_to_line_col(idx: LineIndex, source: str, offset: u64) ->
     (lo + 1u64, col)
 }
 
-/// Convert (1-based line, 0-based char column probe) to (line_start, line_end, exact_offset).
-pub fn LineIndex.line_col_to_offset(idx: LineIndex, source: str, line: u64, column: u64) -> Option<(u64, u64, u64)> {
+/// Byte offset of a 1-based line and 0-based char column; past the end of the line, the end.
+pub fn LineIndex.line_col_to_offset(idx: LineIndex, source: str, line: u64, column: u64) -> Option<u64> {
     let .Some(line_start) = idx.line_to_offset(line) else { return .None }
     let line_end: u64 = match idx.line_to_offset(line + 1u64) {
         .Some(e) => e
@@ -715,7 +715,29 @@ pub fn LineIndex.line_col_to_offset(idx: LineIndex, source: str, line: u64, colu
         }
         p += 1u64
     }
-    .Some((line_start, line_end, exact))
+    .Some(exact)
+}
+
+/// Offset of the first `target` byte in `s` at or after `start`.
+pub fn find_byte_from(s: str, target: u8, start: u64) -> Option<u64> {
+    let n: u64 = s.len()
+    let i: u64 = start
+    while i < n {
+        if s.byte(i) == target { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Push the entries of `more` that `out` does not hold yet.
+pub fn push_missing(mut out: Vec<str>, more: Vec<str>) {
+    let i: u64 = 0u64
+    while i < more.len() {
+        if !out.contains(more[i]) {
+            out.push(more[i].clone())
+        }
+        i += 1u64
+    }
 }
 
 pub fn sort_strings(mut xs: Vec<str>) {

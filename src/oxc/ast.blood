@@ -259,11 +259,7 @@ pub fn ParsedFile.symbols_using_undeclared(file: ParsedFile, name: str) -> Vec<s
         let r: IdentRef = file.refs[i]
         if slice_eq_str(file.source, r.start, r.len, name) {
             let names: Vec<str> = file.find_symbols_at(r.start.to_u64() + 1u64)
-            let j: u64 = 0u64
-            while j < names.len() {
-                push_new_name(mut out, names[j])
-                j += 1u64
-            }
+            domino.push_missing(mut out, names)
         }
         i += 1u64
     }
@@ -346,7 +342,7 @@ pub fn ParsedFile.find_symbols_at(file: ParsedFile, offset: u64) -> Vec<str> {
 
 /// Resolve the enclosing symbol(s) at `(line, column)` (1-based line, 0-based char column).
 pub fn ParsedFile.find_top_level_symbols(file: ParsedFile, lines: domino.LineIndex, line: u64, column: u64) -> Vec<str> {
-    let .Some((_, _, exact_offset)) = lines.line_col_to_offset(file.source, line, column) else {
+    let .Some(exact_offset) = lines.line_col_to_offset(file.source, line, column) else {
         return []
     }
     file.find_symbols_at(exact_offset)
@@ -375,11 +371,7 @@ pub fn ParsedFile.find_symbols_on_line(file: ParsedFile, line: u64, with_specifi
                 }
             } else {
                 let names: Vec<str> = file.item_symbols(it)
-                let k: u64 = 0u64
-                while k < names.len() {
-                    push_new_name(mut out, names[k])
-                    k += 1u64
-                }
+                domino.push_missing(mut out, names)
             }
         }
         i += 1u64

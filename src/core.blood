@@ -149,7 +149,7 @@ priv fn find_affected_internal(
         .None => .None
     }
     let lockfile_changed: bool = match detected_pm {
-        .Some(pm) => has_lockfile_changed(raw_changed_files, pm)
+        .Some(pm) => has_changed_file(raw_changed_files.view_of(), lockfile_name(pm))
         .None => false
     }
 
@@ -645,7 +645,6 @@ priv fn find_affected_internal(
                     std.Log.debug("Found affected direct dependencies: ${affected_deps.moved_names.len()} in ${affected_deps.moved.len()} importers, ${affected_deps.names.len()} everywhere")
                     if !affected_deps.is_empty() {
                         state.visited = Set.new()
-                        let empty_completed: Set<str> = Set.new()
                         let names_imported_built: bool = false
                         let names_imported_by_source: Map<str, Vec<str>> = Map.new()
                         let iks: [str] = analyzer.imports.keys_view()
@@ -683,7 +682,9 @@ priv fn find_affected_internal(
                                     spi += 1u64
                                 }
                             }
-                            // `module.exports` is not analyzed: a file without ES exports exposes all it uses
+                            // The parser records what CommonJS code assigns to `module.exports` too. A file
+                            // without any export may still expose what it uses in a way we do not see, so
+                            // all its matching dependencies count: rather too many projects than too few
                             let is_unbound: bool = !unbound_deps.is_empty()
                                 || (!has_exports && !matching_deps.is_empty())
 
@@ -743,7 +744,7 @@ priv fn find_affected_internal(
 
                                     if is_unbound || is_reexported {
                                         if !names_imported_built {
-                                            build_names_imported_by_source(analyzer.import_index, mut names_imported_by_source)
+                                            names_imported_by_source = analyzer.imported_names_by_source()
                                             names_imported_built = true
                                         }
                                         let imported_names: Vec<str> = names_imported_by_source.get_cloned(fp) ?? []
@@ -760,24 +761,7 @@ priv fn find_affected_internal(
                                         }
                                     }
 
-                                    let ti: u64 = 0u64
-                                    while ti < syms.len() {
-                                        let _ = try {
-                                            process_changed_symbol(
-                                                analyzer,
-                                                mut reference_finder,
-                                                fp,
-                                                syms[ti],
-                                                project_index,
-                                                mut state,
-                                                empty_completed,
-                                                false,
-                                                mut prof,
-                                            )?
-                                            true
-                                        } catch { DominoError { .. } => false }
-                                        ti += 1u64
-                                    }
+                                    trace_symbols(analyzer, mut reference_finder, fp, syms, project_index, mut state, mut prof)
                                 }
                             }
                             fi += 1u64
@@ -825,7 +809,6 @@ priv fn find_affected_internal(
 
         // 2. Analyzed source files mentioning changed aliases
         state.visited = Set.new()
-        let empty_completed: Set<str> = Set.new()
         let names_imported_built: bool = false
         let names_imported_by_source: Map<str, Vec<str>> = Map.new()
 
@@ -896,7 +879,7 @@ priv fn find_affected_internal(
                     }
                 }
                 if !names_imported_built {
-                    build_names_imported_by_source(analyzer.import_index, mut names_imported_by_source)
+                    names_imported_by_source = analyzer.imported_names_by_source()
                     names_imported_built = true
                 }
                 if names_imported_by_source.get_view(fp) is .Some(imp_names) {
@@ -936,7 +919,7 @@ priv fn find_affected_internal(
                                     e2 += 1u64
                                 }
                                 if !names_imported_built {
-                                    build_names_imported_by_source(analyzer.import_index, mut names_imported_by_source)
+                                    names_imported_by_source = analyzer.imported_names_by_source()
                                     names_imported_built = true
                                 }
                                 if names_imported_by_source.get_view(fp) is .Some(imp_names) {
@@ -959,24 +942,7 @@ priv fn find_affected_internal(
             }
 
             sort_dedup_strings(mut syms_to_trace)
-            let ti: u64 = 0u64
-            while ti < syms_to_trace.len() {
-                let _ = try {
-                    process_changed_symbol(
-                        analyzer,
-                        mut reference_finder,
-                        fp,
-                        syms_to_trace[ti],
-                        project_index,
-                        mut state,
-                        empty_completed,
-                        false,
-                        mut prof,
-                    )?
-                    true
-                } catch { DominoError { .. } => false }
-                ti += 1u64
-            }
+            trace_symbols(analyzer, mut reference_finder, fp, syms_to_trace, project_index, mut state, mut prof)
 
             fi += 1u64
         }
@@ -1135,30 +1101,6 @@ priv fn split_nul_pair(s: str) -> Option<(str, str)> {
     .None
 }
 
-priv fn build_names_imported_by_source(
-    import_index: Map<str, Vec<domino.semantic.ImportIndexEntry>>,
-    mut out: Map<str, Vec<str>>,
-) {
-    let ks: [str] = import_index.keys_view()
-    let i: u64 = 0u64
-    while i < ks.len() {
-        if split_nul_pair(ks[i]) is .Some((source, sym_name)) {
-            out.push_entry(move source, move sym_name)
-        }
-        i += 1u64
-    }
-}
-
-priv fn push_missing(mut out: Vec<str>, more: Vec<str>) {
-    let i: u64 = 0u64
-    while i < more.len() {
-        if !out.contains(more[i]) {
-            out.push(more[i].clone())
-        }
-        i += 1u64
-    }
-}
-
 /// Names through which importers of a file reach the packages in `affected_deps` without a local
 /// binding: its re-exports of them, or every export when `unbound`.
 /// `imported_names` are the names other files import from it, which is all that is known about
@@ -1253,6 +1195,38 @@ priv fn insert_name_keys(mut keys: Set<str>, file_path: str, names: Vec<str>) {
     while i < names.len() {
         let _ = keys.insert(domino.semantic.make_index_key(file_path, names[i]))
         i += 1u64
+    }
+}
+
+/// Trace each of `symbols` of `file_path` that `state.visited` does not hold yet. One that fails does
+/// not stop the others.
+priv fn trace_symbols(
+    analyzer: domino.semantic.WorkspaceAnalyzer,
+    mut reference_finder: domino.semantic.ReferenceFinder,
+    file_path: str,
+    symbols: Vec<str>,
+    project_index: ProjectIndex,
+    mut state: AffectedState,
+    mut prof: Profiler,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let empty_completed: Set<str> = Set.new()
+    let ti: u64 = 0u64
+    while ti < symbols.len() {
+        let _ = try {
+            process_changed_symbol(
+                analyzer,
+                mut reference_finder,
+                file_path,
+                symbols[ti],
+                project_index,
+                mut state,
+                empty_completed,
+                false,
+                mut prof,
+            )?
+            true
+        } catch { DominoError { .. } => false }
+        ti += 1u64
     }
 }
 

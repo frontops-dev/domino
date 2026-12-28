@@ -48,7 +48,10 @@ needed. When a case is unclear, report too much, or warn.
   scope-level aliases (`@acme/*`, `@/*`).
 - Normalise roots and globs before comparing: `./packages/*`, `packages/*/`, `.` and absolute paths
   all occur.
-- A build leaves `dist/` files on disk. They must not hide the source entry.
+- A build leaves `dist/` files on disk. They must not hide the source entry. The file index ignores
+  `.gitignore`, so an indexed `lib/*.js` may be a build too.
+- `${configDir}` means the directory of the project, also when it is inherited. Never share what such a
+  tsconfig resolves to between projects.
 - An unreadable manifest is an error. "No projects" looks the same as "nothing affected".
 
 ## Node addon and builds

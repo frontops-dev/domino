@@ -21,8 +21,49 @@ test "asset paths match only between equal quotes" {
     assert count_asset_matches("load('./app.html#top')") == 1u64
 }
 
-test "deleted lines map to the enclosing base symbol" {
-    let src: str = "export const a = 1;\nexport function gone() {\n  return a;\n}\n"
-    let deleted: Vec<u64> = [3u64]
-    assert find_deleted_symbols("lib.ts", src, deleted.view_of()) == ["gone"]
+/// The declarations of `base_source` that are gone or changed in `source`.
+priv fn declarations_between(base_source: str, source: str) -> str {
+    let base = domino.oxc.parse_file("lib.ts", base_source)
+    let current = domino.oxc.parse_file("lib.ts", source)
+    std.text.join(changed_declarations(base, current), ",")
+}
+
+/// `imports|removed imports|exports|stars` that differ, where `ids` names the file of a specifier.
+priv fn links_between(base_source: str, source: str, ids: Map<str, str>) -> str {
+    let base = domino.oxc.parse_file("lib.ts", base_source)
+    let current = domino.oxc.parse_file("lib.ts", source)
+    let links: LinkChanges = changed_links(base, ids, current.imports.view_of(), current.exports.view_of(), ids)
+    let parts: Vec<str> = [
+        std.text.join(links.imports, ","),
+        std.text.join(links.removed_imports, ","),
+        std.text.join(links.exports, ","),
+        std.text.join(links.stars, ","),
+    ]
+    std.text.join(parts, "|")
+}
+
+test "removed and changed declarations are found from the base revision" {
+    let base: str = "export const a = 1;\nexport function f() {\n  return a;\n}\n"
+    assert declarations_between(base, base) == ""
+    assert declarations_between(base, "export const a = 1;\nexport function f() {\n}\n") == "f"
+    assert declarations_between("const a = 1;\nf();\n", "f();\n") == "a"
+    assert declarations_between(base, "// moved\r\nexport function f() {\r\n  return a;\r\n}\r\nexport const a = 1;\r\n") == ""
+}
+
+test "imports and exports that name something else are changes" {
+    let ids: Map<str, str> = Map.new()
+    assert links_between("import { a, b } from './x';\n", "import { a } from './x';\nimport { b } from './y';\n", ids) == "b|||"
+    assert links_between("import { a, b } from './x';\n", "import { a } from './x';\n", ids) == "|b||"
+    assert links_between("export { a, b } from './x';\n", "export { b } from './x';\n", ids) == "||a|"
+    assert links_between("export { a, b } from './x';\n", "export { b, a } from './y';\n", ids) == "||a,b,b,a|"
+    assert links_between("export * from './x';\nexport * from './y';\n", "export * from './y';\nexport * from './z';\n", ids) == "|||./x,./z"
+}
+
+test "two specifiers of one file are the same module" {
+    let ids: Map<str, str> = Map.new()
+    ids.insert("./x", "libs/x.ts")
+    ids.insert("./x.js", "libs/x.ts")
+    let base: str = "import { a } from './x';\nexport { b } from './x';\nexport * from './x';\n"
+    assert links_between(base, "import { a } from './x.js';\nexport { b } from './x.js';\nexport * from './x.js';\n", ids) == "|||"
+    assert links_between(base, "import { a } from './y';\nexport { b } from './x';\nexport * from './x';\n", ids) == "a|||"
 }

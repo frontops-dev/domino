@@ -18,6 +18,10 @@ Blood is early pre-alpha. Its docs and source are the reference for the language
 Rust semantics. The toolchain version is `toolchain` in `package.blood` and is pinned with SHA-256
 checksums in `.github/actions/setup-blood/action.yml`.
 
+Two skills help with Blood code: `blood` (the official one, copied for the pinned toolchain; update it
+with the toolchain, see `.claude/skills/blood/SOURCE.md`) and `domino-blood` (lessons from this
+repository).
+
 ## Build and Development Commands
 
 ```bash
@@ -119,10 +123,10 @@ The true-affected detection follows this pipeline (see `src/core.blood`):
 1. **Git Diff Analysis** → Parse git diffs to identify changed files and specific changed lines
 2. **Global Invalidation** → Apply Nx `namedInputs` patterns (e.g. `sharedGlobals`) or Turborepo `globalDependencies`: a matching workspace-root file invalidates every project regardless of the semantic result
 3. **Semantic Parsing** → Parse all TypeScript/JavaScript files with the parser in `src/oxc/` to index symbols, scopes and references
-4. **Symbol Resolution** → Identify which symbols (functions, classes, constants, etc.) were actually modified based on changed line ranges
+4. **Symbol Resolution** → Identify which symbols (functions, classes, constants, etc.) were actually modified based on changed line ranges, and by comparing each changed file with its base revision (removed or renamed exports, changed import and re-export targets)
 5. **Reference Finding** → Recursively find all cross-file references to those symbols using the import/export graph
 6. **Asset References** → Changed _non-source_ files (HTML templates, stylesheets, JSON, images) are matched back to the source files that reference them, which then re-enter reference finding
-7. **Lockfile Changes** → Diff the lockfile to find changed direct dependencies, expand them transitively, and mark the source files importing them
+7. **Lockfile Changes** → Diff the lockfile to find changed direct dependencies, expand them transitively, and mark the source files importing them. A change counts for the workspace members whose installed copy moved or changed (`AffectedDependencies`), not for every importer of that name
 7b. **Root tsconfig path aliases** → With the default `aliases` strategy, a `tsconfig.base.json` change limited to `compilerOptions.paths` is not global (decided in step 2): files mentioning a changed alias are marked. A binding import of it is traced as a changed symbol (private helpers included), a named re-export by name, an `export *` by every name importers take from the barrel except names the barrel exports explicitly, and a file reaching it without a binding (`require()`, `import()`, side-effect import, `export {} from`) has every export traced. The project-root scan skips `.git`, `node_modules`, files whose first 8 KiB are not UTF-8 and workspace-root project roots (walking such a project's `sourceRoot` instead, when it has one); the report gets one cause per project and alias (Step 5d in `core.blood`)
 8. **Implicit Dependencies** → Pull in projects declared as implicit or target-config dependents of an affected project
 9. **Project Mapping & Union** → Map affected files back to their owning projects, and union the semantic result with the global-invalidation result from step 2
@@ -137,6 +141,7 @@ reflect the order features were added, not execution order (`Step 6` appears twi
 - **`src/ffi.blood`**: the C ABI the Node-API shim calls; options and results cross as JSON
 - **`src/core.blood`**: main algorithm orchestration (the pipeline above)
 - **`src/types.blood`**: shared config, result and report types, and `VERSION`
+- **`src/base_revision.blood`**: reads the base version of changed files from git in batches
 - **`src/git.blood`**: runs git, parses diffs into changed files and line ranges, validates refs
 - **`src/semantic/analyzer.blood`**: reads and parses all project files (in parallel), builds the
   import and re-export indexes, symbol lookups
@@ -172,7 +177,12 @@ reflect the order features were added, not execution order (`Step 6` appears twi
 
 `src/oxc/resolver.blood` (our own resolver, following `oxc_resolver` behavior):
 
-- Reads `tsconfig.base.json` in the workspace root for `paths` and `baseUrl`
+- Reads `tsconfig.base.json` in the workspace root (or `tsconfig.json` when there is none) for `paths`
+  and `baseUrl`. A project's own tsconfig comes first, for files in that project
+- Follows `exports` and `imports` in `package.json`, patterns included; `exports`, `main`, `module` and
+  `types` win over `src/index` when they name indexed source. Targets in a build directory (`dist`,
+  `build`, `lib`, `out`, ...) are mapped to the source of the same name (`source_of_build`); for the
+  package name itself an existing `src/index` wins over that mapping
 - Tries `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.d.ts`, `.d.mts`, `.d.cts`
 - Prefers TypeScript files over their JS counterparts, and maps `.js`/`.jsx`/`.mjs`/`.cjs`
   specifiers to TypeScript sources ("import with output extension")
@@ -218,6 +228,7 @@ wildcard, when touching resolution or specifier filtering.
 There is no upstream parser to lean on. A construct the parser mishandles can desync it and drop
 symbols or imports, which silently under-reports affected projects.
 
+- `import('x')` and `require('x')` are recorded with the literal as their local name, once per file.
 - Every new syntax construct needs a test (`src/oxc/oxc_tests.blood`), including what follows it
   in the same file.
 - Speculative parses (arrow functions, generic arrows, type arguments, function types, `infer`
@@ -244,7 +255,8 @@ parses the JSON result. Blood writes into a C buffer through `domino_ffi_write` 
 
 ## Workspace Types Supported
 
-1. **Nx**: detected by `nx.json`, reads `project.json` files
+1. **Nx**: detected by `nx.json`, reads `project.json` files, and `package.json` files matched by the
+   workspace globs
 2. **Turborepo**: detected by `turbo.json` / `turbo.jsonc`; projects come from generic workspace
    discovery, and only `globalDependencies` is read from the Turbo config
 3. **Generic workspaces**: npm/yarn/pnpm/bun workspaces

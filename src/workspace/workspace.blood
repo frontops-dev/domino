@@ -272,7 +272,7 @@ priv fn nx_config_dependencies(targets_opt: Option<std.json.Value>, defaults_opt
 
 priv fn nx_resolve_tsconfig(
     nx_val: std.json.Value,
-    project_dir: str,
+    project_root: str,
     source_root: str,
     cwd: str,
 ) -> Option<str> needs { std.sys.Fs } {
@@ -292,24 +292,29 @@ priv fn nx_resolve_tsconfig(
         }
     }
 
-    let proj_root: str = if domino.path_exists(source_root) {
-        domino.path_parent(source_root) ?? project_dir.clone()
-    } else {
-        project_dir.clone()
-    }
-
     let proj_type: str = match nx_val.get_view("projectType") {
         .Some(pt) => pt.as_str() ?? ""
         .None => ""
     }
     let primary_name: str = if proj_type == "library" { "tsconfig.lib.json" } else { "tsconfig.app.json" }
-    let primary_path: str = domino.path_join(proj_root, primary_name)
-    if domino.path_exists(primary_path) {
-        return .Some(move primary_path)
+    let dirs: Vec<str> = [domino.path_join(cwd, project_root)]
+    // A deeper sourceRoot (`apps/a/src/app`) can have the config beside it instead
+    if domino.path_parent(domino.path_join(cwd, source_root)) is .Some(parent) {
+        if parent != dirs[0u64] && domino.strip_prefix_path(parent, dirs[0u64]).is_some() {
+            dirs.push(move parent)
+        }
     }
-    let fallback: str = domino.path_join(proj_root, "tsconfig.json")
-    if domino.path_exists(fallback) {
-        return .Some(move fallback)
+    let i: u64 = 0u64
+    while i < dirs.len() {
+        let primary_path: str = domino.path_join(dirs[i], primary_name)
+        if domino.path_exists(primary_path) {
+            return .Some(move primary_path)
+        }
+        let fallback: str = domino.path_join(dirs[i], "tsconfig.json")
+        if domino.path_exists(fallback) {
+            return .Some(move fallback)
+        }
+        i += 1u64
     }
     .None
 }
@@ -338,7 +343,7 @@ priv fn parse_nx_project_value(
     } else {
         domino.strip_prefix_path(project_dir, cwd) ?? project_dir.clone()
     }
-    let ts_config: Option<str> = nx_resolve_tsconfig(nx_val, project_dir, source_root, cwd)
+    let ts_config: Option<str> = nx_resolve_tsconfig(nx_val, root, source_root, cwd)
 
     let implicit_deps: Vec<str> = match nx_val.get_view("implicitDependencies") {
         .Some(idv) => domino.json_str_list(idv) ?? []
@@ -374,19 +379,99 @@ priv fn parse_nx_project_value(
     }
 }
 
+priv fn nx_tags(config: std.json.Value) -> Vec<str> {
+    match config.get_view("tags") {
+        .Some(tags) => domino.json_str_list(tags) ?? []
+        .None => []
+    }
+}
+
+priv fn is_nx_selector(pattern: str) -> bool {
+    pattern.starts_with("tag:") || pattern.starts_with("name:") || pattern.starts_with("directory:")
+}
+
+priv fn nx_selector_matches(selector: str, project: domino.Project, tags: Vec<str>) -> bool {
+    if selector.starts_with("name:") {
+        let wanted: str = selector[5u64..selector.len()].clone()
+        return project.name == wanted || domino.glob_match_minimatch(wanted, project.name)
+    }
+    if selector.starts_with("directory:") {
+        let wanted: str = selector[10u64..selector.len()].clone()
+        return project.root == wanted || domino.glob_match_minimatch(wanted, project.root)
+    }
+    let wanted: str = selector[4u64..selector.len()].clone()
+    let i: u64 = 0u64
+    while i < tags.len() {
+        if tags[i] == wanted || domino.glob_match_minimatch(wanted, tags[i]) { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// `patterns` with each `tag:`, `name:` and `directory:` selector (also after `!`) replaced by the
+/// names of the projects it selects. `tags[i]` belongs to `projects[i]`.
+pub fn expand_nx_selectors(patterns: Vec<str>, projects: [domino.Project], tags: Vec<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < patterns.len() {
+        let pat: str = patterns[i]
+        let negated: bool = pat.starts_with("!")
+        let selector: str = if negated { pat[1u64..pat.len()].clone() } else { pat.clone() }
+        if is_nx_selector(selector) {
+            let k: u64 = 0u64
+            while k < projects.len() {
+                if nx_selector_matches(selector, projects[k], tags[k]) {
+                    if negated { out.push("!${projects[k].name}") } else { out.push(projects[k].name.clone()) }
+                }
+                k += 1u64
+            }
+        } else {
+            out.push(pat.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Workspace globs of an Nx repository, whose packages are projects even without a project.json.
+priv fn nx_package_globs(cwd: str) -> Vec<str> needs { std.sys.Fs, std.Log } {
+    let patterns: Vec<str> = try { get_workspace_patterns(cwd)? } catch {
+        domino.DominoError { message } => {
+            std.Log.warn("${message}; packages without a project.json are not detected")
+            return []
+        }
+    }
+    manifest_globs(patterns)
+}
+
+/// True when `globs` make the package at the workspace-relative `manifest` an Nx project. Never the
+/// root one, which `**` selects: a project there owns every file.
+pub fn is_nx_package(globs: Vec<str>, manifest: str) -> bool {
+    manifest != "package.json" && manifest_selected(globs, manifest)
+}
+
 pub fn get_nx_projects(cwd: str) -> Vec<domino.Project> needs { std.sys.Fs, std.Log } {
     let projects: Vec<domino.Project> = []
+    // `tags[i]` belongs to `projects[i]`
+    let tags: Vec<Vec<str>> = []
+    let package_globs: Vec<str> = nx_package_globs(cwd)
+    let packages: Vec<str> = []
     let defaults_opt: Option<std.json.Value> = read_nx_target_defaults(cwd)
 
     let nxignore_cache: Map<str, Vec<walk.Glob>> = Map.new()
     let walker = build_workspace_walk(cwd, true)
     loop {
         let .Some(entry) = walker.next() else { break }
-        if !(entry.kind is .File) || entry.name != "project.json" {
-            continue
-        }
+        if !(entry.kind is .File) { continue }
+        let is_package: bool = entry.name == "package.json"
+        if !is_package && entry.name != "project.json" { continue }
         if domino.strip_prefix_path(entry.path, cwd) is .Some(rel) {
+            if is_package && !is_nx_package(package_globs, rel) { continue }
             if nested_nxignore_excludes(cwd, rel, mut nxignore_cache) { continue }
+        }
+        if is_package {
+            packages.push(entry.path.clone())
+            continue
         }
         let content_opt: Option<str> = try { .Some(domino.read_text_lossy(entry.path)?) } catch {
             std.sys.IoError { .. } => .None
@@ -405,6 +490,7 @@ pub fn get_nx_projects(cwd: str) -> Vec<domino.Project> needs { std.sys.Fs, std.
             .None => "unknown"
         }
         projects.push(parse_nx_project_value(val, fallback_name, project_dir, cwd, defaults_opt, false))
+        tags.push(nx_tags(val))
     }
 
     // Fallback: workspace.json (skip projects already discovered via project.json)
@@ -432,6 +518,7 @@ pub fn get_nx_projects(cwd: str) -> Vec<domino.Project> needs { std.sys.Fs, std.
                                 let pname: str = keys[i].clone()
                                 if !existing.contains(pname) && values[i].is_object() {
                                     projects.push(parse_nx_project_value(values[i], pname, cwd, cwd, defaults_opt, true))
+                                    tags.push(nx_tags(values[i]))
                                 }
                                 i += 1u64
                             }
@@ -443,6 +530,55 @@ pub fn get_nx_projects(cwd: str) -> Vec<domino.Project> needs { std.sys.Fs, std.
         }
     }
 
+    // A package.json is a project of its own only where nothing else declared one
+    let roots: Set<str> = Set.new()
+    let r: u64 = 0u64
+    while r < projects.len() {
+        let _ = roots.insert(domino.workspace_relative_dir(projects[r].root, cwd))
+        r += 1u64
+    }
+    let p: u64 = 0u64
+    while p < packages.len() {
+        let path: str = packages[p].clone()
+        p += 1u64
+        let .Some(project_dir) = domino.path_parent(path) else { continue }
+        if roots.contains(domino.workspace_relative_dir(project_dir, cwd)) { continue }
+        let content_opt: Option<str> = try { .Some(domino.read_text_lossy(path)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(content) = content_opt else {
+            std.Log.warn("Failed to read package.json at ${path}, skipping the project")
+            continue
+        }
+        let .Some(val) = domino.parse_json(content) else {
+            std.Log.warn("Failed to parse package.json at ${path}, skipping the project")
+            continue
+        }
+        let dir_name: str = match domino.path_file_name(project_dir) {
+            .Some(fnm) => fnm.to_owned()
+            .None => "unknown"
+        }
+        let name: str = match val.get_view("name") {
+            .Some(nv) => nv.as_str() ?? dir_name.clone()
+            .None => dir_name.clone()
+        }
+        // The `nx` field holds what a project.json would; without one only the name matters
+        let config: std.json.Value = match val.get_view("nx") {
+            .Some(nx) => nx.to_owned()
+            .None => val.clone()
+        }
+        projects.push(parse_nx_project_value(config, name, project_dir, cwd, defaults_opt, false))
+        tags.push(nx_tags(config))
+    }
+
+    let e: u64 = 0u64
+    while e < projects.len() {
+        let implicit: Vec<str> = expand_nx_selectors(projects[e].implicit_dependencies, projects.view_of(), tags)
+        let configured: Vec<str> = expand_nx_selectors(projects[e].config_dependencies, projects.view_of(), tags)
+        projects[e].implicit_dependencies = move implicit
+        projects[e].config_dependencies = move configured
+        e += 1u64
+    }
     projects
 }
 
@@ -505,7 +641,7 @@ pub fn get_workspace_patterns(cwd: str) -> Vec<str> needs { std.sys.Fs } fails {
         let content: str = try { domino.read_text_lossy(pnpm_path)? } catch {
             std.sys.IoError { .. } => fail domino.domino_err("Failed to read pnpm-workspace.yaml")
         }
-        let doc = try { yaml.parse(content)? } catch {
+        let doc = try { yaml.parse(domino.strip_bom(content))? } catch {
             yaml.Error { .. } => fail domino.domino_err("Failed to parse pnpm-workspace.yaml")
         }
         let pkgs_opt: Option<yaml.NodeId> = match doc.root_id() {
@@ -545,17 +681,39 @@ pub fn get_workspace_patterns(cwd: str) -> Vec<str> needs { std.sys.Fs } fails {
     []
 }
 
-pub fn get_generic_workspace_projects(cwd: str) -> Vec<domino.Project> needs { std.sys.Fs, std.Log } fails { domino.DominoError } {
-    let patterns: Vec<str> = get_workspace_patterns(cwd)?
-    let pkg_globs: Vec<str> = []
+/// Workspace patterns as globs for the package.json files they select; a leading `!` stays.
+pub fn manifest_globs(patterns: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(patterns.len())
     let i: u64 = 0u64
     while i < patterns.len() {
-        let pat: str = patterns[i].clone()
-        if !pat.starts_with("!") {
-            pkg_globs.push("${pat}/package.json")
+        out.push("${patterns[i]}/package.json")
+        i += 1u64
+    }
+    out
+}
+
+/// True when `globs` select the workspace-relative `manifest`. The last matching glob decides, as
+/// in npm; pnpm lets `!` win wherever it stands, where this errs towards reporting the package.
+pub fn manifest_selected(globs: Vec<str>, manifest: str) -> bool {
+    let selected: bool = false
+    let i: u64 = 0u64
+    while i < globs.len() {
+        let glob: str = globs[i]
+        // `!(a|b)` is a glob, not a negation
+        if glob.starts_with("!") && !glob.starts_with("!(") {
+            let negated: str = glob[1u64..glob.len()].clone()
+            if selected && domino.glob_match_literal_sep(negated, manifest) { selected = false }
+        } else if !selected && domino.glob_match_literal_sep(glob, manifest) {
+            selected = true
         }
         i += 1u64
     }
+    selected
+}
+
+pub fn get_generic_workspace_projects(cwd: str) -> Vec<domino.Project> needs { std.sys.Fs, std.Log } fails { domino.DominoError } {
+    let patterns: Vec<str> = get_workspace_patterns(cwd)?
+    let pkg_globs: Vec<str> = manifest_globs(patterns)
     if pkg_globs.is_empty() { return [] }
 
     let walker = build_workspace_walk(cwd, false)
@@ -564,16 +722,7 @@ pub fn get_generic_workspace_projects(cwd: str) -> Vec<domino.Project> needs { s
         let .Some(entry) = walker.next() else { break }
         if !(entry.kind is .File) || entry.name != "package.json" { continue }
         let .Some(rel) = domino.strip_prefix_path(entry.path, cwd) else { continue }
-        let matched: bool = false
-        let g: u64 = 0u64
-        while g < pkg_globs.len() {
-            if domino.glob_match_literal_sep(pkg_globs[g], rel) {
-                matched = true
-                break
-            }
-            g += 1u64
-        }
-        if !matched { continue }
+        if !manifest_selected(pkg_globs, rel) { continue }
 
         let content_opt: Option<str> = try { .Some(domino.read_text_lossy(entry.path)?) } catch {
             std.sys.IoError { .. } => .None

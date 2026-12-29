@@ -34,14 +34,15 @@ rename to apps/new/file.ts
     let files: Vec<ChangedFile> = parse_diff(diff)
     assert(files.len() == 3u64)
     assert(files[0u64].file_path == "libs/a/index.ts")
-    assert(files[0u64].deleted_lines.len() == 2u64)
-    assert(files[0u64].deleted_lines[0u64] == 10u64)
-    assert(files[0u64].deleted_lines[1u64] == 11u64)
+    assert(files[0u64].old_path.is_none())
     assert(files[0u64].changed_lines.len() == 2u64)
     assert(files[0u64].changed_lines[0u64] == 18u64)
     assert(files[0u64].changed_lines[1u64] == 19u64)
     assert(files[1u64].file_path == "apps/new/file.ts")
+    assert((files[1u64].old_path.clone() ?? "none") == "libs/old/file.ts")
+    assert(files[1u64].changed_lines.is_empty())
     assert(files[2u64].file_path == "libs/old/file.ts")
+    assert(files[2u64].old_path.is_none())
 }
 
 test "SIMD LineIndex handles CRLF, multibyte UTF-8, and past-EOF" {
@@ -80,12 +81,9 @@ test "lockfile parsers handle npm v3, pnpm multi-doc, yarn classic, yarn berry c
 """
     let d1: LockfileData = parse_lockfile(npm_base, PackageManager.Npm, [])?
     let d2: LockfileData = parse_lockfile(npm_head, PackageManager.Npm, [])?
-    let changed: Set<str> = diff_lockfiles(d2, d1)
-    assert(changed.contains("leaf"))
-    let rev: Map<str, Set<str>> = build_reverse_dep_graph(d2)
-    let direct: Set<str> = resolve_to_direct_deps(changed, rev, d2.direct_dependencies)
-    assert(direct.contains("top"))
-    assert(!direct.contains("leaf"))
+    let direct: AffectedDependencies = affected_direct_dependencies(d2, d1)
+    assert(direct.moved_names.contains("top"))
+    assert(!direct.moved_names.contains("leaf"))
 
     let pnpm_txt: str = """
 ---
@@ -104,7 +102,8 @@ packages:
     resolution: { integrity: sha512-z1 }
 """
     let dp: LockfileData = parse_lockfile(pnpm_txt, PackageManager.Pnpm, [])?
-    assert(dp.direct_dependencies.contains("zod"))
+    assert(dp.importers.len() == 1u64)
+    assert(dp.importers[0u64].dependencies.contains("zod"))
     assert(dp.packages.contains("zod@3.22.0"))
 
     let yb1: str = """
@@ -125,17 +124,15 @@ __metadata:
   version: 4.17.21
   checksum: 11c0/bbb
 """
-    let pkg: Vec<str> = ["{\"dependencies\":{\"lodash\":\"^4.17.21\"}}"]
+    let pkg: Vec<Manifest> = [Manifest { dir: "", content: "{\"dependencies\":{\"lodash\":\"^4.17.21\"}}" }]
     let dy1: LockfileData = parse_lockfile(yb1, PackageManager.Yarn, pkg)?
     let dy2: LockfileData = parse_lockfile(yb2, PackageManager.Yarn, pkg)?
-    assert(diff_lockfiles(dy2, dy1).is_empty())
+    assert(affected_direct_dependencies(dy2, dy1).is_empty())
 
-    let aff: Set<str> = Set.new()
-    let _ = aff.insert("@scope/pkg")
-    let _ = aff.insert("lodash")
-    assert(match_affected_dependency("@scope/pkg/utils", aff) == .Some("@scope/pkg"))
-    assert(match_affected_dependency("lodash/fp", aff) == .Some("lodash"))
-    assert(match_affected_dependency("./local", aff).is_none())
+    let aff: AffectedDependencies = affected_names("@scope/pkg|lodash")
+    assert(match_affected_dependency("@scope/pkg/utils", aff, "a.ts") == .Some("@scope/pkg"))
+    assert(match_affected_dependency("lodash/fp", aff, "a.ts") == .Some("lodash"))
+    assert(match_affected_dependency("./local", aff, "a.ts").is_none())
 }
 
 test "changed_aliases narrows paths-only tsconfig diffs and rejects compilerOption diffs" {
@@ -467,10 +464,742 @@ Binary files a/libs/a/api.gen.ts and b/libs/a/api.gen.ts differ
     assert(files[3u64].file_path == "libs/a/api.gen.ts")
 }
 
-test "escape_braces makes tsconfig braces literal" {
-    assert(escape_braces("**/*.{spec,test}.ts") == "**/*.\\{spec,test\\}.ts")
-    assert(!glob_match_cross_sep(escape_braces("**/*.{spec,test}.ts"), "src/a.spec.ts"))
-    assert(glob_match_cross_sep(escape_braces("**/*.{spec,test}.ts"), "src/a.{spec,test}.ts"))
-    assert(glob_match_cross_sep(escape_braces("src/**/*.spec.ts"), "src/a.spec.ts"))
-    assert(glob_match_cross_sep("**/*.{spec,test}.ts", "src/a.spec.ts"))
+// ---------------------------------------------------------------------------
+// Lockfile dependency graph
+// ---------------------------------------------------------------------------
+
+priv fn pipe_joined(names: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < names.len() {
+        if i > 0u64 { out.push("|") }
+        out.push(names[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Packages that are affected everywhere, given joined with `|`.
+priv fn affected_names(joined: str) -> AffectedDependencies {
+    let names: Set<str> = Set.new()
+    let parts: Vec<str> = joined.split("|")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let _ = names.insert(parts[i].clone())
+        i += 1u64
+    }
+    AffectedDependencies {
+        names: move names,
+        moved: Map.new(),
+        moved_names: Set.new(),
+        repointed: Set.new(),
+        declared: Map.new(),
+        peers: Map.new(),
+    }
+}
+
+/// The direct dependencies affected by `before` -> `after`, sorted and joined with `|`: `name` for
+/// the root, `importer:name` for others and `*:name` for every importer.
+priv fn affected_by_lock(pm: PackageManager, before: str, after: str, manifests: Vec<Manifest>) -> str fails { DominoError } {
+    let previous: LockfileData = parse_lockfile(before, pm, manifests)?
+    let current: LockfileData = parse_lockfile(after, pm, manifests)?
+    let affected: AffectedDependencies = affected_direct_dependencies(current, previous)
+    let names: Vec<str> = []
+    let guessed: [str] = affected.names.items_view()
+    let g: u64 = 0u64
+    while g < guessed.len() {
+        names.push("*:${guessed[g]}")
+        g += 1u64
+    }
+    let dirs: [str] = affected.moved.keys_view()
+    let sets: [Set<str>] = affected.moved.values_view()
+    let i: u64 = 0u64
+    while i < dirs.len() {
+        let moved: Vec<str> = sets[i].items()
+        let j: u64 = 0u64
+        while j < moved.len() {
+            if dirs[i].is_empty() {
+                names.push(moved[j].clone())
+            } else {
+                names.push("${dirs[i]}:${moved[j]}")
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    sort_strings(mut names)
+    pipe_joined(names)
+}
+
+test "npm lockfile changes follow resolved copies, not names" {
+    let lock: str = """
+{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "dependencies": { "a": "1", "b": "1", "ms": "2" } },
+    "node_modules/a": { "version": "1.0.0", "dependencies": { "ms": "1" } },
+    "node_modules/a/node_modules/ms": { "version": "1.0.0" },
+    "node_modules/b": { "version": "1.0.0", "peerDependencies": { "ms": "2" } },
+    "node_modules/ms": { "version": "2.0.0" },
+    "node_modules/c": { "version": "1.0.0" },
+    "libs/x": { "version": "1.0.0", "dependencies": { "c": "1" } },
+    "node_modules/x": { "resolved": "libs/x", "link": true }
+  }
+}
+"""
+    let nested: str = lock.replace("\"node_modules/a/node_modules/ms\": { \"version\": \"1.0.0\"", "\"node_modules/a/node_modules/ms\": { \"version\": \"1.0.1\"")
+    let top: str = lock.replace("2.0.0", "2.0.1")
+    let member: str = lock.replace("\"node_modules/c\": { \"version\": \"1.0.0\"", "\"node_modules/c\": { \"version\": \"1.0.1\"")
+    assert(affected_by_lock(PackageManager.Npm, lock, lock, [])? == "")
+    assert(affected_by_lock(PackageManager.Npm, lock, nested, [])? == "a")
+    assert(affected_by_lock(PackageManager.Npm, lock, top, [])? == "b|ms")
+    assert(affected_by_lock(PackageManager.Npm, lock, member, [])? == "libs/x:c")
+}
+
+test "a package that only moves inside the npm lockfile is unchanged" {
+    let hoisted: str = """
+{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "dependencies": { "a": "1", "b": "1" } },
+    "node_modules/a": { "version": "1.0.0", "dependencies": { "ms": "1" } },
+    "node_modules/b": { "version": "1.0.0" },
+    "node_modules/ms": { "version": "1.0.0" }
+  }
+}
+"""
+    let nested: str = hoisted.replace("\"node_modules/ms\"", "\"node_modules/a/node_modules/ms\"")
+    assert(affected_by_lock(PackageManager.Npm, hoisted, nested, [])? == "")
+}
+
+test "npm lockfile version 1 resolves requires through nested dependencies" {
+    let lock: str = """
+{
+  "lockfileVersion": 1,
+  "dependencies": {
+    "a": { "version": "1.0.0", "requires": { "ms": "1" }, "dependencies": { "ms": { "version": "1.0.0" } } },
+    "b": { "version": "1.0.0", "requires": { "ms": "2" } },
+    "ms": { "version": "2.0.0" }
+  }
+}
+"""
+    let nested: str = lock.replace("\"ms\": { \"version\": \"1.0.0\"", "\"ms\": { \"version\": \"1.0.1\"")
+    assert(affected_by_lock(PackageManager.Npm, lock, nested, [])? == "a")
+    assert(affected_by_lock(PackageManager.Npm, lock, lock.replace("2.0.0", "2.0.1"), [])? == "b|ms")
+}
+
+test "pinned_version keeps a git source and ignores a registry mirror" {
+    assert(pinned_version("1.0.0", "https://r.example/a-1.0.0.tgz#abc") == "1.0.0")
+    assert(pinned_version("1.0.0", "https://r.example/a-1.0.0.tgz?cache=0") == "1.0.0")
+    assert(pinned_version("1.0.0", "") == "1.0.0")
+    assert(pinned_version("1.0.0", "git+ssh://git@g.example/a.git#abc") == "1.0.0 git+ssh://git@g.example/a.git#abc")
+}
+
+/// Name and version of a pnpm key, joined with a space.
+priv fn pnpm_key_parts(key: str) -> str {
+    let (name, version) = parse_pnpm_package_key(key)
+    "${name} ${version}"
+}
+
+test "parse_pnpm_package_key reads the keys of every lockfile version" {
+    assert(pnpm_key_parts("/ms/2.0.0") == "ms 2.0.0")
+    assert(pnpm_key_parts("/@s/a/1.0.0_react@17.0.0") == "@s/a 1.0.0_react@17.0.0")
+    assert(pnpm_key_parts("/ms@2.0.0") == "ms 2.0.0")
+    assert(pnpm_key_parts("/@s/a@1.0.0(@s/b@2.0.0)") == "@s/a 1.0.0")
+    assert(pnpm_key_parts("@s/a@1.0.0(react@17.0.0)") == "@s/a 1.0.0")
+    assert(pnpm_key_parts("a@1.0.0(patch_hash=ff)(react@17.0.0)") == "a 1.0.0(patch_hash=ff)")
+    assert(pnpm_key_parts("a@https://g.example/a_b/tar.gz/ff") == "a https://g.example/a_b/tar.gz/ff")
+}
+
+test "pnpm lockfile changes follow snapshots, peers and importers" {
+    let lock: str = """
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      a:
+        specifier: ^1
+        version: 1.0.0(react@17.0.0)
+      react:
+        specifier: ^17
+        version: 17.0.0
+  libs/x:
+    dependencies:
+      al:
+        specifier: npm:ms@^2
+        version: ms@2.0.0
+      x:
+        specifier: workspace:*
+        version: link:../y
+packages:
+  a@1.0.0:
+    resolution: {integrity: sha512-a1}
+  react@17.0.0:
+    resolution: {integrity: sha512-r1}
+  react@18.0.0:
+    resolution: {integrity: sha512-r2}
+  ms@2.0.0:
+    resolution: {integrity: sha512-m1}
+snapshots:
+  a@1.0.0(react@17.0.0):
+    dependencies:
+      react: 17.0.0
+  react@17.0.0: {}
+  react@18.0.0: {}
+  ms@2.0.0: {}
+"""
+    assert(affected_by_lock(PackageManager.Pnpm, lock, lock, [])? == "")
+    assert(affected_by_lock(PackageManager.Pnpm, lock, lock.replace("sha512-a1", "sha512-a2"), [])? == "a")
+    assert(affected_by_lock(PackageManager.Pnpm, lock, lock.replace("sha512-r1", "sha512-r3"), [])? == "a|react")
+    assert(affected_by_lock(PackageManager.Pnpm, lock, lock.replace("ms@2.0.0", "ms@2.0.1"), [])? == "libs/x:al")
+    let moved: str = lock.replace("version: 17.0.0", "version: 18.0.0")
+    assert(affected_by_lock(PackageManager.Pnpm, lock, moved, [])? == "react")
+}
+
+test "a new pnpm importer does not affect the users of its dependencies" {
+    let lock: str = """
+lockfileVersion: '9.0'
+importers:
+  libs/x:
+    dependencies:
+      ms:
+        specifier: ^2
+        version: 2.0.0
+packages:
+  ms@2.0.0:
+    resolution: {integrity: sha512-m1}
+snapshots:
+  ms@2.0.0: {}
+"""
+    let added: str = lock.replace("packages:\n", "  libs/y:\n    dependencies:\n      ms:\n        specifier: ^2\n        version: 2.0.0\npackages:\n")
+    assert(affected_by_lock(PackageManager.Pnpm, lock, added, [])? == "")
+}
+
+test "yarn classic selectors may hold spaces, colons and several ranges" {
+    let lock: str = """
+# yarn lockfile v1
+
+
+"a@>=1.0.0 <2.0.0", a@^1.2.0:
+  version "1.2.0"
+  resolved "https://r.example/a-1.2.0.tgz#aa"
+  dependencies:
+    version "^3.0.0"
+
+"g@git+https://g.example/g.git":
+  version "1.0.0"
+  resolved "git+https://g.example/g.git#c1"
+
+version@^3.0.0:
+  version "3.0.0"
+"""
+    let root: str = "{\"dependencies\":{\"a\":\">=1.0.0 <2.0.0\",\"g\":\"git+https://g.example/g.git\"}}"
+    let manifests: Vec<Manifest> = [Manifest { dir: "", content: move root }]
+    assert(affected_by_lock(PackageManager.Yarn, lock, lock.replace("\"3.0.0\"", "\"3.0.1\""), manifests)? == "a")
+    assert(affected_by_lock(PackageManager.Yarn, lock, lock.replace("#c1", "#c2"), manifests)? == "g")
+    // One more range for the same version changes the header only
+    assert(affected_by_lock(PackageManager.Yarn, lock, lock.replace(", a@^1.2.0:", ", a@^1.1.0, a@^1.2.0:"), manifests)? == "")
+}
+
+/// A berry lockfile with the two entries yarn writes for a package it patches itself.
+priv fn builtin_patch_lock(npm_range: str, npm_sum: str, patch_sum: str) -> str {
+    let template: str = """
+__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"RANGE":
+  version: 1.22.0
+  resolution: "resolve@npm:1.22.0"
+  checksum: 10c0/NPMSUM
+
+"resolve@patch:resolve@npm%3A^1.0.0#optional!builtin<compat/resolve>":
+  version: 1.22.0
+  resolution: "resolve@patch:resolve@npm%3A1.22.0#optional!builtin<compat/resolve>::version=1.22.0&hash=c3c19d"
+  checksum: 10c0/PATCHSUM
+"""
+    let ranged: str = template.replace("RANGE", npm_range)
+    let summed: str = ranged.replace("NPMSUM", npm_sum)
+    summed.replace("PATCHSUM", patch_sum)
+}
+
+test "yarn berry: the patched copy of a package does not stand in for the package" {
+    let root: str = "{\"dependencies\":{\"resolve\":\"^1.0.0\"}}"
+    let manifests: Vec<Manifest> = [Manifest { dir: "", content: move root }]
+    let lock: str = builtin_patch_lock("resolve@npm:^1.0.0", "aaa", "bbb")
+    let patched: str = builtin_patch_lock("resolve@npm:^1.0.0", "aaa", "ccc")
+    let changed: str = builtin_patch_lock("resolve@npm:^1.0.0", "ddd", "bbb")
+    let ranged: str = builtin_patch_lock("resolve@npm:^1.0.0, resolve@npm:^1.1.0", "aaa", "bbb")
+    let ranged_changed: str = builtin_patch_lock("resolve@npm:^1.0.0, resolve@npm:^1.1.0", "ddd", "bbb")
+    assert(affected_by_lock(PackageManager.Yarn, lock, lock, manifests)? == "")
+    assert(affected_by_lock(PackageManager.Yarn, lock, patched, manifests)? == "")
+    assert(affected_by_lock(PackageManager.Yarn, lock, changed, manifests)? == "resolve")
+    assert(affected_by_lock(PackageManager.Yarn, lock, ranged, manifests)? == "")
+    assert(affected_by_lock(PackageManager.Yarn, lock, ranged_changed, manifests)? == "resolve")
+}
+
+test "npm: copies of one version are compared with the copy at the same place" {
+    let lock: str = """
+{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "dependencies": { "a": "1", "b": "1", "ms": "1" } },
+    "node_modules/a": { "version": "1.0.0", "dependencies": { "ms": "1" } },
+    "node_modules/a/node_modules/ms": { "version": "1.0.0", "integrity": "sha512-one" },
+    "node_modules/b": { "version": "1.0.0" },
+    "node_modules/ms": { "version": "1.0.0", "integrity": "sha512-two" }
+  }
+}
+"""
+    assert(affected_by_lock(PackageManager.Npm, lock, lock, [])? == "")
+    assert(affected_by_lock(PackageManager.Npm, lock, lock.replace("sha512-one", "sha512-new"), [])? == "a")
+    assert(affected_by_lock(PackageManager.Npm, lock, lock.replace("sha512-two", "sha512-new"), [])? == "ms")
+    // The key becomes a workspace link while a copy of the same version stays
+    let linked: str = lock.replace("\"node_modules/ms\": { \"version\": \"1.0.0\", \"integrity\": \"sha512-two\" }", "\"node_modules/ms\": { \"resolved\": \"libs/ms\", \"link\": true }")
+    assert(affected_by_lock(PackageManager.Npm, lock, linked, [])? == "ms")
+}
+
+test "bun_parent_key drops one package, scope included" {
+    assert(bun_parent_key("debug/ms") == "debug")
+    assert(bun_parent_key("a/@s/b") == "a")
+    assert(bun_parent_key("@s/b/ms") == "@s/b")
+    assert(bun_parent_key("@s/b") == "")
+    assert(bun_parent_key("ms") == "")
+}
+
+test "bun lockfile changes follow the nested copy" {
+    let lock: str = """
+{
+  "workspaces": {
+    "": { "dependencies": { "a": "1", "b": "1" } },
+    "libs/x": { "name": "x", "dependencies": { "c": "1" } },
+  },
+  "packages": {
+    "a": ["a@1.0.0", "", { "dependencies": { "ms": "2" } }, "sha512-a"],
+    "a/ms": ["ms@2.0.0", "", {}, "sha512-m2"],
+    "b": ["b@1.0.0", "", { "dependencies": { "ms": "3" } }, "sha512-b"],
+    "c": ["c@1.0.0", "", {}, "sha512-c"],
+    "ms": ["ms@3.0.0", "", {}, "sha512-m3"],
+    "x": ["x@workspace:libs/x"],
+    "x/c": ["c@2.0.0", "", {}, "sha512-c2"],
+  }
+}
+"""
+    assert(affected_by_lock(PackageManager.Bun, lock, lock.replace("ms@2.0.0", "ms@2.0.1"), [])? == "a")
+    assert(affected_by_lock(PackageManager.Bun, lock, lock.replace("ms@3.0.0", "ms@3.0.1"), [])? == "b")
+    assert(affected_by_lock(PackageManager.Bun, lock, lock.replace("c@1.0.0", "c@1.0.1"), [])? == "")
+    assert(affected_by_lock(PackageManager.Bun, lock, lock.replace("c@2.0.0", "c@2.0.1"), [])? == "libs/x:c")
+}
+
+/// Two copies of `a@1.0.0`, one per version of its peer, and importers of both.
+priv fn two_copies_lock(app_version: str) -> str {
+    let template: str = """
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      a:
+        specifier: ^1
+        version: 1.0.0(react@17.0.0)
+  apps/x:
+    dependencies:
+      a:
+        specifier: ^1
+        version: APP
+      top:
+        specifier: ^1
+        version: 1.0.0(react@18.0.0)
+packages:
+  a@1.0.0:
+    resolution: {integrity: sha512-a1}
+  top@1.0.0:
+    resolution: {integrity: sha512-t1}
+  react@17.0.0:
+    resolution: {integrity: sha512-r1}
+  react@18.0.0:
+    resolution: {integrity: sha512-r2}
+snapshots:
+  a@1.0.0(react@17.0.0):
+    dependencies:
+      react: 17.0.0
+  a@1.0.0(react@18.0.0):
+    dependencies:
+      react: 18.0.0
+  top@1.0.0(react@17.0.0):
+    dependencies:
+      a: 1.0.0(react@17.0.0)
+  top@1.0.0(react@18.0.0):
+    dependencies:
+      a: 1.0.0(react@18.0.0)
+  react@17.0.0: {}
+  react@18.0.0: {}
+"""
+    template.replace("APP", app_version)
+}
+
+test "an importer that moves to another copy of the same version is affected alone" {
+    let before: str = two_copies_lock("1.0.0(react@17.0.0)")
+    let peer: str = two_copies_lock("1.0.0(react@18.0.0)")
+    let linked: str = two_copies_lock("link:../../libs/a")
+    let elsewhere: str = two_copies_lock("link:../../libs/b")
+    assert(affected_by_lock(PackageManager.Pnpm, before, before, [])? == "")
+    assert(affected_by_lock(PackageManager.Pnpm, before, peer, [])? == "apps/x:a")
+    assert(affected_by_lock(PackageManager.Pnpm, before, linked, [])? == "apps/x:a")
+    assert(affected_by_lock(PackageManager.Pnpm, linked, before, [])? == "apps/x:a")
+    assert(affected_by_lock(PackageManager.Pnpm, linked, elsewhere, [])? == "apps/x:a")
+    // The copies of `top` differ one level further down
+    let deep: str = before.replace("        version: 1.0.0(react@18.0.0)", "        version: 1.0.0(react@17.0.0)")
+    assert(affected_by_lock(PackageManager.Pnpm, before, deep, [])? == "apps/x:top")
+}
+
+test "npm: a member that moves between the hoisted and its own copy" {
+    let lock: str = """
+{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "dependencies": { "a": "1", "b": "1" } },
+    "node_modules/a": { "version": "1.0.0", "dependencies": { "ms": "*" } },
+    "node_modules/b": { "version": "1.0.0", "dependencies": { "a": "1", "ms": "1" } },
+    "node_modules/b/node_modules/a": { "version": "1.0.0", "dependencies": { "ms": "*" } },
+    "node_modules/b/node_modules/ms": { "version": "1.0.0" },
+    "node_modules/ms": { "version": "2.0.0" },
+    "libs/x": { "dependencies": { "a": "1" } }
+  }
+}
+"""
+    let own: str = lock.replace("    \"libs/x\":", "    \"libs/x/node_modules/a\": { \"version\": \"1.0.0\", \"dependencies\": { \"ms\": \"*\" } },\n    \"libs/x/node_modules/ms\": { \"version\": \"1.0.0\" },\n    \"libs/x\":")
+    assert(affected_by_lock(PackageManager.Npm, lock, own, [])? == "libs/x:a")
+    let linked: str = lock.replace("    \"libs/x\":", "    \"libs/x/node_modules/a\": { \"resolved\": \"libs/a\", \"link\": true },\n    \"libs/x\":")
+    assert(affected_by_lock(PackageManager.Npm, lock, linked, [])? == "libs/x:a")
+}
+
+test "a moved dependency is matched by the nearest importer that declares it" {
+    let before: str = two_copies_lock("1.0.0(react@17.0.0)")
+    let after: str = two_copies_lock("1.0.0(react@18.0.0)")
+    let previous: LockfileData = parse_lockfile(before, PackageManager.Pnpm, [])?
+    let current: LockfileData = parse_lockfile(after, PackageManager.Pnpm, [])?
+    let app: AffectedDependencies = affected_direct_dependencies(current, previous)
+    assert(match_affected_dependency("a/sub", app, "apps/x/src/index.ts") == .Some("a"))
+    assert(match_affected_dependency("top", app, "apps/x/src/index.ts").is_none())
+    // Another directory and one with the same prefix get the copy of the root
+    assert(match_affected_dependency("a", app, "libs/y/index.ts").is_none())
+    assert(match_affected_dependency("a", app, "apps/x2/index.ts").is_none())
+
+    let root_moved: str = before.replace("version: 1.0.0(react@17.0.0)\n  apps/x:", "version: 1.0.0(react@18.0.0)\n  apps/x:")
+    let moved: LockfileData = parse_lockfile(root_moved, PackageManager.Pnpm, [])?
+    let root: AffectedDependencies = affected_direct_dependencies(moved, previous)
+    assert(match_affected_dependency("a", root, "libs/y/index.ts") == .Some("a"))
+    assert(match_affected_dependency("a", root, "index.ts") == .Some("a"))
+    assert(match_affected_dependency("a", root, "apps/x/src/index.ts").is_none())
+}
+
+test "changed content reaches only the importers that have that copy" {
+    let lock: str = """
+lockfileVersion: '9.0'
+importers:
+  packages/a:
+    dependencies:
+      t:
+        specifier: ^1
+        version: 1.0.0(j@1.0.0)
+  packages/b:
+    dependencies:
+      t:
+        specifier: ^1
+        version: 1.0.0(j@2.0.0)
+packages:
+  t@1.0.0:
+    resolution: {integrity: sha512-t}
+  j@1.0.0:
+    resolution: {integrity: sha512-j1}
+  j@2.0.0:
+    resolution: {integrity: sha512-j2}
+  s@1.0.0:
+    resolution: {integrity: sha512-s}
+snapshots:
+  t@1.0.0(j@1.0.0):
+    dependencies:
+      j: 1.0.0
+  t@1.0.0(j@2.0.0):
+    dependencies:
+      j: 2.0.0
+  j@1.0.0:
+    dependencies:
+      s: 1.0.0
+  j@2.0.0: {}
+  s@1.0.0: {}
+"""
+    let bumped: str = lock.replace("s@1.0.0:", "s@1.0.1:").replace("      s: 1.0.0", "      s: 1.0.1")
+    assert(affected_by_lock(PackageManager.Pnpm, lock, bumped, [])? == "packages/a:t")
+    assert(affected_by_lock(PackageManager.Pnpm, lock, lock.replace("sha512-t}", "sha512-n}"), [])? == "packages/a:t|packages/b:t")
+
+    let previous: LockfileData = parse_lockfile(lock, PackageManager.Pnpm, [])?
+    let current: LockfileData = parse_lockfile(bumped, PackageManager.Pnpm, [])?
+    let affected: AffectedDependencies = affected_direct_dependencies(current, previous)
+    assert(match_affected_dependency("t", affected, "packages/a/index.ts") == .Some("t"))
+    assert(match_affected_dependency("t", affected, "packages/b/index.ts").is_none())
+    // Nothing above declares it
+    assert(match_affected_dependency("t", affected, "libs/c/index.ts") == .Some("t"))
+}
+
+test "yarn: a range the lockfile does not list affects every importer" {
+    let lock: str = """
+# yarn lockfile v1
+
+
+a@1.0.0:
+  version "1.0.0"
+"""
+    let root: str = "{\"dependencies\":{\"a\":\"^1.0.0\"}}"
+    let manifests: Vec<Manifest> = [Manifest { dir: "", content: move root }]
+    assert(affected_by_lock(PackageManager.Yarn, lock, lock.replace("1.0.0", "1.0.1"), manifests)? == "*:a")
+}
+
+test "a name declared only as a peer does not decide which copy a file gets" {
+    let lock: str = """
+{
+  "lockfileVersion": 3,
+  "packages": {
+    "": {},
+    "apps/x": { "dependencies": { "react": "18" } },
+    "libs/peer": { "peerDependencies": { "react": "*" } },
+    "libs/dev": { "peerDependencies": { "react": "*" }, "devDependencies": { "react": "17" } },
+    "apps/x/node_modules/react": { "version": "18.0.0" },
+    "node_modules/react": { "version": "17.0.0" }
+  }
+}
+"""
+    let previous: LockfileData = parse_lockfile(lock, PackageManager.Npm, [])?
+    let current: LockfileData = parse_lockfile(lock.replace("18.0.0", "18.0.1"), PackageManager.Npm, [])?
+    let affected: AffectedDependencies = affected_direct_dependencies(current, previous)
+    assert(match_affected_dependency("react", affected, "apps/x/index.ts") == .Some("react"))
+    assert(match_affected_dependency("react", affected, "libs/peer/index.ts") == .Some("react"))
+    assert(match_affected_dependency("react", affected, "libs/dev/index.ts").is_none())
+
+    // The copy of the root is only one of those the library may get
+    let rooted: str = lock.replace("\"\": {}", "\"\": { \"devDependencies\": { \"react\": \"17\" } }")
+    let rooted_previous: LockfileData = parse_lockfile(rooted, PackageManager.Npm, [])?
+    let rooted_current: LockfileData = parse_lockfile(rooted.replace("18.0.0", "18.0.1"), PackageManager.Npm, [])?
+    let app: AffectedDependencies = affected_direct_dependencies(rooted_current, rooted_previous)
+    assert(match_affected_dependency("react", app, "libs/peer/index.ts") == .Some("react"))
+    assert(match_affected_dependency("react", app, "libs/dev/index.ts").is_none())
+    assert(match_affected_dependency("react", app, "libs/none/index.ts").is_none())
+
+    let root_bumped: LockfileData = parse_lockfile(rooted.replace("17.0.0", "17.0.1"), PackageManager.Npm, [])?
+    let root: AffectedDependencies = affected_direct_dependencies(root_bumped, rooted_previous)
+    assert(match_affected_dependency("react", root, "libs/peer/index.ts") == .Some("react"))
+    assert(match_affected_dependency("react", root, "apps/x/index.ts").is_none())
+}
+
+test "an importer that starts or stops declaring a package gets another copy" {
+    let without: str = two_copies_lock("1.0.0(react@17.0.0)").replace("      a:\n        specifier: ^1\n        version: 1.0.0(react@17.0.0)\n      top:", "      top:")
+    let own: str = two_copies_lock("1.0.0(react@18.0.0)")
+    assert(affected_by_lock(PackageManager.Pnpm, without, own, [])? == "apps/x:a")
+    assert(affected_by_lock(PackageManager.Pnpm, own, without, [])? == "apps/x:a")
+
+    let previous: LockfileData = parse_lockfile(own, PackageManager.Pnpm, [])?
+    let current: LockfileData = parse_lockfile(without, PackageManager.Pnpm, [])?
+    let dropped: AffectedDependencies = affected_direct_dependencies(current, previous)
+    assert(match_affected_dependency("a", dropped, "apps/x/src/index.ts") == .Some("a"))
+    assert(match_affected_dependency("a", dropped, "libs/y/index.ts").is_none())
+}
+
+test "only typescript and @types are skipped as optional peers" {
+    let npm: str = """
+{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "dependencies": { "a": "1", "b": "1" } },
+    "node_modules/a": {
+      "version": "1.0.0",
+      "peerDependencies": { "typescript": "*", "@types/node": "*", "sass": "*" },
+      "peerDependenciesMeta": { "typescript": { "optional": true }, "@types/node": { "optional": true }, "sass": { "optional": true } }
+    },
+    "node_modules/b": { "version": "1.0.0", "peerDependencies": { "typescript": "*" } },
+    "node_modules/typescript": { "version": "5.0.0" },
+    "node_modules/@types/node": { "version": "20.0.0" },
+    "node_modules/sass": { "version": "1.70.0" }
+  }
+}
+"""
+    assert(affected_by_lock(PackageManager.Npm, npm, npm.replace("5.0.0", "5.1.0"), [])? == "b")
+    assert(affected_by_lock(PackageManager.Npm, npm, npm.replace("20.0.0", "20.1.0"), [])? == "")
+    assert(affected_by_lock(PackageManager.Npm, npm, npm.replace("1.70.0", "1.71.0"), [])? == "a")
+
+    let bun: str = """
+{
+  "workspaces": { "": { "dependencies": { "a": "1" } } },
+  "packages": {
+    "a": ["a@1.0.0", "", { "peerDependencies": { "typescript": "*", "sass": "*" }, "optionalPeers": ["typescript", "sass"] }, "sha512-a"],
+    "sass": ["sass@1.70.0", "", {}, "sha512-s"],
+    "typescript": ["typescript@5.0.0", "", {}, "sha512-t"],
+  }
+}
+"""
+    assert(affected_by_lock(PackageManager.Bun, bun, bun.replace("typescript@5.0.0", "typescript@5.1.0"), [])? == "")
+    assert(affected_by_lock(PackageManager.Bun, bun, bun.replace("sass@1.70.0", "sass@1.71.0"), [])? == "a")
+
+    let pnpm: str = """
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      a:
+        specifier: ^1
+        version: 1.0.0(sass@1.70.0)(typescript@5.0.0)
+packages:
+  a@1.0.0:
+    resolution: {integrity: sha512-a}
+    peerDependencies:
+      sass: '*'
+      typescript: '*'
+    peerDependenciesMeta:
+      sass:
+        optional: true
+      typescript:
+        optional: true
+  sass@1.70.0:
+    resolution: {integrity: sha512-s}
+  typescript@5.0.0:
+    resolution: {integrity: sha512-t}
+snapshots:
+  a@1.0.0(sass@1.70.0)(typescript@5.0.0):
+    dependencies:
+      sass: 1.70.0
+      typescript: 5.0.0
+  sass@1.70.0: {}
+  typescript@5.0.0: {}
+"""
+    assert(affected_by_lock(PackageManager.Pnpm, pnpm, pnpm.replace("5.0.0", "5.1.0"), [])? == "")
+    assert(affected_by_lock(PackageManager.Pnpm, pnpm, pnpm.replace("1.70.0", "1.71.0"), [])? == "a")
+}
+
+test "side_effect_imports finds imports without bindings in code only" {
+    assert(pipe_joined(side_effect_imports("import 'a';import\"b\"\n/* c */ import 'c'\n")) == "a|b|c")
+    assert(pipe_joined(side_effect_imports("// import 'a'\nimport a from 'a'\nconst c = import('c')\nrequire('d')\n")) == "")
+}
+
+test "names_exposing_dependency traces re-exports, and everything in an unbound file" {
+    let parsed: domino.oxc.ParsedFile = domino.oxc.parse_file("a.ts", "export { x as y } from 'dep';\nexport * from 'dep/sub';\nexport const own = 1;\n")
+    let deps: AffectedDependencies = affected_names("dep")
+    let imported: Vec<str> = ["own", "z"]
+    let reexported: Vec<str> = names_exposing_dependency("a.ts", parsed.exports.view_of(), imported.view_of(), deps, false)
+    assert(pipe_joined(reexported) == "y|z")
+    let all_names: Vec<str> = names_exposing_dependency("a.ts", parsed.exports.view_of(), imported.view_of(), deps, true)
+    assert(pipe_joined(all_names) == "y|own|z")
+    let other: AffectedDependencies = affected_names("other")
+    assert(names_exposing_dependency("a.ts", parsed.exports.view_of(), imported.view_of(), other, false).is_empty())
+}
+
+// ---- Workspace configuration, globs and git paths ----
+
+test "glob_match_tsconfig knows only stars and question marks, and covers directories" {
+    assert(!glob_match_tsconfig("**/*.{spec,test}.ts", "src/a.spec.ts"))
+    assert(glob_match_tsconfig("**/*.{spec,test}.ts", "src/a.{spec,test}.ts"))
+    assert(!glob_match_tsconfig("src/[id]/**", "src/i/a.ts"))
+    assert(glob_match_tsconfig("src/[id]/**", "src/[id]/a.ts"))
+    assert(glob_match_tsconfig("src/**/*.spec.ts", "src/a.spec.ts"))
+    assert(glob_match_tsconfig("src/**/*.spec.ts", "src/x/y/a.spec.ts"))
+    assert(!glob_match_tsconfig("src/*.spec.ts", "src/nested/a.spec.ts"))
+    assert(glob_match_tsconfig("src/test", "src/test/deep/a.ts"))
+    assert(!glob_match_tsconfig("src/test", "src/test2/a.ts"))
+    assert(glob_match_tsconfig("**/?.ts", "src/é.ts"))
+}
+
+test "glob_match_minimatch reads extglobs, braces and classes" {
+    let spec: str = "**/?(*.)+(spec|test).[jt]s?(x)?(.snap)"
+    assert(glob_match_minimatch(spec, "src/a.spec.ts"))
+    assert(glob_match_minimatch(spec, "a.test.tsx"))
+    assert(glob_match_minimatch(spec, "spec.js.snap"))
+    assert(!glob_match_minimatch(spec, "src/a.ts"))
+    assert(!glob_match_minimatch(spec, "src/latest.ts"))
+    assert(!glob_match_minimatch("*.js", "src/a.js"))
+    assert(glob_match_minimatch("packages/@(a|b)", "packages/b"))
+    assert(!glob_match_minimatch("packages/!(b)", "packages/b"))
+    assert(glob_match_minimatch("packages/!(b)", "packages/bb"))
+    assert(glob_match_minimatch("{ui,core}", "core"))
+    assert(glob_match_minimatch("{a,b/{c,d}}/x", "b/d/x"))
+    assert(glob_match_minimatch("[!a-c]*", "x"))
+    assert(!glob_match_minimatch("[!a-c]*", "b"))
+    assert(glob_match_minimatch("a/@(b", "a/@(b"))
+}
+
+test "manifest_selected applies negated and extglob workspace patterns" {
+    let negated: Vec<str> = domino.workspace.manifest_globs(["packages/*", "!packages/b"])
+    assert(domino.workspace.manifest_selected(negated, "packages/a/package.json"))
+    assert(!domino.workspace.manifest_selected(negated, "packages/b/package.json"))
+    assert(!domino.workspace.manifest_selected(negated, "apps/a/package.json"))
+    let restored: Vec<str> = domino.workspace.manifest_globs(["packages/*", "!packages/*", "packages/b"])
+    assert(!domino.workspace.manifest_selected(restored, "packages/a/package.json"))
+    assert(domino.workspace.manifest_selected(restored, "packages/b/package.json"))
+    let either: Vec<str> = domino.workspace.manifest_globs(["packages/@(a|b)"])
+    assert(domino.workspace.manifest_selected(either, "packages/a/package.json"))
+    assert(!domino.workspace.manifest_selected(either, "packages/c/package.json"))
+}
+
+test "is_nx_package never selects the workspace root" {
+    let globs: Vec<str> = domino.workspace.manifest_globs(["**"])
+    assert(domino.workspace.is_nx_package(globs, "packages/a/package.json"))
+    assert(!domino.workspace.is_nx_package(globs, "package.json"))
+}
+
+/// A project with nothing but a name and a root.
+priv fn bare_project(name: str, root: str) -> Project {
+    Project {
+        name: name.clone(),
+        root: root.clone(),
+        source_root: root.clone(),
+        ts_config: .None,
+        implicit_dependencies: [],
+        config_dependencies: [],
+        targets: [],
+    }
+}
+
+test "expand_nx_selectors turns tags and directories into project names" {
+    let projects: Vec<Project> = [bare_project("ui", "libs/ui"), bare_project("app", "apps/app")]
+    let tags: Vec<Vec<str>> = [["scope:ui", "type:lib"], ["type:app"]]
+    let by_tag: Vec<str> = domino.workspace.expand_nx_selectors(["tag:scope:ui", "other-*"], projects.view_of(), tags)
+    assert(by_tag.len() == 2u64)
+    assert(by_tag[0u64] == "ui")
+    assert(by_tag[1u64] == "other-*")
+    let mixed: Vec<str> = domino.workspace.expand_nx_selectors(["tag:type:*", "!directory:apps/*"], projects.view_of(), tags)
+    assert(mixed.len() == 3u64)
+    assert(mixed[2u64] == "!app")
+}
+
+test "expand_implicit_dependencies handles brace patterns" {
+    let names: Vec<str> = ["ui", "core", "app"]
+    let pats: Vec<str> = ["{ui,core}"]
+    assert(expand_implicit_dependencies(pats.view_of(), names.view_of()).len() == 2u64)
+}
+
+test "parse_json accepts a byte order mark" {
+    assert(parse_json("\u{FEFF}{\"name\":\"a\"}").is_some())
+}
+
+test "parse_diff unescapes quoted paths" {
+    let diff: str = "diff --git \"a/libs/a\\\"b/m.ts\" \"b/libs/a\\\"b/m.ts\"\n@@ -1 +1 @@\n-old\n+new\ndiff --git \"a/libs/x\\ty.ts\" b/libs/z.ts\nsimilarity index 100%\nrename from \"libs/x\\ty.ts\"\nrename to libs/z.ts\n"
+    let files: Vec<ChangedFile> = parse_diff(diff)
+    assert(files.len() == 3u64)
+    assert(files[0u64].file_path == "libs/a\"b/m.ts")
+    assert(files[1u64].file_path == "libs/z.ts")
+    assert(files[2u64].file_path == "libs/x\ty.ts")
+    assert(unescape_git_path("caf\\303\\251") == "café")
+}
+
+test "resolve_ts_extends takes the exact file, else appends .json" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/exact.paths", "{}")?
+        assert((domino.oxc.resolve_ts_extends("/apps", "../tsconfig.paths") ?? "none") == "/tsconfig.paths.json")
+        assert((domino.oxc.resolve_ts_extends("/apps", "../exact.paths") ?? "none") == "/exact.paths")
+        assert((domino.oxc.resolve_ts_extends("/", "./base.json") ?? "none") == "/base.json")
+        assert(domino.oxc.resolve_ts_extends("/", "@acme/tsconfig").is_none())
+    }
+}
+
+test "parse_diff keeps a file whose lines were only deleted" {
+    let files: Vec<ChangedFile> = parse_diff("diff --git a/libs/a/m.ts b/libs/a/m.ts\n@@ -3,2 +2,0 @@\n-one\n-two\n")
+    assert(files.len() == 1u64)
+    assert(files[0u64].changed_lines.is_empty())
 }

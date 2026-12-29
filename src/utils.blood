@@ -292,14 +292,344 @@ priv fn glob_match_flat_from(pat: str, from: u64, text: str) -> bool {
 
 /// Glob match where `*`, `?`, `[...]` can cross `/` (matches Rust `glob::Pattern` with `require_literal_separator: false`).
 pub fn glob_match_cross_sep(pat: str, text: str) -> bool {
+    if has_extglob(pat) { return glob_match_extended(pat, text, true) }
     if glob_match_flat_from(pat, 0u64, text) { return true }
     pat.contains("**/") && glob_match_literal_sep(pat, text)
 }
 
 /// Glob match where `*` stays within `/` segments, `**` spans segments, and `{a,b}` expands.
 pub fn glob_match_literal_sep(pat: str, text: str) -> bool {
+    if has_extglob(pat) { return glob_match_extended(pat, text, false) }
     let opts = walk.GlobOptions { case_insensitive: false, cross_separator: false }
     walk.glob_at_bytes_with(pat, text, opts)
+}
+
+/// True for `?(`, `*(`, `+(`, `@(` and `!(`, which the walk matcher reads literally.
+pub fn has_extglob(pat: str) -> bool {
+    let i: u64 = 1u64
+    while i < pat.len() {
+        if pat.byte(i) == 40u8 && is_extglob_kind(pat.byte(i - 1u64)) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_extglob_kind(c: u8) -> bool {
+    c == 63u8 || c == 42u8 || c == 43u8 || c == 64u8 || c == 33u8
+}
+
+/// Glob match as minimatch does it: `*` stays inside a segment, `**` spans segments, and braces,
+/// `[classes]` and extglobs such as `+(a|b)` work.
+pub fn glob_match_minimatch(pat: str, text: str) -> bool {
+    glob_match_extended(pat, text, false)
+}
+
+priv fn glob_match_extended(pat: str, text: str, cross: bool) -> bool {
+    let starts: Vec<u64> = [0u64]
+    let ends: Vec<u64> = glob_run(pat, 0u64, pat.len(), text, starts, true, cross)
+    let i: u64 = 0u64
+    while i < ends.len() {
+        if ends[i] == text.len() { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Match a tsconfig `exclude` entry: only `*`, `?` and `**` are special, and a match on a
+/// directory covers everything below it.
+pub fn glob_match_tsconfig(pat: str, text: str) -> bool {
+    let starts: Vec<u64> = [0u64]
+    let ends: Vec<u64> = glob_run(pat, 0u64, pat.len(), text, starts, false, false)
+    let i: u64 = 0u64
+    while i < ends.len() {
+        if ends[i] == text.len() || text.byte(ends[i]) == 47u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Match `pat[from..to]` from each offset in `starts`; returns every offset in `text` a match can
+/// end at. Both lists are sorted and unique. Tracking offsets instead of backtracking keeps nested
+/// groups polynomial.
+priv fn glob_run(
+    pat: str,
+    from: u64,
+    to: u64,
+    text: str,
+    starts: Vec<u64>,
+    extended: bool,
+    cross: bool,
+) -> Vec<u64> {
+    let n: u64 = text.len()
+    let at: Vec<u64> = starts.clone()
+    let p: u64 = from
+    while p < to && !at.is_empty() {
+        let c: u8 = pat.byte(p)
+        if extended && p + 1u64 < to && pat.byte(p + 1u64) == 40u8 && is_extglob_kind(c) {
+            let bounds: Vec<u64> = glob_group_bounds(pat, p + 1u64, to, 41u8, 124u8)
+            if !bounds.is_empty() {
+                at = glob_group(c, pat, bounds, text, at, cross)
+                p = bounds[bounds.len() - 1u64] + 1u64
+                continue
+            }
+        }
+        if extended && c == 123u8 {
+            let bounds: Vec<u64> = glob_group_bounds(pat, p, to, 125u8, 44u8)
+            // Without a comma the braces are literal
+            if bounds.len() > 2u64 {
+                at = glob_group(64u8, pat, bounds, text, at, cross)
+                p = bounds[bounds.len() - 1u64] + 1u64
+                continue
+            }
+        }
+        if extended && c == 91u8 {
+            let close: u64 = glob_class_end(pat, p, to)
+            if close > 0u64 {
+                at = glob_step_class(pat, p, close, text, at)
+                p = close + 1u64
+                continue
+            }
+        }
+        if c == 42u8 {
+            let q: u64 = p + 1u64
+            while q < to && pat.byte(q) == 42u8 {
+                // The last star of `**(a)` opens a group
+                if extended && q + 1u64 < to && pat.byte(q + 1u64) == 40u8 { break }
+                q += 1u64
+            }
+            if q - p == 2u64 && glob_starts_segment(pat, p, extended) && (q == to || pat.byte(q) == 47u8) {
+                at = glob_step_globstar(text, at, q < to)
+                p = if q < to { q + 1u64 } else { q }
+            } else {
+                at = glob_step_star(text, at, cross)
+                p = q
+            }
+            continue
+        }
+        if c == 63u8 {
+            let next: Vec<u64> = []
+            let i: u64 = 0u64
+            while i < at.len() {
+                let s: u64 = at[i]
+                if s < n && (cross || text.byte(s) != 47u8) { next.push(glob_next_char(text, s)) }
+                i += 1u64
+            }
+            at = move next
+            p += 1u64
+            continue
+        }
+        let lit: u8 = c
+        if extended && c == 92u8 && p + 1u64 < to {
+            p += 1u64
+            lit = pat.byte(p)
+        }
+        if at.len() == 1u64 {
+            let s: u64 = at[0u64]
+            if s >= n || text.byte(s) != lit { return [] }
+            at[0u64] = s + 1u64
+        } else {
+            let next: Vec<u64> = []
+            let i: u64 = 0u64
+            while i < at.len() {
+                let s: u64 = at[i]
+                if s < n && text.byte(s) == lit { next.push(s + 1u64) }
+                i += 1u64
+            }
+            at = move next
+        }
+        p += 1u64
+    }
+    at
+}
+
+/// True when the pattern position `p` starts a path segment, or an alternative of a brace group.
+priv fn glob_starts_segment(pat: str, p: u64, extended: bool) -> bool {
+    if p == 0u64 { return true }
+    let prev: u8 = pat.byte(p - 1u64)
+    prev == 47u8 || (extended && (prev == 123u8 || prev == 44u8))
+}
+
+/// Offset after the UTF-8 character at `s`.
+priv fn glob_next_char(text: str, s: u64) -> u64 {
+    let e: u64 = s + 1u64
+    while e < text.len() && (text.byte(e) & 0xC0u8) == 0x80u8 {
+        e += 1u64
+    }
+    e
+}
+
+/// `*`: every offset up to the end of the segment.
+priv fn glob_step_star(text: str, at: Vec<u64>, cross: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let next: u64 = 0u64
+    let i: u64 = 0u64
+    while i < at.len() {
+        let e: u64 = at[i]
+        // An offset below `next` lies in a segment that is already covered
+        if e >= next {
+            while e <= text.len() {
+                out.push(e)
+                if e < text.len() && text.byte(e) == 47u8 && !cross { break }
+                e += 1u64
+            }
+            next = out[out.len() - 1u64] + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// `**/` (any number of directories, also none) or a final `**` (anything). `at` is not empty.
+priv fn glob_step_globstar(text: str, at: Vec<u64>, directories: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let first: u64 = at[0u64]
+    let k: u64 = 0u64
+    let e: u64 = first
+    while e <= text.len() {
+        let is_start: bool = k < at.len() && at[k] == e
+        if is_start { k += 1u64 }
+        if !directories || is_start || (e > first && text.byte(e - 1u64) == 47u8) { out.push(e) }
+        e += 1u64
+    }
+    out
+}
+
+/// Offset of the `]` closing the class at `open`, 0 when it is not a class.
+priv fn glob_class_end(pat: str, open: u64, to: u64) -> u64 {
+    let i: u64 = open + 1u64
+    if i < to && (pat.byte(i) == 33u8 || pat.byte(i) == 94u8) { i += 1u64 }
+    let first: u64 = i
+    while i < to {
+        let c: u8 = pat.byte(i)
+        if c == 47u8 { return 0u64 }
+        if c == 93u8 && i > first { return i }
+        i += 1u64
+    }
+    0u64
+}
+
+/// `[...]`: one character. Members are compared as bytes, so only ASCII ones can match.
+priv fn glob_step_class(pat: str, open: u64, close: u64, text: str, at: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let from: u64 = open + 1u64
+    let negated: bool = pat.byte(from) == 33u8 || pat.byte(from) == 94u8
+    if negated { from += 1u64 }
+    let k: u64 = 0u64
+    while k < at.len() {
+        let s: u64 = at[k]
+        k += 1u64
+        if s >= text.len() || text.byte(s) == 47u8 { continue }
+        let c: u8 = text.byte(s)
+        let hit: bool = false
+        let i: u64 = from
+        while i < close {
+            let lo: u8 = pat.byte(i)
+            if i + 2u64 < close && pat.byte(i + 1u64) == 45u8 {
+                if c >= lo && c <= pat.byte(i + 2u64) { hit = true }
+                i += 3u64
+            } else {
+                if c == lo { hit = true }
+                i += 1u64
+            }
+        }
+        if hit != negated { out.push(glob_next_char(text, s)) }
+    }
+    out
+}
+
+/// Offsets of the bracket at `open`, its top-level separators and its closing bracket; empty when
+/// it is never closed.
+priv fn glob_group_bounds(pat: str, open: u64, to: u64, close: u8, separator: u8) -> Vec<u64> {
+    let opener: u8 = pat.byte(open)
+    let out: Vec<u64> = [open]
+    let depth: u64 = 0u64
+    let i: u64 = open
+    while i < to {
+        let c: u8 = pat.byte(i)
+        if c == 92u8 {
+            i += 1u64
+        } else if c == opener {
+            depth += 1u64
+        } else if c == close {
+            depth -= 1u64
+            if depth == 0u64 {
+                out.push(i)
+                return out
+            }
+        } else if c == separator && depth == 1u64 {
+            out.push(i)
+        }
+        i += 1u64
+    }
+    []
+}
+
+/// Ends of any alternative of the group.
+priv fn glob_alternatives(pat: str, bounds: Vec<u64>, text: str, starts: Vec<u64>, cross: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0u64
+    while i + 1u64 < bounds.len() {
+        let ends: Vec<u64> = glob_run(pat, bounds[i] + 1u64, bounds[i + 1u64], text, starts, true, cross)
+        out = merge_offsets(out, ends)
+        i += 1u64
+    }
+    out
+}
+
+/// `kind` is the character before the parenthesis; braces use `@`.
+priv fn glob_group(kind: u8, pat: str, bounds: Vec<u64>, text: str, starts: Vec<u64>, cross: bool) -> Vec<u64> {
+    if kind == 33u8 { return glob_negated_group(pat, bounds, text, starts, cross) }
+    let once: Vec<u64> = glob_alternatives(pat, bounds, text, starts, cross)
+    if kind == 64u8 { return once }
+    if kind == 63u8 { return merge_offsets(starts, once) }
+    let all: Vec<u64> = if kind == 42u8 { merge_offsets(starts, once) } else { once.clone() }
+    loop {
+        let before: u64 = all.len()
+        let more: Vec<u64> = glob_alternatives(pat, bounds, text, all, cross)
+        all = merge_offsets(all, more)
+        if all.len() == before { break }
+    }
+    all
+}
+
+/// `!(a|b)`: every end inside the segment that no alternative reaches.
+priv fn glob_negated_group(pat: str, bounds: Vec<u64>, text: str, starts: Vec<u64>, cross: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < starts.len() {
+        let one: Vec<u64> = [starts[i]]
+        let refused: Vec<u64> = glob_alternatives(pat, bounds, text, one, cross)
+        let reached: Vec<u64> = glob_step_star(text, one, cross)
+        let allowed: Vec<u64> = []
+        let k: u64 = 0u64
+        let r: u64 = 0u64
+        while k < reached.len() {
+            while r < refused.len() && refused[r] < reached[k] { r += 1u64 }
+            if r >= refused.len() || refused[r] != reached[k] { allowed.push(reached[k]) }
+            k += 1u64
+        }
+        out = merge_offsets(out, allowed)
+        i += 1u64
+    }
+    out
+}
+
+/// Union of two sorted lists without duplicates.
+priv fn merge_offsets(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len() || j < b.len() {
+        if j >= b.len() || (i < a.len() && a[i] < b[j]) {
+            out.push(a[i])
+            i += 1u64
+        } else {
+            if i < a.len() && a[i] == b[j] { i += 1u64 }
+            out.push(b[j])
+            j += 1u64
+        }
+    }
+    out
 }
 
 /// SIMD-accelerated newline offset table for O(log lines) line <-> byte offset conversion.
@@ -365,8 +695,8 @@ pub fn LineIndex.offset_to_line_col(idx: LineIndex, source: str, offset: u64) ->
     (lo + 1u64, col)
 }
 
-/// Convert (1-based line, 0-based char column probe) to (line_start, line_end, exact_offset).
-pub fn LineIndex.line_col_to_offset(idx: LineIndex, source: str, line: u64, column: u64) -> Option<(u64, u64, u64)> {
+/// Byte offset of a 1-based line and 0-based char column; past the end of the line, the end.
+pub fn LineIndex.line_col_to_offset(idx: LineIndex, source: str, line: u64, column: u64) -> Option<u64> {
     let .Some(line_start) = idx.line_to_offset(line) else { return .None }
     let line_end: u64 = match idx.line_to_offset(line + 1u64) {
         .Some(e) => e
@@ -385,7 +715,29 @@ pub fn LineIndex.line_col_to_offset(idx: LineIndex, source: str, line: u64, colu
         }
         p += 1u64
     }
-    .Some((line_start, line_end, exact))
+    .Some(exact)
+}
+
+/// Offset of the first `target` byte in `s` at or after `start`.
+pub fn find_byte_from(s: str, target: u8, start: u64) -> Option<u64> {
+    let n: u64 = s.len()
+    let i: u64 = start
+    while i < n {
+        if s.byte(i) == target { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Push the entries of `more` that `out` does not hold yet.
+pub fn push_missing(mut out: Vec<str>, more: Vec<str>) {
+    let i: u64 = 0u64
+    while i < more.len() {
+        if !out.contains(more[i]) {
+            out.push(more[i].clone())
+        }
+        i += 1u64
+    }
 }
 
 pub fn sort_strings(mut xs: Vec<str>) {

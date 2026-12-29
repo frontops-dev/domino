@@ -1,0 +1,105 @@
+namespace domino
+
+/// Most bytes of arguments per git call, well under the shortest command line limit.
+priv const MAX_ARG_BYTES: u64 = 16384u64
+
+/// Counted for each path on top of its length, so that the object ids of a batch fit as well.
+priv const ID_ARG_BYTES: u64 = 66u64
+
+/// Largest output of one `git show` we keep (512 MB).
+priv const MAX_SHOWN_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+
+priv struct BaseBlob {
+    pub oid: str
+    pub size: u64
+    pub path: str
+}
+
+/// The regular files of a `git ls-tree -z -l` listing.
+priv fn parse_tree_listing(listing: str) -> Vec<BaseBlob> {
+    let out: Vec<BaseBlob> = []
+    let n: u64 = listing.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end: u64 = pos
+        while end < n && listing.byte(end) != 0u8 { end += 1u64 }
+        // `<mode> SP <type> SP <oid> SP+ <size> TAB <path>`
+        let fields: Vec<str> = []
+        let at: u64 = pos
+        while at < end && listing.byte(at) != 9u8 {
+            let start: u64 = at
+            while at < end && listing.byte(at) != 32u8 && listing.byte(at) != 9u8 { at += 1u64 }
+            if at > start { fields.push(listing[start..at].clone()) }
+            if at < end && listing.byte(at) == 32u8 { at += 1u64 }
+        }
+        if at < end && fields.len() == 4u64 && fields[0u64].starts_with("100") && fields[1u64] == "blob" {
+            if parse_u64_strict(fields[3u64]) is .Some(size) {
+                out.push(BaseBlob {
+                    oid: fields[2u64].clone(),
+                    size: size,
+                    path: listing[at + 1u64..end].clone(),
+                })
+            }
+        }
+        pos = end + 1u64
+    }
+    out
+}
+
+/// Add the contents at `revision` of those of `paths` that exist there to `out`. It takes two git
+/// calls per batch of paths, not one per file.
+pub fn read_files_at_revision(
+    repo_path: str,
+    revision: str,
+    paths: [str],
+    mut out: Map<str, str>,
+) needs { std.sys.Process } fails { DominoError } {
+    validate_git_ref(revision)?
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let args: Vec<str> = ["--literal-pathspecs", "ls-tree", "-z", "-l", revision.clone(), "--"]
+        let batch: u64 = 0u64
+        while i < paths.len() && (batch == 0u64 || batch + paths[i].len() < MAX_ARG_BYTES) {
+            batch += paths[i].len() + ID_ARG_BYTES
+            args.push(paths[i].clone())
+            i += 1u64
+        }
+        let listing: std.sys.Output = run_git(repo_path, move args)?
+        if !git_succeeded(listing) {
+            fail DominoError { message: "Git ls-tree failed for '${revision}': ${listing.stderr}" }
+        }
+        read_blobs(repo_path, parse_tree_listing(listing.stdout), mut out)?
+    }
+}
+
+/// `git show` prints blobs back to back. Their sizes are in bytes, so split before decoding.
+priv fn read_blobs(repo_path: str, blobs: Vec<BaseBlob>, mut out: Map<str, str>) needs { std.sys.Process } fails { DominoError } {
+    if blobs.is_empty() { return }
+    let cmd = std.sys.command("git")
+    let args: Vec<str> = ["show"]
+    let i: u64 = 0u64
+    while i < blobs.len() {
+        args.push(blobs[i].oid.clone())
+        i += 1u64
+    }
+    cmd.args = move args
+    cmd.cwd = repo_path.clone()
+    let shown: std.sys.BytesOutput = try { std.sys.run_bytes(cmd, MAX_SHOWN_BYTES)? } catch {
+        std.sys.IoError { kind, .. } => fail DominoError { message: "Failed to execute git command: ${kind.message()}" }
+    }
+    let bytes: [u8] = shown.stdout.view_of()
+    let at: u64 = 0u64
+    let b: u64 = 0u64
+    while b < blobs.len() {
+        let end: u64 = at + blobs[b].size
+        if end > bytes.len() {
+            fail DominoError { message: "Git show returned less than the size of '${blobs[b].path}'" }
+        }
+        out.insert(blobs[b].path.clone(), std.text.from_utf8_lossy(bytes[at..end]))
+        at = end
+        b += 1u64
+    }
+    if at != bytes.len() {
+        fail DominoError { message: "Git show returned more than the listed files" }
+    }
+}

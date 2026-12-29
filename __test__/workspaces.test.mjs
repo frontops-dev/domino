@@ -437,10 +437,11 @@ test('test_nx_detection_wins_over_turbo', () => {
   git_in(root, ['add', '.'])
   git_in(root, ['commit', '-q', '-m', 'add nx.json'])
   const names = discover_projects(root).map((p) => p.name)
+  // Nx also takes workspace packages as projects; `project.json` names the one that has both
   assert.deepStrictEqual(
-    names,
-    ['ui-lib'],
-    'Nx must win the detection race: only the Nx project.json project is discovered',
+    names.sort(),
+    ['@repo/app', '@repo/tools', 'ui-lib'],
+    'Nx must win the detection race: packages/ui is discovered through its project.json',
   )
 })
 

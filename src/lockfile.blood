@@ -19,20 +19,45 @@ pub enum PackageManager {
 
 @derive(Eq, Show)
 pub struct PackageInfo {
+    /// Followed by the source when the version alone does not pin the content (`pinned_version`).
     pub version: str
     pub dependencies: Map<str, str>
     pub integrity: Option<str>
 }
 
+/// The workspace root or one of its members, whose own code can import `dependencies`.
+pub struct Importer {
+    /// Relative to the workspace root, which is `""`. Identifies the importer in both revisions.
+    pub dir: str
+    /// Where the lookup of its dependencies starts: `dir` for npm, the package name for bun.
+    pub base: str
+    /// Package name -> range, or the resolved version for pnpm.
+    pub dependencies: Map<str, str>
+    /// The names it declares as a peer and nothing else. Its files may get the copy of any importer
+    /// that uses it, or the one a directory above has.
+    pub peer_only: Set<str>
+}
+
+/// A package.json of the workspace and the directory it is in.
+pub struct Manifest {
+    pub dir: str
+    pub content: str
+}
+
 pub struct LockfileData {
-    pub direct_dependencies: Set<str>
+    pub pm: PackageManager
+    pub importers: Vec<Importer>
+    /// Keys that stand for a workspace package instead of an installed one.
+    pub local_keys: Vec<str>
     pub packages: Map<str, PackageInfo>
     pub integrity_scope: Option<str>
 }
 
-pub fn LockfileData.empty() -> LockfileData {
+pub fn LockfileData.empty(pm: PackageManager) -> LockfileData {
     LockfileData {
-        direct_dependencies: Set.new(),
+        pm: pm,
+        importers: [],
+        local_keys: [],
         packages: Map.new(),
         integrity_scope: .None,
     }
@@ -61,16 +86,6 @@ pub fn lockfile_name(pm: PackageManager) -> str {
     }
 }
 
-pub fn has_lockfile_changed(changed_files: Vec<ChangedFile>, pm: PackageManager) -> bool {
-    let name: str = lockfile_name(pm)
-    let i: u64 = 0u64
-    while i < changed_files.len() {
-        if changed_files[i].file_path == name { return true }
-        i += 1u64
-    }
-    false
-}
-
 pub fn is_dependency_manifest(file_path: str, pm: Option<PackageManager>, lockfile_changed: bool) -> bool {
     if pm is .Some(p) {
         if file_path == lockfile_name(p) { return true }
@@ -94,11 +109,12 @@ priv fn parse_u64_strict(s: str) -> Option<u64> {
     .Some(val)
 }
 
-/// Read a file at `file_path` from a git revision with MAX_LOCKFILE_BYTES guard.
+/// Read the file at `file_path`, relative to `repo_path`, from a git revision with MAX_LOCKFILE_BYTES guard.
 /// Returns `.None` when the object does not exist at that revision.
 pub fn get_file_from_revision(repo_path: str, revision: str, file_path: str) -> Option<str> needs { std.sys.Process } fails { DominoError } {
     validate_git_ref(revision)?
-    let revision_path: str = "${revision}:${file_path}"
+    // Without `./` git reads the path from the root of the repository, which may be above `repo_path`
+    let revision_path: str = "${revision}:./${file_path}"
 
     // Phase 1: check size via `git cat-file -s` without materializing content.
     let size_out = run_git(repo_path, ["cat-file", "-s", revision_path.clone()])?
@@ -106,6 +122,7 @@ pub fn get_file_from_revision(repo_path: str, revision: str, file_path: str) -> 
         let stderr: str = size_out.stderr
         if stderr.contains("Not a valid object name")
             || stderr.contains("does not exist")
+            || stderr.contains("exists on disk, but not in")
             || stderr.contains("bad file")
         {
             return .None
@@ -134,7 +151,7 @@ pub fn get_file_from_revision(repo_path: str, revision: str, file_path: str) -> 
 // Lockfile Parsing
 // ---------------------------------------------------------------------------
 
-pub fn parse_lockfile(content: str, pm: PackageManager, pkg_json_contents: Vec<str>) -> LockfileData fails { DominoError } {
+pub fn parse_lockfile(content: str, pm: PackageManager, manifests: Vec<Manifest>) -> LockfileData fails { DominoError } {
     if content.len() > MAX_LOCKFILE_BYTES {
         let mb: u64 = MAX_LOCKFILE_BYTES / (1024u64 * 1024u64)
         fail DominoError { message: "Lockfile exceeds ${mb} MB size limit" }
@@ -142,23 +159,8 @@ pub fn parse_lockfile(content: str, pm: PackageManager, pkg_json_contents: Vec<s
     match pm {
         .Npm => parse_npm_lockfile(content)?
         .Pnpm => parse_pnpm_lockfile(content)?
-        .Yarn => parse_yarn_lockfile(content, pkg_json_contents)?
+        .Yarn => parse_yarn_lockfile(content, manifests)?
         .Bun => parse_bun_lockfile(content)?
-    }
-}
-
-priv fn collect_json_dep_keys(obj: std.json.Value, key_name: str, mut out: Set<str>) {
-    if obj.get_view(key_name) is .Some(dv) {
-        match dv {
-            .Object { keys, .. } => {
-                let i: u64 = 0u64
-                while i < std.buf.len(keys) {
-                    let _ = out.insert(keys[i].clone())
-                    i += 1u64
-                }
-            }
-            _ => ()
-        }
     }
 }
 
@@ -181,12 +183,117 @@ priv fn collect_json_dep_map(obj: std.json.Value, key_name: str, mut deps: Map<s
     }
 }
 
+priv fn json_text(obj: std.json.Value, name: str) -> str {
+    match obj.get_view(name) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+/// Every dependency an importer declares.
+priv fn json_dependencies(obj: std.json.Value) -> Map<str, str> {
+    let deps: Map<str, str> = Map.new()
+    collect_json_dep_map(obj, "peerDependencies", mut deps)
+    collect_json_dep_map(obj, "optionalDependencies", mut deps)
+    collect_json_dep_map(obj, "devDependencies", mut deps)
+    collect_json_dep_map(obj, "dependencies", mut deps)
+    deps
+}
+
+/// The names in `peerDependencies` that no other field of the manifest has.
+priv fn json_peer_only(obj: std.json.Value) -> Set<str> {
+    let peers: Map<str, str> = Map.new()
+    collect_json_dep_map(obj, "peerDependencies", mut peers)
+    let provided: Map<str, str> = Map.new()
+    collect_json_dep_map(obj, "optionalDependencies", mut provided)
+    collect_json_dep_map(obj, "devDependencies", mut provided)
+    collect_json_dep_map(obj, "dependencies", mut provided)
+    let out: Set<str> = Set.new()
+    let names: [str] = peers.keys_view()
+    let i: u64 = 0u64
+    while i < names.len() {
+        if !provided.contains(names[i]) {
+            let _ = out.insert(names[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Optional peers that are not followed: they only matter for type checking, and half of the
+/// packages of a workspace may name one, so each bump would affect nearly everything.
+priv fn is_types_only_package(name: str) -> bool {
+    name == "typescript" || name.starts_with("@types/")
+}
+
+/// Whether an installed npm or bun package marks its peer `name` as optional.
+priv fn is_optional_peer(obj: std.json.Value, name: str) -> bool {
+    if obj.get_view("optionalPeers") is .Some(list_val) {
+        if json_str_list(list_val) is .Some(names) {
+            if names.contains(name) { return true }
+        }
+    }
+    let .Some(meta) = obj.get_view("peerDependenciesMeta") else { return false }
+    let .Some(entry) = meta.get_view(name) else { return false }
+    let .Some(flag) = entry.get_view("optional") else { return false }
+    match flag {
+        .Bool { value } => value
+        _ => false
+    }
+}
+
+/// The dependencies of an installed npm or bun package.
+priv fn json_installed_dependencies(obj: std.json.Value) -> Map<str, str> {
+    let deps: Map<str, str> = Map.new()
+    let peers: Map<str, str> = Map.new()
+    collect_json_dep_map(obj, "peerDependencies", mut peers)
+    let names: [str] = peers.keys_view()
+    let ranges: [str] = peers.values_view()
+    let i: u64 = 0u64
+    while i < names.len() {
+        if !(is_types_only_package(names[i]) && is_optional_peer(obj, names[i])) {
+            deps.insert(names[i].clone(), ranges[i].clone())
+        }
+        i += 1u64
+    }
+    collect_json_dep_map(obj, "optionalDependencies", mut deps)
+    collect_json_dep_map(obj, "dependencies", mut deps)
+    deps
+}
+
+/// `version`, followed by `resolved` unless that is a registry tarball: a git dependency can move
+/// to another commit and keep its version, while a registry URL can change with the mirror.
+priv fn pinned_version(version: str, resolved: str) -> str {
+    let end: u64 = 0u64
+    while end < resolved.len() && resolved.byte(end) != 35u8 && resolved.byte(end) != 63u8 {
+        end += 1u64
+    }
+    let url: str = resolved[0u64..end].clone()
+    if url.is_empty() || url.ends_with(".tgz") { return version.clone() }
+    "${version} ${resolved}"
+}
+
+priv fn npm_package_info(val: std.json.Value, move dependencies: Map<str, str>) -> PackageInfo {
+    let version: str = json_text(val, "version")
+    let resolved: str = json_text(val, "resolved")
+    let integrity: Option<str> = match val.get_view("integrity") {
+        .Some(iv) => iv.as_str()
+        .None => .None
+    }
+    PackageInfo {
+        version: pinned_version(version, resolved),
+        dependencies: move dependencies,
+        integrity: move integrity,
+    }
+}
+
 priv fn parse_npm_lockfile(content: str) -> LockfileData fails { DominoError } {
     let .Some(parsed) = parse_json(content) else {
         fail DominoError { message: "npm lockfile: invalid JSON" }
     }
 
-    let direct_dependencies: Set<str> = Set.new()
+    let importers: Vec<Importer> = []
+    let local_keys: Vec<str> = []
     let packages: Map<str, PackageInfo> = Map.new()
 
     let lockfile_version: u64 = match parsed.get_view("lockfileVersion") {
@@ -200,35 +307,22 @@ priv fn parse_npm_lockfile(content: str) -> LockfileData fails { DominoError } {
                 .Object { keys, values } => {
                     let n: u64 = std.buf.len(keys)
                     packages.reserve(n)
-
-                    if pkgs_val.get_view("") is .Some(root_val) {
-                        collect_json_dep_keys(root_val, "dependencies", mut direct_dependencies)
-                        collect_json_dep_keys(root_val, "devDependencies", mut direct_dependencies)
-                        collect_json_dep_keys(root_val, "optionalDependencies", mut direct_dependencies)
-                    }
-
                     let i: u64 = 0u64
                     while i < n {
                         let key: str = keys[i].clone()
-                        if !key.is_empty() && !package_name_from_key(key).is_empty() {
-                            let val: view std.json.Value = values[i]
-                            let version: str = match val.get_view("version") {
-                                .Some(vv) => match vv.as_str() { .Some(s) => s, .None => "" }
-                                .None => ""
-                            }
-                            let deps: Map<str, str> = Map.new()
-                            collect_json_dep_map(val, "dependencies", mut deps)
-                            collect_json_dep_map(val, "devDependencies", mut deps)
-                            collect_json_dep_map(val, "optionalDependencies", mut deps)
-                            let integrity: Option<str> = match val.get_view("integrity") {
-                                .Some(iv) => iv.as_str()
-                                .None => .None
-                            }
-                            packages.insert(move key, PackageInfo {
-                                version: move version,
-                                dependencies: move deps,
-                                integrity: move integrity,
+                        let val: view std.json.Value = values[i]
+                        if !key.contains("node_modules/") {
+                            // The root (`""`) or a workspace member (`libs/a`)
+                            importers.push(Importer {
+                                dir: key.clone(),
+                                base: move key,
+                                dependencies: json_dependencies(val),
+                                peer_only: json_peer_only(val),
                             })
+                        } else if val.get_view("link").is_some() {
+                            local_keys.push(move key)
+                        } else {
+                            packages.insert(move key, npm_package_info(val, json_installed_dependencies(val)))
                         }
                         i += 1u64
                     }
@@ -237,52 +331,38 @@ priv fn parse_npm_lockfile(content: str) -> LockfileData fails { DominoError } {
             }
         }
     } else if parsed.get_view("dependencies") is .Some(deps_val) {
-        match deps_val {
-            .Object { keys, .. } => {
-                let i: u64 = 0u64
-                while i < std.buf.len(keys) {
-                    let _ = direct_dependencies.insert(keys[i].clone())
-                    i += 1u64
-                }
-            }
-            _ => ()
-        }
-        parse_npm_v1_deps(deps_val, mut packages, 0u64)
+        // Version 1 does not say which packages are direct
+        let top_level: Map<str, str> = Map.new()
+        collect_json_dep_map(parsed, "dependencies", mut top_level)
+        importers.push(Importer { dir: "", base: "", dependencies: move top_level, peer_only: Set.new() })
+        parse_npm_v1_deps(deps_val, "", mut packages, 0u64)
     }
 
     LockfileData {
-        direct_dependencies: move direct_dependencies,
+        pm: PackageManager.Npm,
+        importers: move importers,
+        local_keys: move local_keys,
         packages: move packages,
         integrity_scope: .None,
     }
 }
 
-priv fn parse_npm_v1_deps(deps_val: std.json.Value, mut packages: Map<str, PackageInfo>, depth: u64) {
+/// Adds the packages under the version 3 key each would have, such as `node_modules/a/node_modules/b`.
+priv fn parse_npm_v1_deps(deps_val: std.json.Value, prefix: str, mut packages: Map<str, PackageInfo>, depth: u64) {
     if depth > NPM_V1_MAX_DEPTH { return }
     match deps_val {
         .Object { keys, values } => {
             let n: u64 = std.buf.len(keys)
             let i: u64 = 0u64
             while i < n {
-                let name: str = keys[i].clone()
+                let key: str = "${prefix}node_modules/${keys[i]}"
+                let nested_prefix: str = "${key}/"
                 let val: view std.json.Value = values[i]
-                let version: str = match val.get_view("version") {
-                    .Some(vv) => match vv.as_str() { .Some(s) => s, .None => "" }
-                    .None => ""
-                }
-                let sub_deps: Map<str, str> = Map.new()
-                collect_json_dep_map(val, "requires", mut sub_deps)
-                let integrity: Option<str> = match val.get_view("integrity") {
-                    .Some(iv) => iv.as_str()
-                    .None => .None
-                }
-                packages.insert(move name, PackageInfo {
-                    version: move version,
-                    dependencies: move sub_deps,
-                    integrity: move integrity,
-                })
+                let required: Map<str, str> = Map.new()
+                collect_json_dep_map(val, "requires", mut required)
+                packages.insert(move key, npm_package_info(val, move required))
                 if val.get_view("dependencies") is .Some(nested) {
-                    parse_npm_v1_deps(nested, mut packages, depth + 1u64)
+                    parse_npm_v1_deps(nested, nested_prefix, mut packages, depth + 1u64)
                 }
                 i += 1u64
             }
@@ -304,16 +384,6 @@ priv fn find_last_substr(s: str, needle: str) -> Option<u64> {
         pos = idx + 1u64
     }
     last
-}
-
-priv fn find_byte_from(s: str, target: u8, start: u64) -> Option<u64> {
-    let n: u64 = s.len()
-    let i: u64 = start
-    while i < n {
-        if s.byte(i) == target { return .Some(i) }
-        i += 1u64
-    }
-    .None
 }
 
 priv fn rfind_byte(s: str, target: u8) -> Option<u64> {
@@ -377,19 +447,6 @@ pub fn yaml_scalar_str(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
     .None
 }
 
-priv fn yaml_collect_map_keys(doc: yaml.Doc, map_id: yaml.NodeId, mut out: Set<str>) {
-    let resolved: yaml.NodeId = yaml_resolve_node(doc, map_id)
-    if !(doc.kind(resolved) is .Map) { return }
-    let cur: Option<yaml.NodeId> = doc.first_child(resolved)
-    while cur is .Some(k_id) {
-        let .Some(v_id) = doc.next_child(resolved, k_id) else { break }
-        if yaml_scalar_str(doc, k_id) is .Some(name) {
-            let _ = out.insert(move name)
-        }
-        cur = doc.next_child(resolved, v_id)
-    }
-}
-
 priv fn yaml_collect_dep_map(doc: yaml.Doc, map_id: yaml.NodeId, strip_npm_prefix: bool, mut out: Map<str, str>) {
     let resolved: yaml.NodeId = yaml_resolve_node(doc, map_id)
     if !(doc.kind(resolved) is .Map) { return }
@@ -410,6 +467,148 @@ priv fn yaml_collect_dep_map(doc: yaml.Doc, map_id: yaml.NodeId, strip_npm_prefi
     }
 }
 
+/// The dependencies of a pnpm importer with their resolved versions: `name: version` up to
+/// lockfile version 5, `name: { specifier, version }` after it.
+priv fn pnpm_collect_resolved(doc: yaml.Doc, map_id: yaml.NodeId, mut out: Map<str, str>) {
+    let resolved: yaml.NodeId = yaml_resolve_node(doc, map_id)
+    if !(doc.kind(resolved) is .Map) { return }
+    let cur: Option<yaml.NodeId> = doc.first_child(resolved)
+    while cur is .Some(k_id) {
+        let .Some(v_id) = doc.next_child(resolved, k_id) else { break }
+        if yaml_scalar_str(doc, k_id) is .Some(name) {
+            let val: yaml.NodeId = yaml_resolve_node(doc, v_id)
+            let version: str = if doc.kind(val) is .Map {
+                match doc.get(val, "version") {
+                    .Some(ver_id) => yaml_scalar_str(doc, ver_id) ?? ""
+                    .None => ""
+                }
+            } else {
+                yaml_scalar_str(doc, val) ?? ""
+            }
+            out.insert(move name, move version)
+        }
+        cur = doc.next_child(resolved, v_id)
+    }
+}
+
+priv fn pnpm_importer_dependencies(doc: yaml.Doc, node: yaml.NodeId) -> Map<str, str> {
+    let deps: Map<str, str> = Map.new()
+    if doc.get(node, "optionalDependencies") is .Some(dep_id) {
+        pnpm_collect_resolved(doc, dep_id, mut deps)
+    }
+    if doc.get(node, "devDependencies") is .Some(dep_id) {
+        pnpm_collect_resolved(doc, dep_id, mut deps)
+    }
+    if doc.get(node, "dependencies") is .Some(dep_id) {
+        pnpm_collect_resolved(doc, dep_id, mut deps)
+    }
+    deps
+}
+
+/// Add the optional peers of a package that are not followed to `out`.
+priv fn yaml_collect_skipped_peers(doc: yaml.Doc, entry: yaml.NodeId, mut out: Set<str>) {
+    let .Some(meta_raw) = doc.get(entry, "peerDependenciesMeta") else { return }
+    let meta: yaml.NodeId = yaml_resolve_node(doc, meta_raw)
+    if !(doc.kind(meta) is .Map) { return }
+    let cur: Option<yaml.NodeId> = doc.first_child(meta)
+    while cur is .Some(k_id) {
+        let .Some(v_id) = doc.next_child(meta, k_id) else { break }
+        if yaml_scalar_str(doc, k_id) is .Some(name) {
+            let flags: yaml.NodeId = yaml_resolve_node(doc, v_id)
+            if is_types_only_package(name) && (doc.kind(flags) is .Map) {
+                if doc.get(flags, "optional") is .Some(flag_id) {
+                    let flag: str = yaml_scalar_str(doc, flag_id) ?? "true"
+                    if flag != "false" {
+                        let _ = out.insert(move name)
+                    }
+                }
+            }
+        }
+        cur = doc.next_child(meta, v_id)
+    }
+}
+
+/// `deps` without the names in `skipped`.
+priv fn without_names(deps: Map<str, str>, skipped: Set<str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let names: [str] = deps.keys_view()
+    let ranges: [str] = deps.values_view()
+    let i: u64 = 0u64
+    while i < names.len() {
+        if !skipped.contains(names[i]) {
+            out.insert(names[i].clone(), ranges[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Add the entries of a `packages` or `snapshots` map, merging with the ones already there.
+/// `skipped_peers` carries what `packages` says about the peers, by key, over to `snapshots`.
+priv fn pnpm_collect_packages(
+    doc: yaml.Doc,
+    map_id: yaml.NodeId,
+    mut packages: Map<str, PackageInfo>,
+    mut skipped_peers: Map<str, Set<str>>,
+) {
+    let pkgs_map: yaml.NodeId = yaml_resolve_node(doc, map_id)
+    if !(doc.kind(pkgs_map) is .Map) { return }
+    let cur: Option<yaml.NodeId> = doc.first_child(pkgs_map)
+    while cur is .Some(k_id) {
+        let .Some(v_id) = doc.next_child(pkgs_map, k_id) else { break }
+        if yaml_scalar_str(doc, k_id) is .Some(key_str) {
+            let (_, version) = parse_pnpm_package_key(key_str)
+            let deps: Map<str, str> = Map.new()
+            let integrity: Option<str> = .None
+            // A snapshot with peers: the `packages` entry is under the key without them
+            let base_key: str = match find_byte_from(key_str, 40u8, 0u64) {
+                .Some(paren) => key_str[0u64..paren].clone()
+                .None => key_str.clone()
+            }
+            if packages.get_cloned(key_str) is .Some(existing) {
+                deps = existing.dependencies
+                integrity = existing.integrity
+            } else {
+                if packages.get_cloned(base_key) is .Some(base) {
+                    integrity = base.integrity
+                }
+            }
+            let val_node: yaml.NodeId = yaml_resolve_node(doc, v_id)
+            let skipped: Set<str> = Set.new()
+            if doc.kind(val_node) is .Map {
+                yaml_collect_skipped_peers(doc, val_node, mut skipped)
+                if doc.get(val_node, "dependencies") is .Some(dep_id) {
+                    yaml_collect_dep_map(doc, dep_id, false, mut deps)
+                }
+                if doc.get(val_node, "optionalDependencies") is .Some(dep_id) {
+                    yaml_collect_dep_map(doc, dep_id, false, mut deps)
+                }
+                if doc.get(val_node, "resolution") is .Some(res_raw) {
+                    let res_node: yaml.NodeId = yaml_resolve_node(doc, res_raw)
+                    if doc.kind(res_node) is .Map {
+                        if doc.get(res_node, "integrity") is .Some(int_id) {
+                            integrity = yaml_scalar_str(doc, int_id)
+                        }
+                    }
+                }
+            }
+            if skipped.len() > 0u64 {
+                skipped_peers.insert(base_key.clone(), move skipped)
+            }
+            if skipped_peers.get_view(base_key) is .Some(names) {
+                let followed: Map<str, str> = without_names(deps, names)
+                deps = followed
+            }
+            packages.insert(move key_str, PackageInfo {
+                version: move version,
+                dependencies: move deps,
+                integrity: move integrity,
+            })
+        }
+        cur = doc.next_child(pkgs_map, v_id)
+    }
+}
+
 /// Parse pnpm lockfile (single-document v5-v9 or multi-document pnpm 10).
 priv fn parse_pnpm_lockfile(content: str) -> LockfileData fails { DominoError } {
     let doc: yaml.Doc = try { yaml.parse_all(content)? } catch {
@@ -420,15 +619,16 @@ priv fn parse_pnpm_lockfile(content: str) -> LockfileData fails { DominoError } 
         fail DominoError { message: "pnpm lockfile: empty input" }
     }
 
-    let direct_dependencies: Set<str> = Set.new()
+    let importers: Vec<Importer> = []
+    let local_keys: Vec<str> = []
     let packages: Map<str, PackageInfo> = Map.new()
+    let skipped_peers: Map<str, Set<str>> = Map.new()
 
     let d: u64 = 0u64
     while d < count {
         if doc.doc_root(d) is .Some(raw_root) {
             let root: yaml.NodeId = yaml_resolve_node(doc, raw_root)
             if doc.kind(root) is .Map {
-                // Collect direct deps from ALL importers (root + workspace packages)
                 if doc.get(root, "importers") is .Some(imp_raw) {
                     let imp_map: yaml.NodeId = yaml_resolve_node(doc, imp_raw)
                     if doc.kind(imp_map) is .Map {
@@ -437,83 +637,32 @@ priv fn parse_pnpm_lockfile(content: str) -> LockfileData fails { DominoError } 
                             let .Some(v_id) = doc.next_child(imp_map, k_id) else { break }
                             let imp_val: yaml.NodeId = yaml_resolve_node(doc, v_id)
                             if doc.kind(imp_val) is .Map {
-                                if doc.get(imp_val, "dependencies") is .Some(dep_id) {
-                                    yaml_collect_map_keys(doc, dep_id, mut direct_dependencies)
-                                }
-                                if doc.get(imp_val, "devDependencies") is .Some(dep_id) {
-                                    yaml_collect_map_keys(doc, dep_id, mut direct_dependencies)
-                                }
-                                if doc.get(imp_val, "optionalDependencies") is .Some(dep_id) {
-                                    yaml_collect_map_keys(doc, dep_id, mut direct_dependencies)
-                                }
+                                let path: str = yaml_scalar_str(doc, k_id) ?? ""
+                                let dir: str = if path == "." { "" } else { path }
+                                importers.push(Importer {
+                                    dir: move dir,
+                                    base: "",
+                                    dependencies: pnpm_importer_dependencies(doc, imp_val),
+                                    peer_only: Set.new(),
+                                })
                             }
                             cur = doc.next_child(imp_map, v_id)
                         }
                     }
+                } else {
+                    // Before version 9, a lockfile without workspaces has them at the top level
+                    let root_deps: Map<str, str> = pnpm_importer_dependencies(doc, root)
+                    if root_deps.len() > 0u64 {
+                        importers.push(Importer { dir: "", base: "", dependencies: move root_deps, peer_only: Set.new() })
+                    }
                 }
 
-                // Collect packages (later documents overlay/merge earlier documents)
                 if doc.get(root, "packages") is .Some(pkgs_raw) {
-                    let pkgs_map: yaml.NodeId = yaml_resolve_node(doc, pkgs_raw)
-                    if doc.kind(pkgs_map) is .Map {
-                        let cur: Option<yaml.NodeId> = doc.first_child(pkgs_map)
-                        while cur is .Some(k_id) {
-                            let .Some(v_id) = doc.next_child(pkgs_map, k_id) else { break }
-                            if yaml_scalar_str(doc, k_id) is .Some(key_str) {
-                                let (pkg_name, version) = parse_pnpm_package_key(key_str)
-                                if !pkg_name.is_empty() {
-                                    let val_node: yaml.NodeId = yaml_resolve_node(doc, v_id)
-                                    let deps: Map<str, str> = Map.new()
-                                    let integrity: Option<str> = .None
-                                    if doc.kind(val_node) is .Map {
-                                        if doc.get(val_node, "dependencies") is .Some(dep_id) {
-                                            yaml_collect_dep_map(doc, dep_id, false, mut deps)
-                                        }
-                                        if doc.get(val_node, "optionalDependencies") is .Some(dep_id) {
-                                            yaml_collect_dep_map(doc, dep_id, false, mut deps)
-                                        }
-                                        if doc.get(val_node, "resolution") is .Some(res_raw) {
-                                            let res_node: yaml.NodeId = yaml_resolve_node(doc, res_raw)
-                                            if doc.kind(res_node) is .Map {
-                                                if doc.get(res_node, "integrity") is .Some(int_id) {
-                                                    integrity = yaml_scalar_str(doc, int_id)
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // Merge into existing entry if an earlier YAML document already defined this key
-                                    if packages.get_cloned(key_str) is .Some(existing) {
-                                        let merged_deps: Map<str, str> = existing.dependencies
-                                        let dk: [str] = deps.keys_view()
-                                        let dv: [str] = deps.values_view()
-                                        let di: u64 = 0u64
-                                        while di < dk.len() {
-                                            merged_deps.insert(dk[di].clone(), dv[di].clone())
-                                            di += 1u64
-                                        }
-                                        let merged_ver: str = if !version.is_empty() { version } else { existing.version }
-                                        let merged_int: Option<str> = match integrity {
-                                            .Some(h) => .Some(move h)
-                                            .None => existing.integrity
-                                        }
-                                        packages.insert(move key_str, PackageInfo {
-                                            version: move merged_ver,
-                                            dependencies: move merged_deps,
-                                            integrity: move merged_int,
-                                        })
-                                    } else {
-                                        packages.insert(move key_str, PackageInfo {
-                                            version: move version,
-                                            dependencies: move deps,
-                                            integrity: move integrity,
-                                        })
-                                    }
-                                }
-                            }
-                            cur = doc.next_child(pkgs_map, v_id)
-                        }
-                    }
+                    pnpm_collect_packages(doc, pkgs_raw, mut packages, mut skipped_peers)
+                }
+                // Version 9 keeps the dependencies here
+                if doc.get(root, "snapshots") is .Some(snap_raw) {
+                    pnpm_collect_packages(doc, snap_raw, mut packages, mut skipped_peers)
                 }
             }
         }
@@ -521,58 +670,73 @@ priv fn parse_pnpm_lockfile(content: str) -> LockfileData fails { DominoError } 
     }
 
     LockfileData {
-        direct_dependencies: move direct_dependencies,
+        pm: PackageManager.Pnpm,
+        importers: move importers,
+        local_keys: move local_keys,
         packages: move packages,
         integrity_scope: .None,
     }
 }
 
+/// Name and version of a pnpm key: `/a/1.0.0_peers` (v5), `/a@1.0.0(peers)` (v6) or
+/// `a@1.0.0(peers)` (v9). The version keeps a patch hash, which stands for changed content; peers
+/// are compared through the dependencies.
 pub fn parse_pnpm_package_key(key: str) -> (str, str) {
-    let k0: str = if key.starts_with("/") { key[1u64..key.len()].clone() } else { key.clone() }
-    // Strip pnpm v6+ parenthesized peer-dep suffix: "foo@1.0.0(bar@2.0.0)" -> "foo@1.0.0"
-    let k1: str = match find_byte_from(k0, 40u8, 0u64) {
-        .Some(p) => k0[0u64..p].clone()
-        .None => k0
+    let rooted: bool = key.starts_with("/")
+    let whole: str = if rooted { key[1u64..key.len()].clone() } else { key.clone() }
+    let bare: str = match find_byte_from(whole, 40u8, 0u64) {
+        .Some(paren) => whole[0u64..paren].clone()
+        .None => whole.clone()
     }
-    let search_start: u64 = if k1.starts_with("@") { 1u64 } else { 0u64 }
-    if search_start < k1.len() {
-        if find_byte_from(k1, 64u8, search_start) is .Some(at_pos) {
-            if at_pos == 0u64 {
-                return (k1, "")
-            }
-            let name: str = k1[0u64..at_pos].clone()
-            let ver_raw: str = k1[at_pos + 1u64..k1.len()].clone()
-            // Strip pnpm v5 underscore peer-dep suffix: "1.0.0_react@16.0.0" -> "1.0.0"
-            let ver: str = match find_byte_from(ver_raw, 95u8, 0u64) {
-                .Some(u) => ver_raw[0u64..u].clone()
-                .None => ver_raw
-            }
-            return (move name, move ver)
+    let patch: str = ""
+    let suffix: str = whole[bare.len()..whole.len()].clone()
+    if suffix.starts_with("(patch_hash=") {
+        if find_byte_from(suffix, 41u8, 0u64) is .Some(close) {
+            patch = suffix[0u64..close + 1u64].clone()
         }
     }
-    (k1, "")
-}
 
-priv fn extract_direct_deps_into(pkg_json: str, mut out: Set<str>) {
-    if parse_json(pkg_json) is .Some(parsed) {
-        collect_json_dep_keys(parsed, "dependencies", mut out)
-        collect_json_dep_keys(parsed, "devDependencies", mut out)
-        collect_json_dep_keys(parsed, "optionalDependencies", mut out)
+    let scoped: bool = bare.starts_with("@")
+    let at_from: u64 = if scoped { 1u64 } else { 0u64 }
+    let at_pos: u64 = find_byte_from(bare, 64u8, at_from) ?? bare.len()
+    if rooted {
+        let scope_end: u64 = find_byte_from(bare, 47u8, 0u64) ?? 0u64
+        let name_from: u64 = if scoped { scope_end + 1u64 } else { 0u64 }
+        if find_byte_from(bare, 47u8, name_from) is .Some(slash) {
+            if slash < at_pos {
+                return (bare[0u64..slash].clone(), bare[slash + 1u64..bare.len()].clone())
+            }
+        }
     }
+    if at_pos == bare.len() { return (bare, patch) }
+    let name: str = bare[0u64..at_pos].clone()
+    let version: str = bare[at_pos + 1u64..bare.len()].clone()
+    (move name, "${version}${patch}")
 }
 
-priv fn parse_yarn_lockfile(content: str, pkg_json_contents: Vec<str>) -> LockfileData fails { DominoError } {
-    let direct_dependencies: Set<str> = Set.new()
+priv fn parse_yarn_lockfile(content: str, manifests: Vec<Manifest>) -> LockfileData fails { DominoError } {
+    // yarn.lock does not say which packages are direct
+    let importers: Vec<Importer> = []
+    let local_keys: Vec<str> = []
     let i: u64 = 0u64
-    while i < pkg_json_contents.len() {
-        extract_direct_deps_into(pkg_json_contents[i], mut direct_dependencies)
+    while i < manifests.len() {
+        if parse_json(manifests[i].content) is .Some(parsed) {
+            importers.push(Importer {
+                dir: manifests[i].dir.clone(),
+                base: "",
+                dependencies: json_dependencies(parsed),
+                peer_only: json_peer_only(parsed),
+            })
+        }
         i += 1u64
     }
 
     if content.contains("__metadata:") {
-        let (packages, scope) = parse_yarn_berry_packages(content)?
+        let (packages, scope) = parse_yarn_berry_packages(content, mut local_keys)?
         return LockfileData {
-            direct_dependencies: move direct_dependencies,
+            pm: PackageManager.Yarn,
+            importers: move importers,
+            local_keys: move local_keys,
             packages: move packages,
             integrity_scope: move scope,
         }
@@ -580,35 +744,22 @@ priv fn parse_yarn_lockfile(content: str, pkg_json_contents: Vec<str>) -> Lockfi
 
     let packages = parse_yarn_classic_packages(content)
     LockfileData {
-        direct_dependencies: move direct_dependencies,
+        pm: PackageManager.Yarn,
+        importers: move importers,
+        local_keys: move local_keys,
         packages: move packages,
         integrity_scope: .None,
     }
 }
 
-priv fn extract_yarn_berry_name(key: str) -> str {
-    let first0: str = match find_byte_from(key, 44u8, 0u64) {
-        .Some(c) => key[0u64..c].clone()
-        .None => key.clone()
-    }
-    let first: str = first0.trim()
-    let protocols: Vec<str> = ["@npm:", "@workspace:", "@patch:", "@file:", "@link:", "@portal:"]
-    let p: u64 = 0u64
-    while p < protocols.len() {
-        if find_last_substr(first, protocols[p]) is .Some(pos) {
-            return first[0u64..pos].clone()
-        }
-        p += 1u64
-    }
-    if rfind_byte(first, 64u8) is .Some(at_pos) {
-        if at_pos > 0u64 {
-            return first[0u64..at_pos].clone()
-        }
-    }
-    first
+/// The part of a berry `resolution` that pins the content when the version does not: a git commit
+/// or the hash of a patch. Yarn's own patches change with yarn, not with the package.
+priv fn yarn_berry_source(resolution: str) -> str {
+    let registry: bool = resolution.contains("@npm:") && !resolution.contains("@patch:")
+    if registry || resolution.contains("builtin<") { "" } else { resolution.clone() }
 }
 
-priv fn parse_yarn_berry_packages(content: str) -> (Map<str, PackageInfo>, Option<str>) fails { DominoError } {
+priv fn parse_yarn_berry_packages(content: str, mut local_keys: Vec<str>) -> (Map<str, PackageInfo>, Option<str>) fails { DominoError } {
     let doc: yaml.Doc = try { yaml.parse(content)? } catch {
         yaml.Error { .. } => fail DominoError { message: "yarn berry lockfile: invalid YAML" }
     }
@@ -631,29 +782,43 @@ priv fn parse_yarn_berry_packages(content: str) -> (Map<str, PackageInfo>, Optio
     while cur is .Some(k_id) {
         let .Some(v_id) = doc.next_child(root, k_id) else { break }
         if yaml_scalar_str(doc, k_id) is .Some(key_str) {
-            if key_str != "__metadata" && key_str.contains("@") && !extract_yarn_berry_name(key_str).is_empty() {
+            if key_str.contains("@workspace:") {
+                local_keys.push(move key_str)
+            } else if key_str != "__metadata" && key_str.contains("@") {
                 let entry: yaml.NodeId = yaml_resolve_node(doc, v_id)
                 if doc.kind(entry) is .Map {
                     let version_str: str = match doc.get(entry, "version") {
                         .Some(vid) => yaml_scalar_str(doc, vid) ?? ""
                         .None => ""
                     }
+                    let resolution: str = match doc.get(entry, "resolution") {
+                        .Some(rid) => yaml_scalar_str(doc, rid) ?? ""
+                        .None => ""
+                    }
+                    let source: str = yarn_berry_source(resolution)
                     let deps: Map<str, str> = Map.new()
-                    if doc.get(entry, "dependencies") is .Some(did) {
-                        yaml_collect_dep_map(doc, did, true, mut deps)
+                    if doc.get(entry, "peerDependencies") is .Some(did) {
+                        let peers: Map<str, str> = Map.new()
+                        yaml_collect_dep_map(doc, did, true, mut peers)
+                        let skipped: Set<str> = Set.new()
+                        yaml_collect_skipped_peers(doc, entry, mut skipped)
+                        deps = without_names(peers, skipped)
                     }
                     if doc.get(entry, "optionalDependencies") is .Some(did) {
                         yaml_collect_dep_map(doc, did, true, mut deps)
                     }
-                    if doc.get(entry, "peerDependencies") is .Some(did) {
+                    if doc.get(entry, "dependencies") is .Some(did) {
                         yaml_collect_dep_map(doc, did, true, mut deps)
                     }
-                    let integrity: Option<str> = match doc.get(entry, "checksum") {
-                        .Some(cid) => yaml_scalar_str(doc, cid)
-                        .None => .None
+                    // Yarn's own patches change with yarn, not with the package
+                    let integrity: Option<str> = .None
+                    if !resolution.contains("builtin<") {
+                        if doc.get(entry, "checksum") is .Some(cid) {
+                            integrity = yaml_scalar_str(doc, cid)
+                        }
                     }
                     packages.insert(move key_str, PackageInfo {
-                        version: move version_str,
+                        version: pinned_version(version_str, source),
                         dependencies: move deps,
                         integrity: move integrity,
                     })
@@ -666,67 +831,11 @@ priv fn parse_yarn_berry_packages(content: str) -> (Map<str, PackageInfo>, Optio
     (move packages, move cache_key)
 }
 
-priv fn is_ascii_ws(b: u8) -> bool {
-    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
-}
-
-/// Match Yarn Classic entry header grammar:
-/// `^("?@?[^@"\s]+@[^":\s]+"?(?:,\s*"?@?[^@"\s]+@[^":\s]+"?)*):`
-/// Returns the captured group 1 (everything before `:`).
+/// The selectors of an entry header, `a@^1, "b@>=1 <2":`, without the final colon.
 priv fn parse_yarn_classic_header(line: str) -> Option<str> {
-    let n: u64 = line.len()
-    let pos: u64 = 0u64
-    let items: u64 = 0u64
-
-    loop {
-        if items > 0u64 {
-            if pos >= n || line.byte(pos) != 44u8 { break }
-            pos += 1u64
-            while pos < n && is_ascii_ws(line.byte(pos)) {
-                pos += 1u64
-            }
-        }
-
-        // Optional leading `"`
-        let quoted: bool = false
-        if pos < n && line.byte(pos) == 34u8 {
-            quoted = true
-            pos += 1u64
-        }
-        // Optional leading `@` (scoped package)
-        if pos < n && line.byte(pos) == 64u8 { pos += 1u64 }
-
-        // [^@"\s]+
-        let name_start: u64 = pos
-        while pos < n {
-            let c: u8 = line.byte(pos)
-            if c == 64u8 || c == 34u8 || is_ascii_ws(c) { break }
-            pos += 1u64
-        }
-        if pos == name_start { return .None }
-
-        // Literal `@`
-        if pos >= n || line.byte(pos) != 64u8 { return .None }
-        pos += 1u64
-
-        // [^":\s]+ (and stop at `,` when unquoted so multi-selector headers like `a@^1, b@^2:` parse)
-        let ver_start: u64 = pos
-        while pos < n {
-            let c: u8 = line.byte(pos)
-            if c == 34u8 || c == 58u8 || is_ascii_ws(c) || (!quoted && c == 44u8) { break }
-            pos += 1u64
-        }
-        if pos == ver_start { return .None }
-
-        // Optional trailing `"`
-        if pos < n && line.byte(pos) == 34u8 { pos += 1u64 }
-
-        items += 1u64
-        if pos < n && line.byte(pos) == 58u8 {
-            return .Some(line[0u64..pos].clone())
-        }
-    }
-    .None
+    let header: str = line.trim()
+    if !header.ends_with(":") || !header.contains("@") { return .None }
+    .Some(header[0u64..header.len() - 1u64].clone())
 }
 
 priv fn parse_yarn_classic_dep_line(line: str) -> Option<(str, str)> {
@@ -798,8 +907,16 @@ priv fn parse_yarn_classic_packages(content: str) -> Map<str, PackageInfo> {
             continue
         }
 
-        if trimmed.starts_with("version ") {
+        if !in_dependencies && trimmed.starts_with("version ") {
             current_version = trim_quotes(trimmed[8u64..trimmed.len()].clone())
+            i += 1u64
+            continue
+        }
+
+        if !in_dependencies && trimmed.starts_with("resolved ") {
+            let resolved: str = trim_quotes(trimmed[9u64..trimmed.len()].clone())
+            let pinned: str = pinned_version(current_version, resolved)
+            current_version = pinned
             i += 1u64
             continue
         }
@@ -843,18 +960,24 @@ priv fn parse_bun_lockfile(content: str) -> LockfileData fails { DominoError } {
         fail DominoError { message: "bun lockfile: invalid JSONC" }
     }
 
-    let direct_dependencies: Set<str> = Set.new()
+    let importers: Vec<Importer> = []
+    let local_keys: Vec<str> = []
     let packages: Map<str, PackageInfo> = Map.new()
 
     if parsed.get_view("workspaces") is .Some(ws_val) {
         match ws_val {
-            .Object { values, .. } => {
+            .Object { keys, values } => {
                 let i: u64 = 0u64
-                while i < std.buf.len(values) {
+                while i < std.buf.len(keys) {
                     let entry: view std.json.Value = values[i]
-                    collect_json_dep_keys(entry, "dependencies", mut direct_dependencies)
-                    collect_json_dep_keys(entry, "devDependencies", mut direct_dependencies)
-                    collect_json_dep_keys(entry, "optionalDependencies", mut direct_dependencies)
+                    // Packages nested for a member are keyed by its name; the root has none
+                    let base: str = if keys[i].is_empty() { "" } else { json_text(entry, "name") }
+                    importers.push(Importer {
+                        dir: keys[i].clone(),
+                        base: move base,
+                        dependencies: json_dependencies(entry),
+                        peer_only: json_peer_only(entry),
+                    })
                     i += 1u64
                 }
             }
@@ -883,14 +1006,8 @@ priv fn parse_bun_lockfile(content: str) -> LockfileData fails { DominoError } {
                             let j: u64 = 1u64
                             while j < m {
                                 match items[j] {
-                                    .Object { keys: dk, values: dv } => {
-                                        let di: u64 = 0u64
-                                        while di < std.buf.len(dk) {
-                                            if dv[di].as_str() is .Some(v) {
-                                                deps.insert(dk[di].clone(), move v)
-                                            }
-                                            di += 1u64
-                                        }
+                                    .Object { .. } => {
+                                        deps = json_installed_dependencies(items[j])
                                     }
                                     .Str { value } => {
                                         if integrity.is_none() && is_sri_hash(value) {
@@ -901,11 +1018,15 @@ priv fn parse_bun_lockfile(content: str) -> LockfileData fails { DominoError } {
                                 }
                                 j += 1u64
                             }
-                            packages.insert(move key, PackageInfo {
-                                version: move version,
-                                dependencies: move deps,
-                                integrity: move integrity,
-                            })
+                            if version.contains("@workspace:") {
+                                local_keys.push(move key)
+                            } else {
+                                packages.insert(move key, PackageInfo {
+                                    version: move version,
+                                    dependencies: move deps,
+                                    integrity: move integrity,
+                                })
+                            }
                         }
                         _ => ()
                     }
@@ -917,73 +1038,270 @@ priv fn parse_bun_lockfile(content: str) -> LockfileData fails { DominoError } {
     }
 
     LockfileData {
-        direct_dependencies: move direct_dependencies,
+        pm: PackageManager.Bun,
+        importers: move importers,
+        local_keys: move local_keys,
         packages: move packages,
         integrity_scope: .None,
     }
 }
 
 // ---------------------------------------------------------------------------
-// Reverse Dependency Graph
+// Dependency Graph
 // ---------------------------------------------------------------------------
 
-pub fn build_reverse_dep_graph(data: LockfileData) -> Map<str, Set<str>> {
-    let reverse: Map<str, Set<str>> = Map.with_capacity(data.packages.len())
-    let ks: [str] = data.packages.keys_view()
-    let vs: [PackageInfo] = data.packages.values_view()
-    let i: u64 = 0u64
-    while i < ks.len() {
-        let parent_name: str = package_name_from_key(ks[i])
-        let dep_keys: [str] = vs[i].dependencies.keys_view()
-        let j: u64 = 0u64
-        while j < dep_keys.len() {
-            let dep: str = dep_keys[j].clone()
-            let idx: u64 = reverse.ensure(move dep, Set.new())
-            let vals: [Set<str>] = reverse.values_view_mut()
-            let _ = vals[idx].insert(parent_name.clone())
-            j += 1u64
-        }
-        i += 1u64
-    }
-    reverse
+/// Stands for a workspace package where a package number is expected.
+priv const LOCAL_PACKAGE: u64 = 18446744073709551615u64
+
+/// Stands for a dependency that is declared but not installed.
+priv const NOT_INSTALLED: u64 = 18446744073709551614u64
+
+/// A dependency declared by an importer.
+priv struct DirectEdge {
+    /// Of the importer.
+    pub dir: str
+    pub name: str
+    /// Whether the lockfile says which package it is; otherwise `targets` are all candidates.
+    pub is_exact: bool
+    pub targets: Vec<u64>
 }
 
-pub fn resolve_to_direct_deps(
-    changed_packages: Set<str>,
-    reverse_graph: Map<str, Set<str>>,
-    direct_deps: Set<str>,
-) -> Set<str> {
-    let result: Set<str> = Set.new()
-    let items: [str] = changed_packages.items_view()
-    let i: u64 = 0u64
-    while i < items.len() {
-        let pkg: str = items[i].clone()
-        if direct_deps.contains(pkg) {
-            let _ = result.insert(move pkg)
-        } else {
-            let queue: Vec<str> = [pkg.clone()]
-            let visited: Set<str> = Set.new()
-            let _ = visited.insert(move pkg)
-            while !queue.is_empty() {
-                let current: str = try { queue.pop()? } catch { NotFound { .. } => break }
-                if reverse_graph.get_view(current) is .Some(parents) {
-                    let pitems: [str] = parents.items_view()
-                    let j: u64 = 0u64
-                    while j < pitems.len() {
-                        let parent: str = pitems[j].clone()
-                        if direct_deps.contains(parent) {
-                            let _ = result.insert(move parent)
-                        } else if visited.insert(parent.clone()) {
-                            queue.push(move parent)
-                        }
-                        j += 1u64
-                    }
-                }
+/// What a dependency of an importer resolves to.
+priv struct DirectTarget {
+    pub node: u64
+    /// The `link:` range for a package outside `node_modules`, empty for all others.
+    pub link: str
+}
+
+/// The installed packages of a lockfile, numbered in file order, with their dependencies resolved.
+priv struct LockGraph {
+    /// Name and version.
+    pub ids: Vec<str>
+    /// The id with the ids of the resolved dependencies.
+    pub shapes: Vec<str>
+    /// Per package: name of a dependency -> the package it resolves to.
+    pub resolved: Vec<Map<str, u64>>
+    pub dependents: Map<u64, Vec<u64>>
+    pub direct: Vec<DirectEdge>
+    /// `"${importer dir}\x00${name}"` -> what it resolves to, where the lockfile says so.
+    pub direct_targets: Map<str, DirectTarget>
+}
+
+/// The bun key one package further out, empty at the top: `a/@s/b` -> `a`.
+priv fn bun_parent_key(key: str) -> str {
+    let .Some(slash) = rfind_byte(key, 47u8) else { return "" }
+    let head: str = key[0u64..slash].clone()
+    let outer: Option<u64> = rfind_byte(head, 47u8)
+    let last_from: u64 = if outer is .Some(before) { before + 1u64 } else { 0u64 }
+    let last: str = head[last_from..head.len()].clone()
+    if !last.starts_with("@") { return head }
+    if last_from == 0u64 { return "" }
+    head[0u64..last_from - 1u64].clone()
+}
+
+/// What a lockfile key is found under, with the name of the package: the key itself, or for yarn
+/// each `name@range` selector in it.
+priv fn package_lookups(pm: PackageManager, key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match pm {
+        .Npm => {
+            out.push((key.clone(), package_name_from_key(key)))
+        }
+        .Pnpm => {
+            let (name, _) = parse_pnpm_package_key(key)
+            out.push((key.clone(), move name))
+        }
+        .Bun => {
+            let parent: str = bun_parent_key(key)
+            let start: u64 = if parent.is_empty() { 0u64 } else { parent.len() + 1u64 }
+            out.push((key.clone(), key[start..key.len()].clone()))
+        }
+        .Yarn => {
+            let parts: Vec<str> = key.split(",")
+            let i: u64 = 0u64
+            while i < parts.len() {
+                let part: str = parts[i].trim()
+                let selector: str = trim_quotes(part)
+                let name: str = package_name_from_key(selector)
+                out.push((move selector, move name))
+                i += 1u64
             }
         }
+    }
+    out
+}
+
+/// Node's lookup: `node_modules` of `base`, then of every package or directory around it.
+priv fn resolve_npm(by_key: Map<str, u64>, base: str, name: str) -> Option<u64> {
+    let dir: str = base.clone()
+    while !dir.is_empty() {
+        let key: str = "${dir}/node_modules/${name}"
+        if by_key.get_cloned(key) is .Some(node) { return .Some(node) }
+        let outer: str = match find_last_substr(dir, "node_modules/") {
+            .Some(pos) => {
+                if pos == 0u64 { "" } else { dir[0u64..pos - 1u64].clone() }
+            }
+            .None => path_parent(dir) ?? ""
+        }
+        dir = outer
+    }
+    let top: str = "node_modules/${name}"
+    by_key.get_cloned(top)
+}
+
+priv fn resolve_bun(by_key: Map<str, u64>, base: str, name: str) -> Option<u64> {
+    let path: str = base.clone()
+    while !path.is_empty() {
+        let key: str = "${path}/${name}"
+        if by_key.get_cloned(key) is .Some(node) { return .Some(node) }
+        let outer: str = bun_parent_key(path)
+        path = outer
+    }
+    by_key.get_cloned(name)
+}
+
+/// The package that `name` at `range` stands for when required from `base`, or `LOCAL_PACKAGE`.
+priv fn resolve_dependency(pm: PackageManager, by_key: Map<str, u64>, base: str, name: str, range: str) -> Option<u64> {
+    if range.starts_with("link:") { return .Some(LOCAL_PACKAGE) }
+    let candidates: Vec<str> = match pm {
+        .Npm => return resolve_npm(by_key, base, name)
+        .Bun => return resolve_bun(by_key, base, name)
+        .Yarn => ["${name}@${range}", "${name}@npm:${range}"]
+        // The last form is an alias or a dependency from outside the registry
+        .Pnpm => ["${name}@${range}", "/${name}@${range}", "/${name}/${range}", range.clone()]
+    }
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        if by_key.get_cloned(candidates[i]) is .Some(node) { return .Some(node) }
         i += 1u64
     }
-    result
+    .None
+}
+
+/// Every version of `name`, for a range the lockfile does not list (a peer, a yarn resolution).
+/// npm is exact: what is not found is not installed.
+priv fn all_versions(pm: PackageManager, by_name: Map<str, Vec<u64>>, name: str, range: str) -> Vec<u64> {
+    if pm == PackageManager.Npm || range.starts_with("workspace:") { return [] }
+    by_name.get_cloned(name) ?? []
+}
+
+priv fn build_lock_graph(data: LockfileData) -> LockGraph {
+    let pm: PackageManager = data.pm
+    let ks: [str] = data.packages.keys_view()
+    let vs: [PackageInfo] = data.packages.values_view()
+    let n: u64 = ks.len()
+
+    let ids: Vec<str> = Vec.with_capacity(n)
+    let by_key: Map<str, u64> = Map.with_capacity(n)
+    let by_name: Map<str, Vec<u64>> = Map.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let lookups: Vec<(str, str)> = package_lookups(pm, ks[i])
+        let id_name: str = ""
+        let j: u64 = 0u64
+        while j < lookups.len() {
+            let name: str = lookups[j].1.clone()
+            by_key.insert(lookups[j].0.clone(), i)
+            if name != id_name {
+                by_name.push_entry(name.clone(), i)
+            }
+            if j == 0u64 { id_name = name }
+            j += 1u64
+        }
+        ids.push("${id_name}@${vs[i].version}")
+        i += 1u64
+    }
+    let l: u64 = 0u64
+    while l < data.local_keys.len() {
+        let lookups: Vec<(str, str)> = package_lookups(pm, data.local_keys[l])
+        let j: u64 = 0u64
+        while j < lookups.len() {
+            by_key.insert(lookups[j].0.clone(), LOCAL_PACKAGE)
+            j += 1u64
+        }
+        l += 1u64
+    }
+
+    let shapes: Vec<str> = Vec.with_capacity(n)
+    let resolved: Vec<Map<str, u64>> = Vec.with_capacity(n)
+    let dependents: Map<u64, Vec<u64>> = Map.with_capacity(n)
+    let p: u64 = 0u64
+    while p < n {
+        let shape: str = ids[p].clone()
+        let targets_by_name: Map<str, u64> = Map.new()
+        let dep_names: [str] = vs[p].dependencies.keys_view()
+        let dep_ranges: [str] = vs[p].dependencies.values_view()
+        let d: u64 = 0u64
+        while d < dep_names.len() {
+            if resolve_dependency(pm, by_key, ks[p], dep_names[d], dep_ranges[d]) is .Some(target) {
+                targets_by_name.insert(dep_names[d].clone(), target)
+                if target == LOCAL_PACKAGE {
+                    shape.push("\n${dep_names[d]}=")
+                } else {
+                    shape.push("\n${dep_names[d]}=${ids[target]}")
+                    dependents.push_entry(target, p)
+                }
+            } else {
+                let targets: Vec<u64> = all_versions(pm, by_name, dep_names[d], dep_ranges[d])
+                let t: u64 = 0u64
+                while t < targets.len() {
+                    dependents.push_entry(targets[t], p)
+                    t += 1u64
+                }
+            }
+            d += 1u64
+        }
+        shapes.push(move shape)
+        resolved.push(move targets_by_name)
+        p += 1u64
+    }
+
+    let direct: Vec<DirectEdge> = []
+    let direct_targets: Map<str, DirectTarget> = Map.new()
+    let m: u64 = 0u64
+    while m < data.importers.len() {
+        let base: str = data.importers[m].base.clone()
+        let dir: str = data.importers[m].dir.clone()
+        let dep_names: [str] = data.importers[m].dependencies.keys_view()
+        let dep_ranges: [str] = data.importers[m].dependencies.values_view()
+        let d: u64 = 0u64
+        while d < dep_names.len() {
+            let name: str = dep_names[d].clone()
+            let range: str = dep_ranges[d].clone()
+            let targets: Vec<u64> = []
+            let node: u64 = resolve_dependency(pm, by_key, base, name, range) ?? NOT_INSTALLED
+            if node == NOT_INSTALLED {
+                targets = all_versions(pm, by_name, name, range)
+            } else if node != LOCAL_PACKAGE {
+                targets.push(node)
+            }
+            // With only a guess at the version there is nothing to compare
+            if node != NOT_INSTALLED || targets.is_empty() {
+                let link: str = if range.starts_with("link:") { range } else { "" }
+                direct_targets.insert("${dir}\x00${name}", DirectTarget {
+                    node: node,
+                    link: move link,
+                })
+            }
+            direct.push(DirectEdge {
+                dir: dir.clone(),
+                name: move name,
+                is_exact: node != NOT_INSTALLED,
+                targets: move targets,
+            })
+            d += 1u64
+        }
+        m += 1u64
+    }
+
+    LockGraph {
+        ids: move ids,
+        shapes: move shapes,
+        resolved: move resolved,
+        dependents: move dependents,
+        direct: move direct,
+        direct_targets: move direct_targets,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1005,56 +1323,372 @@ priv fn hash_algorithm(hash: str) -> Option<str> {
     }
 }
 
-priv fn package_changed(previous: PackageInfo, current: PackageInfo, compare_integrity: bool) -> bool {
-    if previous.version != current.version { return true }
-    if !compare_integrity { return false }
-    if previous.integrity is .Some(before) {
-        if current.integrity is .Some(after) {
-            return hash_algorithm(before) == hash_algorithm(after) && before != after
+/// Both hashes are known, comparable and different.
+priv fn integrity_changed(before: Option<str>, after: Option<str>) -> bool {
+    if before is .Some(b) {
+        if after is .Some(a) {
+            return hash_algorithm(b) == hash_algorithm(a) && b != a
         }
     }
     false
 }
 
-pub fn diff_lockfile_packages(current: Map<str, PackageInfo>, previous: Map<str, PackageInfo>) -> Set<str> {
-    diff_packages(current, previous, true)
+/// Whether none of `copies`, the packages of the same name and version in the other lockfile, has the
+/// content of `info` although a checksum of one can be compared. Copies can differ in their checksum.
+priv fn content_changed(info: PackageInfo, copies: Vec<u64>, other_infos: [PackageInfo]) -> bool {
+    let differs: bool = false
+    let i: u64 = 0u64
+    while i < copies.len() {
+        let twin: view PackageInfo = other_infos[copies[i]]
+        if twin.integrity.is_some() && twin.integrity == info.integrity { return false }
+        if integrity_changed(twin.integrity, info.integrity) { differs = true }
+        i += 1u64
+    }
+    differs
 }
 
-priv fn diff_packages(current: Map<str, PackageInfo>, previous: Map<str, PackageInfo>, compare_integrity: bool) -> Set<str> {
-    let changed: Set<str> = Set.new()
-    let cks: [str] = current.keys_view()
-    let cvs: [PackageInfo] = current.values_view()
+/// Empty `queue`, adding everything that depends on its members to `reached`.
+priv fn reach_dependents(dependents: Map<u64, Vec<u64>>, mut queue: Vec<u64>, mut reached: Set<u64>) {
+    while !queue.is_empty() {
+        let node: u64 = try { queue.pop()? } catch { NotFound { .. } => break }
+        if dependents.get_view(node) is .Some(users) {
+            let u: u64 = 0u64
+            while u < users.len() {
+                if reached.insert(users[u]) {
+                    queue.push(users[u])
+                }
+                u += 1u64
+            }
+        }
+    }
+}
+
+/// Find the direct dependencies of `data` that reach a package `other` does not have in the same
+/// form. Packages are compared by content, so one that only moved within the lockfile is unchanged.
+/// They go to `moved` under their importer and to `repointed`, or to `names` when their version is a
+/// guess.
+priv fn collect_affected_direct(
+    data: LockfileData,
+    graph: LockGraph,
+    other: LockfileData,
+    other_graph: LockGraph,
+    mut names: Set<str>,
+    mut moved: Map<str, Set<str>>,
+    mut repointed: Set<str>,
+) {
+    let compare_integrity: bool = data.integrity_scope == other.integrity_scope
+    let other_infos: [PackageInfo] = other.packages.values_view()
+    let other_shapes: Set<str> = Set.with_capacity(other_graph.shapes.len())
+    let other_by_id: Map<str, Vec<u64>> = Map.with_capacity(other_graph.ids.len())
+    // By the whole key, so without the workspace packages, which have no number
+    let other_keys: [str] = other.packages.keys_view()
+    let other_by_key: Map<str, u64> = Map.with_capacity(other_keys.len())
+    let o: u64 = 0u64
+    while o < other_graph.ids.len() {
+        let _ = other_shapes.insert(other_graph.shapes[o].clone())
+        other_by_id.push_entry(other_graph.ids[o].clone(), o)
+        other_by_key.insert(other_keys[o].clone(), o)
+        o += 1u64
+    }
+
+    let keys: [str] = data.packages.keys_view()
+    let infos: [PackageInfo] = data.packages.values_view()
+    let reached: Set<u64> = Set.new()
+    let queue: Vec<u64> = []
     let i: u64 = 0u64
-    while i < cks.len() {
-        let key: str = cks[i]
-        match previous.get_view(key) {
-            .Some(prev_info) => {
-                if package_changed(prev_info, cvs[i], compare_integrity) {
-                    let _ = changed.insert(package_name_from_key(key))
+    while i < keys.len() {
+        let changed: bool = !other_shapes.contains(graph.shapes[i])
+        if !changed {
+            let is_compared: bool = false
+            if other_by_key.get_cloned(keys[i]) is .Some(same_key) {
+                if other_graph.ids[same_key] == graph.ids[i] {
+                    // Two copies of one version can swap their dependencies
+                    changed = other_graph.shapes[same_key] != graph.shapes[i]
+                        || (compare_integrity && integrity_changed(other_infos[same_key].integrity, infos[i].integrity))
+                    is_compared = true
                 }
             }
-            .None => {
-                let _ = changed.insert(package_name_from_key(key))
+            if !is_compared && compare_integrity {
+                if other_by_id.get_view(graph.ids[i]) is .Some(copies) {
+                    changed = content_changed(infos[i], copies, other_infos)
+                }
             }
+        }
+        if changed && reached.insert(i) {
+            queue.push(i)
         }
         i += 1u64
     }
 
-    let pks: [str] = previous.keys_view()
-    let j: u64 = 0u64
-    while j < pks.len() {
-        if !current.contains(pks[j]) {
-            let _ = changed.insert(package_name_from_key(pks[j]))
-        }
-        j += 1u64
-    }
+    reach_dependents(graph.dependents, mut queue, mut reached)
 
-    changed
+    let d: u64 = 0u64
+    while d < graph.direct.len() {
+        let edge: view DirectEdge = graph.direct[d]
+        let t: u64 = 0u64
+        while t < edge.targets.len() {
+            if reached.contains(edge.targets[t]) {
+                if edge.is_exact {
+                    let _ = repointed.insert(edge.name.clone())
+                    add_to_set(mut moved, edge.dir.clone(), edge.name.clone())
+                } else {
+                    let _ = names.insert(edge.name.clone())
+                }
+                break
+            }
+            t += 1u64
+        }
+        d += 1u64
+    }
 }
 
-pub fn diff_lockfiles(current: LockfileData, previous: LockfileData) -> Set<str> {
-    let same_scope: bool = current.integrity_scope == previous.integrity_scope
-    diff_packages(current.packages, previous.packages, same_scope)
+/// Copies of packages in the current and the previous lockfile that take each other's place.
+priv struct CopyPairs {
+    pub current: Vec<u64>
+    pub previous: Vec<u64>
+    pub index: Map<u64, u64>
+    /// Packages in the previous lockfile, to number the pairs.
+    pub stride: u64
+}
+
+priv fn CopyPairs.add(mut pairs: CopyPairs, current: u64, previous: u64) -> u64 {
+    let key: u64 = current * pairs.stride + previous
+    if pairs.index.get_cloned(key) is .Some(known) { return known }
+    let number: u64 = pairs.current.len()
+    pairs.index.insert(key, number)
+    pairs.current.push(current)
+    pairs.previous.push(previous)
+    number
+}
+
+/// The keys of `direct_targets` in both graphs that resolve to a copy with other content, at any
+/// depth. Two copies of `a@1.0.0` can differ in their peers or nested packages while both stay
+/// installed, so this walks both graphs side by side instead of comparing names and versions.
+priv fn moved_direct_edges(current: LockGraph, previous: LockGraph) -> Vec<str> {
+    let moved: Vec<str> = []
+    let pairs: CopyPairs = CopyPairs {
+        current: [],
+        previous: [],
+        index: Map.new(),
+        stride: previous.ids.len() + 1u64,
+    }
+    let compared: Vec<str> = []
+    let compared_pairs: Vec<u64> = []
+    let edges: [str] = current.direct_targets.keys_view()
+    let targets: [DirectTarget] = current.direct_targets.values_view()
+    let e: u64 = 0u64
+    while e < edges.len() {
+        if previous.direct_targets.get_view(edges[e]) is .Some(before) {
+            let after: view DirectTarget = targets[e]
+            if after.node < NOT_INSTALLED && before.node < NOT_INSTALLED {
+                compared.push(edges[e].clone())
+                compared_pairs.push(pairs.add(after.node, before.node))
+            } else if after.node != before.node || after.link != before.link {
+                moved.push(edges[e].clone())
+            }
+        }
+        e += 1u64
+    }
+
+    let users: Map<u64, Vec<u64>> = Map.new()
+    let different: Set<u64> = Set.new()
+    let queue: Vec<u64> = []
+    let p: u64 = 0u64
+    while p < pairs.current.len() {
+        let c: u64 = pairs.current[p]
+        let o: u64 = pairs.previous[p]
+        let same: bool = current.ids[c] == previous.ids[o]
+            && current.resolved[c].len() == previous.resolved[o].len()
+        if same {
+            let names: [str] = current.resolved[c].keys_view()
+            let nodes: [u64] = current.resolved[c].values_view()
+            let d: u64 = 0u64
+            while d < names.len() {
+                let after: u64 = nodes[d]
+                let before: u64 = previous.resolved[o].get_cloned(names[d]) ?? NOT_INSTALLED
+                if after < NOT_INSTALLED && before < NOT_INSTALLED {
+                    let child: u64 = pairs.add(after, before)
+                    users.push_entry(child, p)
+                } else if after != before {
+                    same = false
+                }
+                d += 1u64
+            }
+        }
+        if !same && different.insert(p) {
+            queue.push(p)
+        }
+        p += 1u64
+    }
+    reach_dependents(users, mut queue, mut different)
+
+    let k: u64 = 0u64
+    while k < compared.len() {
+        if different.contains(compared_pairs[k]) { moved.push(compared[k].clone()) }
+        k += 1u64
+    }
+    moved
+}
+
+/// The direct dependencies a lockfile change affects.
+pub struct AffectedDependencies {
+    /// Names affected for every importer: the lockfile does not say which version one of them gets.
+    pub names: Set<str>
+    /// Importer directory -> names whose copy there has other content now, its own or that of
+    /// anything below it, or that it started or stopped declaring.
+    pub moved: Map<str, Set<str>>
+    /// Every name in `moved`.
+    pub moved_names: Set<str>
+    /// The names in `moved` without those that an importer only started or stopped declaring.
+    pub repointed: Set<str>
+    /// Importer directory -> the names it declares, except as a peer only.
+    pub declared: Map<str, Set<str>>
+    /// Importer directory -> the names it declares as a peer only.
+    pub peers: Map<str, Set<str>>
+}
+
+pub fn AffectedDependencies.is_empty(affected: AffectedDependencies) -> bool {
+    affected.names.len() == 0u64 && affected.moved.len() == 0u64
+}
+
+/// Whether the package `name` is affected for an import in `file`. As in Node's lookup, the nearest
+/// directory above the file that declares the package decides which copy it gets. A directory that
+/// stopped declaring it is in `moved`, so it is found before the ones above. One that declares it as
+/// a peer only may get the copy of any importer, so a change to one of them is enough.
+priv fn AffectedDependencies.affects(affected: AffectedDependencies, name: str, file: str) -> bool {
+    if affected.names.contains(name) { return true }
+    if !affected.moved_names.contains(name) { return false }
+
+    let dir: str = path_parent(file) ?? ""
+    loop {
+        if affected.moved.get_view(dir) is .Some(moved) {
+            if moved.contains(name) { return true }
+        }
+        if affected.declared.get_view(dir) is .Some(declared) {
+            if declared.contains(name) { return false }
+        }
+        if affected.peers.get_view(dir) is .Some(peers) {
+            if peers.contains(name) && affected.repointed.contains(name) { return true }
+        }
+        if dir.is_empty() { break }
+        let outer: str = path_parent(dir) ?? ""
+        dir = outer
+    }
+    // Declared nowhere above the file, so any of the copies may be the one it gets
+    affected.repointed.contains(name)
+}
+
+/// Add `value` to the set of `key`.
+priv fn add_to_set(mut sets: Map<str, Set<str>>, move key: str, move value: str) {
+    let slot: u64 = sets.ensure(move key, Set.new())
+    let values: [Set<str>] = sets.values_view_mut()
+    let _ = values[slot].insert(move value)
+}
+
+/// Importer directory -> the names it declares, except as a peer only: such a name does not settle
+/// which copy the files below get.
+priv fn declared_names(importers: Vec<Importer>) -> Map<str, Set<str>> {
+    let out: Map<str, Set<str>> = Map.new()
+    let i: u64 = 0u64
+    while i < importers.len() {
+        // Also when it declares nothing: it still exists in this revision
+        let _ = out.ensure(importers[i].dir.clone(), Set.new())
+        let deps: [str] = importers[i].dependencies.keys_view()
+        let d: u64 = 0u64
+        while d < deps.len() {
+            if !importers[i].peer_only.contains(deps[d]) {
+                add_to_set(mut out, importers[i].dir.clone(), deps[d].clone())
+            }
+            d += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Importer directory -> the names it declares as a peer only.
+priv fn peer_only_names(importers: Vec<Importer>) -> Map<str, Set<str>> {
+    let out: Map<str, Set<str>> = Map.new()
+    let i: u64 = 0u64
+    while i < importers.len() {
+        let peers: [str] = importers[i].peer_only.items_view()
+        let p: u64 = 0u64
+        while p < peers.len() {
+            add_to_set(mut out, importers[i].dir.clone(), peers[p].clone())
+            p += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Add to `moved` what an importer in both revisions declares only in `declared`: its files get
+/// another copy than the one of a directory above. An importer that is only in one revision says
+/// nothing about the others.
+priv fn add_one_sided(declared: Map<str, Set<str>>, other: Map<str, Set<str>>, mut moved: Map<str, Set<str>>) {
+    let dirs: [str] = declared.keys_view()
+    let sets: [Set<str>] = declared.values_view()
+    let i: u64 = 0u64
+    while i < dirs.len() {
+        if other.get_view(dirs[i]) is .Some(other_names) {
+            let names: [str] = sets[i].items_view()
+            let j: u64 = 0u64
+            while j < names.len() {
+                if !other_names.contains(names[j]) {
+                    add_to_set(mut moved, dirs[i].clone(), names[j].clone())
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+pub fn affected_direct_dependencies(current: LockfileData, previous: LockfileData) -> AffectedDependencies {
+    let current_graph: LockGraph = build_lock_graph(current)
+    let previous_graph: LockGraph = build_lock_graph(previous)
+    let names: Set<str> = Set.new()
+    let moved: Map<str, Set<str>> = Map.new()
+    let repointed: Set<str> = Set.new()
+    collect_affected_direct(current, current_graph, previous, previous_graph, mut names, mut moved, mut repointed)
+    collect_affected_direct(previous, previous_graph, current, current_graph, mut names, mut moved, mut repointed)
+
+    let edges: Vec<str> = moved_direct_edges(current_graph, previous_graph)
+    let i: u64 = 0u64
+    while i < edges.len() {
+        if split_nul_pair(edges[i]) is .Some((dir, name)) {
+            let _ = repointed.insert(name.clone())
+            add_to_set(mut moved, move dir, move name)
+        }
+        i += 1u64
+    }
+
+    let declared: Map<str, Set<str>> = declared_names(current.importers)
+    let declared_before: Map<str, Set<str>> = declared_names(previous.importers)
+    add_one_sided(declared, declared_before, mut moved)
+    add_one_sided(declared_before, declared, mut moved)
+
+    let moved_names: Set<str> = Set.new()
+    let sets: [Set<str>] = moved.values_view()
+    let s: u64 = 0u64
+    while s < sets.len() {
+        let members: [str] = sets[s].items_view()
+        let m: u64 = 0u64
+        while m < members.len() {
+            let _ = moved_names.insert(members[m].clone())
+            m += 1u64
+        }
+        s += 1u64
+    }
+
+    AffectedDependencies {
+        names: move names,
+        moved: move moved,
+        moved_names: move moved_names,
+        repointed: move repointed,
+        declared: move declared,
+        peers: peer_only_names(current.importers),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1103,11 +1737,11 @@ pub fn normalize_workspace_patterns(patterns: Vec<str>) -> Vec<str> {
     out
 }
 
-priv fn collect_workspace_pkg_jsons(cwd: str) -> Vec<str> needs { std.sys.Fs } {
-    let result: Vec<str> = []
+priv fn collect_workspace_pkg_jsons(cwd: str) -> Vec<Manifest> needs { std.sys.Fs } {
+    let result: Vec<Manifest> = []
     let .Some(root_content) = read_if_small(path_join(cwd, "package.json")) else { return result }
     let patterns: Vec<str> = extract_workspace_patterns_from_pkg_json(root_content)
-    result.push(move root_content)
+    result.push(Manifest { dir: "", content: move root_content })
     if patterns.is_empty() { return result }
 
     let opts: walk.Options = walk.Options.new([cwd.clone()])
@@ -1133,7 +1767,7 @@ priv fn collect_workspace_pkg_jsons(cwd: str) -> Vec<str> needs { std.sys.Fs } {
         }
         if matched {
             if read_if_small(entry.path) is .Some(pkg_content) {
-                result.push(move pkg_content)
+                result.push(Manifest { dir: move parent, content: move pkg_content })
             }
         }
     }
@@ -1159,34 +1793,38 @@ priv fn list_package_jsons_at_revision(cwd: str, revision: str) -> Vec<str> need
     result
 }
 
-priv fn collect_base_workspace_pkg_jsons(cwd: str, merge_base: str) -> Vec<str> needs { std.sys.Process } fails { DominoError } {
-    let result: Vec<str> = []
+priv fn collect_base_workspace_pkg_jsons(cwd: str, merge_base: str) -> Vec<Manifest> needs { std.sys.Process } fails { DominoError } {
+    let result: Vec<Manifest> = []
     let .Some(root_pkg) = get_file_from_revision(cwd, merge_base, "package.json")? else { return result }
     let patterns: Vec<str> = extract_workspace_patterns_from_pkg_json(root_pkg)
-    result.push(move root_pkg)
+    result.push(Manifest { dir: "", content: move root_pkg })
     if patterns.is_empty() { return result }
 
     let base_pkgs: Vec<str> = list_package_jsons_at_revision(cwd, merge_base)?
+    let members: Vec<str> = []
     let i: u64 = 0u64
     while i < base_pkgs.len() {
-        let pkg_path: str = base_pkgs[i]
-        if path_parent(pkg_path) is .Some(parent) {
-            let matched: bool = false
+        if path_parent(base_pkgs[i]) is .Some(parent) {
             let p: u64 = 0u64
             while p < patterns.len() {
                 if glob_match_cross_sep(patterns[p], parent) {
-                    matched = true
+                    members.push(base_pkgs[i].clone())
                     break
                 }
                 p += 1u64
             }
-            if matched {
-                if get_file_from_revision(cwd, merge_base, pkg_path)? is .Some(content) {
-                    result.push(move content)
-                }
-            }
         }
         i += 1u64
+    }
+
+    let contents: Map<str, str> = Map.new()
+    read_files_at_revision(cwd, merge_base, members.view_of(), mut contents)?
+    let m: u64 = 0u64
+    while m < members.len() {
+        if contents.get_cloned(members[m]) is .Some(content) {
+            result.push(Manifest { dir: path_parent(members[m]) ?? "", content: move content })
+        }
+        m += 1u64
     }
     result
 }
@@ -1195,7 +1833,7 @@ pub fn find_affected_dependencies(
     cwd: str,
     merge_base: str,
     pm: PackageManager,
-) -> Set<str> needs { std.sys.Fs, std.sys.Process } fails { DominoError } {
+) -> AffectedDependencies needs { std.sys.Fs, std.sys.Process } fails { DominoError } {
     let name: str = lockfile_name(pm)
     let lockfile_path: str = path_join(cwd, name)
 
@@ -1211,13 +1849,13 @@ pub fn find_affected_dependencies(
         std.sys.IoError { .. } => fail DominoError { message: "Read lockfile failed: ${lockfile_path}" }
     }
 
-    let current_pkg_jsons: Vec<str> = if pm == PackageManager.Yarn {
+    let current_pkg_jsons: Vec<Manifest> = if pm == PackageManager.Yarn {
         collect_workspace_pkg_jsons(cwd)
     } else {
         []
     }
 
-    let base_pkg_jsons: Vec<str> = if pm == PackageManager.Yarn {
+    let base_pkg_jsons: Vec<Manifest> = if pm == PackageManager.Yarn {
         collect_base_workspace_pkg_jsons(cwd, merge_base)?
     } else {
         []
@@ -1226,48 +1864,10 @@ pub fn find_affected_dependencies(
     let current_data: LockfileData = parse_lockfile(current_content, pm, current_pkg_jsons)?
     let previous_data: LockfileData = match get_file_from_revision(cwd, merge_base, name)? {
         .Some(content) => parse_lockfile(content, pm, base_pkg_jsons)?
-        .None => LockfileData.empty()
+        .None => LockfileData.empty(pm)
     }
 
-    let changed_packages: Set<str> = diff_lockfiles(current_data, previous_data)
-    if changed_packages.is_empty() {
-        return Set.new()
-    }
-
-    let merged_reverse: Map<str, Set<str>> = build_reverse_dep_graph(current_data)
-    let previous_reverse: Map<str, Set<str>> = build_reverse_dep_graph(previous_data)
-    let pks: [str] = previous_reverse.keys_view()
-    let pvs: [Set<str>] = previous_reverse.values_view()
-    let i: u64 = 0u64
-    while i < pks.len() {
-        let idx: u64 = merged_reverse.ensure(pks[i].clone(), Set.new())
-        let mvals: [Set<str>] = merged_reverse.values_view_mut()
-        let pitems: [str] = pvs[i].items_view()
-        let j: u64 = 0u64
-        while j < pitems.len() {
-            let _ = mvals[idx].insert(pitems[j].clone())
-            j += 1u64
-        }
-        i += 1u64
-    }
-
-    let merged_direct: Set<str> = Set.with_capacity(
-        current_data.direct_dependencies.len() + previous_data.direct_dependencies.len()
-    )
-    let cd: [str] = current_data.direct_dependencies.items_view()
-    let k: u64 = 0u64
-    while k < cd.len() {
-        let _ = merged_direct.insert(cd[k].clone())
-        k += 1u64
-    }
-    let pd: [str] = previous_data.direct_dependencies.items_view()
-    let m: u64 = 0u64
-    while m < pd.len() {
-        let _ = merged_direct.insert(pd[m].clone())
-        m += 1u64
-    }
-
-    resolve_to_direct_deps(changed_packages, merged_reverse, merged_direct)
+    affected_direct_dependencies(current_data, previous_data)
 }
 
 /// Extract bare npm package name from an import specifier.
@@ -1287,14 +1887,70 @@ priv fn bare_package_from_specifier(specifier: str) -> str {
     }
 }
 
-/// If `from_module` matches an affected direct dependency, return that dependency's canonical name.
-pub fn match_affected_dependency(from_module: str, affected_deps: Set<str>) -> Option<str> {
+/// The affected package that `from_module` names in an import of `file`, if it does.
+pub fn match_affected_dependency(from_module: str, affected: AffectedDependencies, file: str) -> Option<str> {
     if from_module.starts_with(".") || from_module.starts_with("/") {
         return .None
     }
     let pkg_name: str = bare_package_from_specifier(from_module)
-    if affected_deps.contains(pkg_name) {
+    if affected.affects(pkg_name, file) {
         return .Some(move pkg_name)
     }
     .None
+}
+
+/// The string literal at or after `from`, past whitespace.
+priv fn literal_after(source: str, from: u64) -> Option<str> {
+    let n: u64 = source.len()
+    let start: u64 = skip_ws(source, from)
+    if start >= n || !is_quote_byte(source.byte(start)) { return .None }
+    let end: u64 = start + 1u64
+    while end < n {
+        let c: u8 = source.byte(end)
+        if c == source.byte(start) { return .Some(source[start + 1u64..end].clone()) }
+        if c == 10u8 { return .None }
+        end += 1u64
+    }
+    .None
+}
+
+priv fn skip_ws(source: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < source.len() {
+        let c: u8 = source.byte(i)
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { break }
+        i += 1u64
+    }
+    i
+}
+
+/// Whether a statement can start at `pos`: only blanks lie between it and the start of the line,
+/// the previous statement or a block comment.
+priv fn at_statement_start(source: str, pos: u64) -> bool {
+    let i: u64 = pos
+    while i > 0u64 {
+        let c: u8 = source.byte(i - 1u64)
+        if c == 10u8 || c == 13u8 || c == 59u8 || c == 125u8 { return true }
+        if c == 47u8 { return i > 1u64 && source.byte(i - 2u64) == 42u8 }
+        if c != 32u8 && c != 9u8 { return false }
+        i -= 1u64
+    }
+    true
+}
+
+/// Specifiers of the side-effect imports (`import 'x'`), which the parser does not record.
+pub fn side_effect_imports(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < source.len() {
+        let found: Option<u64> = try { .Some(source.find_from("import", pos)?) } catch { NotFound { .. } => .None }
+        let .Some(idx) = found else { break }
+        pos = idx + 6u64
+        if literal_after(source, pos) is .Some(specifier) {
+            if at_statement_start(source, idx) {
+                out.push(move specifier)
+            }
+        }
+    }
+    out
 }

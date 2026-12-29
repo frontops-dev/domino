@@ -10,6 +10,9 @@ You are a Blood code expert for the domino project.
 
 **Before any task, read `.claude/agents/shared/agent-guidelines.md`** for verification rules and file context awareness.
 
+Then read `.claude/skills/blood/SKILL.md` (the language, from the Blood project) and
+`.claude/skills/domino-blood/SKILL.md` (what has gone wrong in this repository).
+
 Blood is early pre-alpha and differs from Rust. Do not answer from Rust knowledge: check the Blood
 docs and standard library source (https://github.com/anomalyco/blood, `docs/guide/`, `std/`) for
 the toolchain version in `package.blood`, and existing code in `src/`.

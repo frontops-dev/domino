@@ -108,7 +108,9 @@ pub fn parse_jsonc(input: str) -> Option<std.json.Value> {
     try { .Some(std.json.Value.parse(cleaned)?) } catch { std.json.Bad { .. } => .None }
 }
 
+/// Strict JSON, but with a leading byte order mark allowed as npm and Node allow it.
 pub fn parse_json(input: str) -> Option<std.json.Value> {
+    if input.starts_with("\u{FEFF}") { return parse_json(strip_bom(input)) }
     try { .Some(std.json.Value.parse(input)?) } catch { std.json.Bad { .. } => .None }
 }
 

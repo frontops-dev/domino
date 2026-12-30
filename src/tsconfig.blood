@@ -98,32 +98,48 @@ priv fn collect_excludes_recursive(config_path: str, mut visited: Set<str>, dept
     []
 }
 
-/// Pre-built index from sourceRoot (and project root) to project names.
+/// The projects sharing a sourceRoot.
 pub struct ProjectIndexEntry {
     pub root: str
     pub names: Vec<str>
 }
 
+pub struct RootedProject {
+    pub name: str
+    pub source_root: str
+}
+
+/// The projects sharing a project root.
+pub struct ProjectRootEntry {
+    pub root: str
+    pub projects: Vec<RootedProject>
+}
+
+/// Pre-built index from sourceRoot and project root to projects. Directories have no trailing slash,
+/// so their lengths compare as depths when both contain the same file.
 pub struct ProjectIndex {
     pub entries: Vec<ProjectIndexEntry>
-    pub root_entries: Vec<ProjectIndexEntry>
+    /// Every project root except the workspace root
+    pub root_entries: Vec<ProjectRootEntry>
     pub excludes: Map<str, TsconfigExcludes>
 }
 
 pub fn ProjectIndex.new(projects: [Project], cwd: str) -> ProjectIndex needs { std.sys.Fs } {
     let entries: Vec<ProjectIndexEntry> = []
-    let root_entries: Vec<ProjectIndexEntry> = []
+    let root_entries: Vec<ProjectRootEntry> = []
     let excludes: Map<str, TsconfigExcludes> = Map.new()
 
     let i: u64 = 0u64
     let n: u64 = projects.len()
     while i < n {
         let proj: view Project = projects[i]
-        // Primary: source_root
+        let source_root: str = trim_trailing_slash(proj.source_root)
+        let root: str = trim_trailing_slash(proj.root)
+
         let found_sr: bool = false
         let j: u64 = 0u64
         while j < entries.len() {
-            if entries[j].root == proj.source_root {
+            if entries[j].root == source_root {
                 entries[j].names.push(proj.name.clone())
                 found_sr = true
                 break
@@ -132,29 +148,21 @@ pub fn ProjectIndex.new(projects: [Project], cwd: str) -> ProjectIndex needs { s
         }
         if !found_sr {
             entries.push(ProjectIndexEntry {
-                root: proj.source_root.clone(),
+                root: source_root.clone(),
                 names: [proj.name.clone()],
             })
         }
 
-        // Fallback: project root (skip workspace-root projects "" or ".")
-        if proj.root != proj.source_root && proj.root.len() > 0u64 && proj.root != "." {
-            let found_r: bool = false
+        if !root.is_empty() && root != "." {
+            let rooted: RootedProject = RootedProject { name: proj.name.clone(), source_root: move source_root }
             let k: u64 = 0u64
-            while k < root_entries.len() {
-                if root_entries[k].root == proj.root {
-                    root_entries[k].names.push(proj.name.clone())
-                    found_r = true
-                    break
-                }
+            while k < root_entries.len() && root_entries[k].root != root {
                 k += 1u64
             }
-            if !found_r {
-                root_entries.push(ProjectIndexEntry {
-                    root: proj.root.clone(),
-                    names: [proj.name.clone()],
-                })
+            if k == root_entries.len() {
+                root_entries.push(ProjectRootEntry { root: move root, projects: [] })
             }
+            root_entries[k].projects.push(move rooted)
         }
 
         if proj.ts_config is .Some(ts_path) {
@@ -173,79 +181,66 @@ pub fn ProjectIndex.new(projects: [Project], cwd: str) -> ProjectIndex needs { s
     }
 }
 
+/// The projects owning `file_path`, without those whose tsconfig excludes it.
 pub fn ProjectIndex.get_package_names_by_path(idx: ProjectIndex, file_path: str) -> Vec<str> {
     resolve_packages(idx, file_path, false)
 }
 
+/// The projects owning `file_path`, whatever their tsconfig excludes.
 pub fn ProjectIndex.get_owning_packages_by_path(idx: ProjectIndex, file_path: str) -> Vec<str> {
     resolve_packages(idx, file_path, true)
 }
 
+priv fn is_excluded_from(idx: ProjectIndex, name: str, file_path: str) -> bool {
+    match idx.excludes.get_view(name) {
+        .Some(ex) => ex.is_excluded(file_path)
+        .None => false
+    }
+}
+
+/// As in Nx, a file belongs to the deepest project root containing it, so a project around a nested
+/// one does not own the nested files. A sourceRoot at least that deep owns the file too: projects can
+/// share one, or have it outside their own root. Excludes come last, so that an excluded file does not
+/// fall through to an outer project.
 priv fn resolve_packages(idx: ProjectIndex, file_path: str, skip_excludes: bool) -> Vec<str> {
     let result: Vec<str> = []
-    if idx.root_entries.is_empty() {
-        let i: u64 = 0u64
-        while i < idx.entries.len() {
-            if path_starts_with(file_path, idx.entries[i].root) {
-                let names: [str] = idx.entries[i].names.view_of()
-                let j: u64 = 0u64
-                while j < names.len() {
-                    let name: str = names[j].clone()
-                    let excluded: bool = if skip_excludes {
-                        false
-                    } else {
-                        match idx.excludes.get_view(name) {
-                            .Some(ex) => ex.is_excluded(file_path)
-                            .None => false
-                        }
-                    }
-                    if !excluded {
-                        result.push(move name)
-                    }
-                    j += 1u64
-                }
-            }
-            i += 1u64
+    let depth: u64 = 0u64
+    let deepest: u64 = idx.root_entries.len()
+    let i: u64 = 0u64
+    while i < idx.root_entries.len() {
+        if idx.root_entries[i].root.len() > depth && path_starts_with(file_path, idx.root_entries[i].root) {
+            depth = idx.root_entries[i].root.len()
+            deepest = i
         }
-        return result
+        i += 1u64
     }
 
-    let seen: Set<str> = Set.new()
-    let i: u64 = 0u64
+    i = 0u64
     while i < idx.entries.len() {
-        if path_starts_with(file_path, idx.entries[i].root) {
+        if idx.entries[i].root.len() >= depth && path_starts_with(file_path, idx.entries[i].root) {
             let names: [str] = idx.entries[i].names.view_of()
             let j: u64 = 0u64
             while j < names.len() {
-                let name: str = names[j].clone()
-                let _ = seen.insert(name.clone())
-                let excluded: bool = if skip_excludes {
-                    false
-                } else {
-                    match idx.excludes.get_view(name) {
-                        .Some(ex) => ex.is_excluded(file_path)
-                        .None => false
-                    }
-                }
-                if !excluded {
-                    result.push(move name)
+                if skip_excludes || !is_excluded_from(idx, names[j], file_path) {
+                    result.push(names[j].clone())
                 }
                 j += 1u64
             }
         }
         i += 1u64
     }
+    if deepest == idx.root_entries.len() { return result }
+
+    // Projects at the deepest root whose sourceRoot did not match above, such as for `project.json`.
+    // Their excludes only apply to files in the sourceRoot.
+    let owners: [RootedProject] = idx.root_entries[deepest].projects.view_of()
     let k: u64 = 0u64
-    while k < idx.root_entries.len() {
-        if path_starts_with(file_path, idx.root_entries[k].root) {
-            let names: [str] = idx.root_entries[k].names.view_of()
-            let j: u64 = 0u64
-            while j < names.len() {
-                if !seen.contains(names[j]) {
-                    result.push(names[j].clone())
-                }
-                j += 1u64
-            }
+    while k < owners.len() {
+        let in_source: bool = path_starts_with(file_path, owners[k].source_root)
+        let added: bool = in_source && owners[k].source_root.len() >= depth
+        let excluded: bool = in_source && !skip_excludes && is_excluded_from(idx, owners[k].name, file_path)
+        if !added && !excluded {
+            result.push(owners[k].name.clone())
         }
         k += 1u64
     }

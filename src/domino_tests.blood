@@ -1203,3 +1203,125 @@ test "parse_diff keeps a file whose lines were only deleted" {
     assert(files.len() == 1u64)
     assert(files[0u64].changed_lines.is_empty())
 }
+
+priv fn nested_project(name: str, root: str, source_root: str) -> Project {
+    let project: Project = bare_project(name, root)
+    project.source_root = source_root.clone()
+    project
+}
+
+priv fn sorted_join(names: Vec<str>) -> str {
+    let sorted: Vec<str> = names.clone()
+    sorted.sort()
+    std.text.join(sorted, ",")
+}
+
+/// The owners of `file`, sorted and joined with commas. The project order must not matter.
+priv fn owners_of(projects: Vec<Project>, file: str) -> str needs { std.sys.Fs } {
+    let reversed: Vec<Project> = []
+    let i: u64 = projects.len()
+    while i > 0u64 {
+        i -= 1u64
+        reversed.push(projects[i].clone())
+    }
+    let forward: ProjectIndex = ProjectIndex.new(projects.view_of(), "/ws")
+    let backward: ProjectIndex = ProjectIndex.new(reversed.view_of(), "/ws")
+    let owners: str = sorted_join(forward.get_owning_packages_by_path(file))
+    assert(sorted_join(backward.get_owning_packages_by_path(file)) == owners)
+    // Without tsconfig excludes both lookups agree
+    assert(sorted_join(forward.get_package_names_by_path(file)) == owners)
+    owners
+}
+
+test "ProjectIndex gives a file in a nested project to the inner project only" {
+    provide { std.sys.MemFs } {
+        let projects: Vec<Project> = [
+            nested_project("outer", "libs/outer", "libs/outer/src"),
+            nested_project("inner", "libs/outer/inner", "libs/outer/inner/src"),
+        ]
+        assert(owners_of(projects, "libs/outer/inner/src/a.ts") == "inner")
+        assert(owners_of(projects, "libs/outer/inner/project.json") == "inner")
+        assert(owners_of(projects, "libs/outer/src/a.ts") == "outer")
+        assert(owners_of(projects, "libs/outer/project.json") == "outer")
+        assert(owners_of(projects, "libs/outer/inner-extra/a.ts") == "outer")
+        projects.push(nested_project("leaf", "libs/outer/inner/leaf", "libs/outer/inner/leaf/src"))
+        assert(owners_of(projects, "libs/outer/inner/leaf/src/a.ts") == "leaf")
+    }
+}
+
+test "ProjectIndex handles nested projects whose sourceRoot is their root" {
+    provide { std.sys.MemFs } {
+        let outer_only: Vec<Project> = [
+            nested_project("parent", "apps/parent", "apps/parent"),
+            nested_project("child", "apps/parent/child", "apps/parent/child/src"),
+        ]
+        assert(owners_of(outer_only, "apps/parent/child/src/main.ts") == "child")
+        assert(owners_of(outer_only, "apps/parent/child/project.json") == "child")
+        assert(owners_of(outer_only, "apps/parent/parent-only.ts") == "parent")
+        let both: Vec<Project> = [
+            nested_project("p", "packages/p", "packages/p"),
+            nested_project("q", "packages/p/q", "packages/p/q"),
+        ]
+        assert(owners_of(both, "packages/p/q/a.ts") == "q")
+    }
+}
+
+test "ProjectIndex keeps every project whose sourceRoot is at least as deep as the deepest root" {
+    provide { std.sys.MemFs } {
+        let shared: Vec<Project> = [
+            nested_project("a", "libs/a", "libs/shared/src"),
+            nested_project("b", "libs/b", "libs/shared/src"),
+        ]
+        assert(owners_of(shared, "libs/shared/src/x.ts") == "a,b")
+        let generated: Vec<Project> = [
+            nested_project("lib", "libs/lib", "libs/lib/src"),
+            nested_project("gen", "tools/gen", "libs/lib/src/gen"),
+        ]
+        assert(owners_of(generated, "libs/lib/src/gen/g.ts") == "gen,lib")
+    }
+}
+
+test "ProjectIndex gives a workspace-root project only the files outside other projects" {
+    provide { std.sys.MemFs } {
+        let bare: Vec<Project> = [
+            nested_project("ws", "", ""),
+            nested_project("lib", "libs/lib", "libs/lib/src"),
+        ]
+        assert(owners_of(bare, "libs/lib/src/a.ts") == "lib")
+        assert(owners_of(bare, "main.ts") == "ws")
+        let with_source: Vec<Project> = [
+            nested_project("ws", "", "src"),
+            nested_project("lib", "src/libs/lib", "src/libs/lib/src"),
+        ]
+        assert(owners_of(with_source, "src/libs/lib/src/a.ts") == "lib")
+        assert(owners_of(with_source, "README.md") == "")
+    }
+}
+
+test "ProjectIndex does not give an excluded file to the outer project" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws/libs/outer/inner")?
+        std.sys.write_text("/ws/libs/outer/inner/tsconfig.json", "{ \"exclude\": [\"**/*.spec.ts\"] }")?
+        let inner: Project = nested_project("inner", "libs/outer/inner", "libs/outer/inner/src")
+        inner.ts_config = .Some("/ws/libs/outer/inner/tsconfig.json")
+        let projects: Vec<Project> = [nested_project("outer", "libs/outer", "libs/outer/src"), move inner]
+        let index: ProjectIndex = ProjectIndex.new(projects.view_of(), "/ws")
+        let file: str = "libs/outer/inner/src/a.spec.ts"
+        assert(sorted_join(index.get_owning_packages_by_path(file)) == "inner")
+        assert(index.get_package_names_by_path(file).is_empty())
+        // Excludes only apply to files in the sourceRoot
+        assert(sorted_join(index.get_package_names_by_path("libs/outer/inner/e2e/a.spec.ts")) == "inner")
+    }
+}
+
+test "ProjectIndex applies excludes to a project whose sourceRoot is above its root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws/libs/lib")?
+        std.sys.write_text("/ws/libs/lib/tsconfig.json", "{ \"exclude\": [\"**/*.spec.ts\"] }")?
+        let lib: Project = nested_project("lib", "libs/lib", "libs")
+        lib.ts_config = .Some("/ws/libs/lib/tsconfig.json")
+        let index: ProjectIndex = ProjectIndex.new([move lib], "/ws")
+        assert(sorted_join(index.get_package_names_by_path("libs/lib/a.ts")) == "lib")
+        assert(index.get_package_names_by_path("libs/lib/a.spec.ts").is_empty())
+    }
+}

@@ -888,6 +888,48 @@ test "modules loaded at run time and used as a whole reach every member" {
     assert module_uses("const Lazy = lazy(() => import('./l'));\n") == "0/0"
 }
 
+test "modules loaded in Promise.all are matched with an array pattern by position" {
+    assert module_uses("const f = async () => { const [{ x }] = await Promise.all([import('./l')]); return x; };\n") == "1/0"
+    assert module_uses("const f = async () => { const [, m] = await Promise.all([g(), import('./l')]); return m.x; };\n") == "1/0"
+    assert module_uses("const f = async () => { const [a, , { x: b }] = await Promise.all([import('./a'), , import('./l'),]); return b; };\n") == "1/0"
+    assert module_uses("const f = async () => { const [{ y }, { x }] = await Promise.all([import('./l'), import('./k')]); return x; };\n") == "0/0"
+    assert module_uses("const f = async () => { const [m] = await Promise.all<[L]>([import('./l')]); return m.x; };\n") == "1/0"
+    assert module_uses("const f = async () => { const [{ a }, [m]] = await Promise.all([import('./a'), await Promise.all([import('./l')])]); return m; };\n") == "1/1"
+    // Used as a whole where the positions or the names are not known
+    assert module_uses("const f = async () => { const [first, ...rest] = await Promise.all([import('./a'), import('./l')]); return rest; };\n") == "1/1"
+    assert module_uses("const f = async () => { const [{ y = 1 }] = await Promise.all([import('./l')]); return y; };\n") == "1/1"
+    assert module_uses("const f = async () => { const [a, { y }] = await Promise.all([...others, import('./l')]); return y; };\n") == "1/1"
+    assert module_uses("const f = async () => { const [{ y }] = await Promise.all([import('./l'), import('./k')].reverse()); return y; };\n") == "1/1"
+    assert module_uses("const f = async () => { const [{ y }] = await Promise.all([import('./l')]).then(g); return y; };\n") == "1/1"
+    assert module_uses("const f = async () => { const [{ value }] = await Promise.allSettled([import('./l')]); return value; };\n") == "1/1"
+    assert module_uses("const f = async () => { const all = await Promise.all(([import('./l')])); return all; };\n") == "1/1"
+    assert module_uses("const f = () => Promise.all([import('./l')]).then(([m]) => m.x);\n") == "1/1"
+    assert module_uses("const f = () => Promise.race([import('./l'), g()]);\n") == "1/1"
+    assert module_uses("const f = () => Promise.any([import('./l') as Promise<L>]);\n") == "1/1"
+    assert module_uses("export const [m] = await Promise.all([import('./l')]);\n") == "1/1"
+    // Not elements of the array, or not an array of promises
+    assert module_uses("const f = async () => { await Promise.all([() => import('./l'), { load: () => import('./l') }]); };\n") == "0/0"
+    assert module_uses("const routes = [import('./l')];\n") == "0/0"
+
+    let after = parse_file("after.ts", "const [{ x }, m] = await Promise.all<[A, B]>([import('./a'), import('./b')]);\nexport const u = m.y;\n")
+    assert after.imports.len() == 2u64
+    assert after.exports.len() == 1u64
+    assert after.find_namespace_use_offsets("'./b'", "other").len() == 0u64
+}
+
+test "a variable that holds the promise of a module uses it as a whole" {
+    assert module_uses("const f = async () => { const p = import('./l'); return (await p).x; };\n") == "1/1"
+    assert module_uses("const f = async () => { let p = import('./l'); const { x } = await p; return x; };\n") == "1/1"
+    assert module_uses("const f = async () => { var p = import('./l'); return p.then((m) => m.x); };\n") == "1/1"
+    assert module_uses("const f = async () => { const p = import('./l'); const [m] = await Promise.all([p]); return m; };\n") == "1/1"
+    assert module_uses("const p = import('./l');\nexport const f = async () => (await p).x;\n") == "1/1"
+    assert module_uses("export const p = import('./l');\n") == "1/1"
+    assert module_uses("const p = import('./l');\nexport { p };\n") == "1/1"
+    // `p` of `g` is another variable, and a function does not hold a promise
+    assert module_uses("const p = import('./l');\nexport const g = (p) => p.x;\n") == "0/0"
+    assert module_uses("const load = () => import('./l');\nexport const u = load();\n") == "0/0"
+}
+
 test "CommonJS exports are items named after the property" {
     assert symbols_by_line("exports.a = 1;\nmodule.exports.b = f();\nexports['c'] = 1;\n") == "a|b|exports"
     assert symbols_by_line("module.exports = {\n  a,\n  'b': 1,\n  c() {},\n  ...rest,\n};\nf();\n") == "module|a|b|c|module||"

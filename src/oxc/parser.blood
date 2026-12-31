@@ -43,25 +43,31 @@ priv struct ExprInfo {
     priv is_ident: bool
     /// `import('x')`, with the literal at `ident_start`.
     priv is_promise: bool
+    /// `Promise.all([...])`, awaited or not, with the `[` at `ident_start`.
+    priv is_promise_all: bool
     priv is_arrow: bool
     priv ident_start: u32
     priv ident_len: u32
 }
 
 priv fn expr_none() -> ExprInfo {
-    ExprInfo { is_ident: false, is_promise: false, is_arrow: false, ident_start: 0u32, ident_len: 0u32 }
+    ExprInfo { is_ident: false, is_promise: false, is_promise_all: false, is_arrow: false, ident_start: 0u32, ident_len: 0u32 }
 }
 
 priv fn expr_arrow() -> ExprInfo {
-    ExprInfo { is_ident: false, is_promise: false, is_arrow: true, ident_start: 0u32, ident_len: 0u32 }
+    ExprInfo { is_ident: false, is_promise: false, is_promise_all: false, is_arrow: true, ident_start: 0u32, ident_len: 0u32 }
 }
 
 priv fn expr_ident(tok: Token) -> ExprInfo {
-    ExprInfo { is_ident: true, is_promise: false, is_arrow: false, ident_start: tok.start, ident_len: tok.end - tok.start }
+    ExprInfo { is_ident: true, is_promise: false, is_promise_all: false, is_arrow: false, ident_start: tok.start, ident_len: tok.end - tok.start }
 }
 
 priv fn expr_promise(literal: Token) -> ExprInfo {
-    ExprInfo { is_ident: false, is_promise: true, is_arrow: false, ident_start: literal.start, ident_len: literal.end - literal.start }
+    ExprInfo { is_ident: false, is_promise: true, is_promise_all: false, is_arrow: false, ident_start: literal.start, ident_len: literal.end - literal.start }
+}
+
+priv fn expr_promise_all(array_start: u32) -> ExprInfo {
+    ExprInfo { is_ident: false, is_promise: false, is_promise_all: true, is_arrow: false, ident_start: array_start, ident_len: 1u32 }
 }
 
 priv fn empty_span() -> Span {
@@ -75,12 +81,24 @@ priv struct ModuleAlias {
     priv name_len: u32
     priv literal_start: u32
     priv literal_len: u32
+    /// The name holds the promise, as in `const p = import('x')`: its members are not those of the module.
+    priv is_promise: bool
+}
+
+/// `import('x')` as the element number `position` of the array passed to `Promise.all`.
+@derive(Copy, Eq)
+priv struct PromiseElement {
+    priv array_start: u32
+    priv position: u64
+    priv literal_start: u32
+    priv literal_len: u32
 }
 
 @derive(Eq)
 priv struct ParserCheckpoint {
     priv lex_state: LexerState
     priv aliases_len: u64
+    priv elements_len: u64
     priv scopes_len: u64
     priv decls_len: u64
     priv refs_len: u64
@@ -108,6 +126,9 @@ priv struct Parser {
     priv structured_specifier_offsets: Vec<u32>
     priv cur_scope: u32
     priv module_aliases: Vec<ModuleAlias>
+    priv promise_elements: Vec<PromiseElement>
+    /// Start of the last array literal found to be the argument of `Promise.all` or one of its variants.
+    priv promise_array: u32
     /// Depth of the destructuring pattern whose elements become top-level items.
     priv pattern_depth: u64
     /// Roots of the assignment targets in the current top-level statement, outside functions.
@@ -173,6 +194,8 @@ priv fn parse_source_detached(source: str, is_ts: bool, is_jsx: bool) -> ParsedF
         structured_specifier_offsets: [],
         cur_scope: 0u32,
         module_aliases: [],
+        promise_elements: [],
+        promise_array: std.u32.MAX,
         pattern_depth: std.u64.MAX,
         assigned: [],
         in_top_statement: false,
@@ -618,6 +641,7 @@ priv fn Parser.checkpoint(p: Parser) -> ParserCheckpoint {
     ParserCheckpoint {
         lex_state: p.lex.save(),
         aliases_len: p.module_aliases.len(),
+        elements_len: p.promise_elements.len(),
         scopes_len: p.scopes.len(),
         decls_len: p.decls.len(),
         refs_len: p.refs.len(),
@@ -635,6 +659,7 @@ priv fn Parser.rollback(mut p: Parser, cp: ParserCheckpoint) {
     while p.module_aliases.len() > cp.aliases_len {
         let _ = try { p.module_aliases.pop()?; true } catch { NotFound { .. } => break }
     }
+    p.truncate_promise_elements(cp.elements_len)
     while p.scopes.len() > cp.scopes_len {
         let _ = try { p.scopes.pop()?; true } catch { NotFound { .. } => break }
     }
@@ -802,6 +827,28 @@ priv fn Parser.take_module_use(mut p: Parser, literal_start: u32) {
     }
 }
 
+/// `take_module_use` for a use that others may have followed.
+priv fn Parser.drop_module_use(mut p: Parser, literal_start: u32) {
+    let n: u64 = p.member_accesses.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ma: MemberAccess = p.member_accesses[i]
+        if ma.prop_len == 0u32 && ma.obj_start == literal_start {
+            let last: MemberAccess = p.member_accesses[n - 1u64]
+            p.member_accesses[i] = last
+            let _ = try { p.member_accesses.pop()?; true } catch { NotFound { .. } => false }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn Parser.truncate_promise_elements(mut p: Parser, len: u64) {
+    while p.promise_elements.len() > len {
+        let _ = try { p.promise_elements.pop()?; true } catch { NotFound { .. } => break }
+    }
+}
+
 /// Keys of the object pattern at the current token, or `.None` when it has nested patterns, defaults,
 /// computed keys or a rest element. On success the lexer is past the closing `}`.
 priv fn Parser.simple_pattern_keys(mut p: Parser) -> Option<Vec<Token>> {
@@ -859,7 +906,74 @@ priv fn Parser.bind_initializer(mut p: Parser, init: ExprInfo, pattern: LexerSta
             name_len: name.end - name.start,
             literal_start: init.ident_start,
             literal_len: init.ident_len,
+            is_promise: false,
         })
+    }
+}
+
+/// `const p = import('x')`: every use of `p` is a use of the module. Any use may follow when `p` is
+/// exported or a pattern.
+priv fn Parser.bind_promise(mut p: Parser, init: ExprInfo, name: Span, level: u64) {
+    if level == VARS_EXPORTED || name.end <= name.start {
+        p.record_module_use(init.ident_start, init.ident_len, init.ident_start)
+        return
+    }
+    p.module_aliases.push(ModuleAlias {
+        name_start: name.start,
+        name_len: name.end - name.start,
+        literal_start: init.ident_start,
+        literal_len: init.ident_len,
+        is_promise: true,
+    })
+}
+
+/// `const [{ a }, m] = await Promise.all([import('x'), import('y')])`: match the elements of the array
+/// pattern at `pattern` with the modules by position. From the first element with a default, a rest
+/// or a nested pattern on, the modules stay used as a whole.
+priv fn Parser.bind_promise_all(mut p: Parser, init: ExprInfo, pattern: LexerState, level: u64) {
+    if !(pattern.cur.kind is .LBracket) { return }
+    let after = p.lex.save()
+    p.lex.restore(pattern)
+    p.lex.advance() // `[`
+    let position: u64 = 0u64
+    while !(p.lex.cur.kind is .RBracket) && !(p.lex.cur.kind is .Eof) {
+        if p.lex.cur.kind is .Comma {
+            p.lex.advance()
+            position += 1u64
+            continue
+        }
+        let element = p.lex.save()
+        let name: Span = empty_span()
+        if p.lex.cur.kind is .LBrace {
+            let keys_opt: Option<Vec<Token>> = p.simple_pattern_keys()
+            if keys_opt.is_none() { break }
+        } else if p.lex.is_ident_like() {
+            name = Span { start: p.lex.cur.start, end: p.lex.cur.end }
+            p.lex.advance()
+        } else {
+            break
+        }
+        if !(p.lex.cur.kind is .Comma) && !(p.lex.cur.kind is .RBracket) { break }
+        // An exported name may be used in any way
+        if name.end <= name.start || level != VARS_EXPORTED {
+            p.bind_promise_element(init.ident_start, position, element, name, level)
+        }
+    }
+    p.lex.restore(after)
+}
+
+/// Bind the module at `position` of the array at `array_start`, if any, to the pattern element at `element`.
+priv fn Parser.bind_promise_element(mut p: Parser, array_start: u32, position: u64, element: LexerState, name: Span, level: u64) {
+    let i: u64 = 0u64
+    while i < p.promise_elements.len() {
+        let pe: PromiseElement = p.promise_elements[i]
+        if pe.array_start == array_start && pe.position == position {
+            p.drop_module_use(pe.literal_start)
+            let loaded: ExprInfo = ExprInfo { is_ident: true, is_promise: false, is_promise_all: false, is_arrow: false, ident_start: pe.literal_start, ident_len: pe.literal_len }
+            p.bind_initializer(loaded, element, name, level)
+            return
+        }
+        i += 1u64
     }
 }
 
@@ -899,6 +1013,7 @@ priv fn Parser.bind_then_callback(mut p: Parser, loaded: ExprInfo) {
                 name_len: tok.end - tok.start,
                 literal_start: loaded.ident_start,
                 literal_len: loaded.ident_len,
+                is_promise: false,
             })
             return
         }
@@ -965,14 +1080,17 @@ priv fn Parser.resolve_module_aliases(mut p: Parser) {
         if ma.prop_len > 0u32 {
             if alias_refs.get_cloned(ma.obj_start) is .Some(idx) {
                 let al: ModuleAlias = p.module_aliases[idx]
-                let _ = with_member.insert(ma.obj_start)
-                p.member_accesses.push(MemberAccess {
-                    obj_start: al.literal_start,
-                    obj_len: al.literal_len,
-                    prop_start: ma.prop_start,
-                    prop_len: ma.prop_len,
-                    offset: ma.offset,
-                })
+                // `p.then(...)` of a promise is a use of the whole module
+                if !al.is_promise {
+                    let _ = with_member.insert(ma.obj_start)
+                    p.member_accesses.push(MemberAccess {
+                        obj_start: al.literal_start,
+                        obj_len: al.literal_len,
+                        prop_start: ma.prop_start,
+                        prop_len: ma.prop_len,
+                        offset: ma.offset,
+                    })
+                }
             }
         }
         m += 1u64
@@ -1802,6 +1920,8 @@ priv fn Parser.parse_var_decl(mut p: Parser, is_var: bool, item_start: u32, leve
             p.bump()
             let init: ExprInfo = p.parse_expr(2u64, depth + 1u64)
             if init.is_ident { p.bind_initializer(init, pattern, simple_span, level) }
+            if init.is_promise { p.bind_promise(init, simple_span, level) }
+            if init.is_promise_all { p.bind_promise_all(init, pattern, level) }
         }
         let has_more: bool = p.lex.cur.kind is .Comma
         if !has_more { p.eat_semi() }
@@ -2815,9 +2935,10 @@ priv fn Parser.parse_unary(mut p: Parser, depth: u64) -> ExprInfo {
             }
             if is_yield { p.expr_start = p.lex.cur.start }
             let operand: ExprInfo = p.parse_unary(depth + 1u64)
+            if is_await && operand.is_promise_all { return operand }
             if !(is_await && operand.is_promise) { return expr_none() }
             p.record_module_use(operand.ident_start, operand.ident_len, operand.ident_start)
-            ExprInfo { is_ident: true, is_promise: false, is_arrow: false, ident_start: operand.ident_start, ident_len: operand.ident_len }
+            ExprInfo { is_ident: true, is_promise: false, is_promise_all: false, is_arrow: false, ident_start: operand.ident_start, ident_len: operand.ident_len }
         }
         .KwNew => {
             while p.lex.cur.kind is .KwNew { p.bump() }
@@ -2841,6 +2962,9 @@ priv fn Parser.parse_unary(mut p: Parser, depth: u64) -> ExprInfo {
 
 priv fn Parser.parse_postfix(mut p: Parser, initial: ExprInfo, depth: u64) -> ExprInfo {
     let cur: ExprInfo = initial
+    // End of `Promise.all` or one of its variants, and whether it is `all`
+    let combinator_end: u32 = std.u32.MAX
+    let is_all: bool = false
     if p.too_deep(depth) { return cur }
     loop {
         let k: TokenKind = p.lex.cur.kind
@@ -2874,6 +2998,11 @@ priv fn Parser.parse_postfix(mut p: Parser, initial: ExprInfo, depth: u64) -> Ex
                 let is_then: bool = cur.is_promise && (p.lex.cur.kind is .LParen)
                     && slice_eq_str(p.lex.src, prop_tok.start, prop_tok.end - prop_tok.start, "then")
                 if is_then { p.bind_then_callback(cur) }
+                if cur.is_ident && slice_eq_str(p.lex.src, cur.ident_start, cur.ident_len, "Promise") {
+                    let prop: str = p.lex.src[prop_tok.start.to_u64()..prop_tok.end.to_u64()].clone()
+                    is_all = prop == "all"
+                    if is_all || prop == "allSettled" || prop == "race" || prop == "any" { combinator_end = prop_tok.end }
+                }
                 cur = expr_none()
                 continue
             }
@@ -2886,6 +3015,10 @@ priv fn Parser.parse_postfix(mut p: Parser, initial: ExprInfo, depth: u64) -> Ex
             continue
         }
         if k is .LParen {
+            if p.last_end == combinator_end {
+                cur = p.parse_promise_args(is_all, depth)
+                continue
+            }
             p.parse_call_args(depth + 1u64)
             cur = expr_none()
             continue
@@ -2911,10 +3044,15 @@ priv fn Parser.parse_postfix(mut p: Parser, initial: ExprInfo, depth: u64) -> Ex
             let lt_start: u32 = p.lex.cur.start
             if p.is_known_failure(SPEC_TYPE_ARGS, lt_start, depth) { break }
             let hits: u64 = p.depth_hits
+            let is_combinator: bool = p.last_end == combinator_end
             let cp = p.checkpoint()
             p.lex.relex_lt()
             let ok: bool = p.try_parse_ts_type_args_strict(depth + 1u64)
             if ok && p.can_follow_type_args() {
+                if is_combinator && (p.lex.cur.kind is .LParen) {
+                    cur = p.parse_promise_args(is_all, depth)
+                    continue
+                }
                 if p.lex.cur.kind is .LParen {
                     p.parse_call_args(depth + 1u64)
                 } else if p.lex.cur.kind is .NoSubTemplate || (p.lex.cur.kind is .TemplateHead) {
@@ -2941,6 +3079,21 @@ priv fn Parser.parse_computed_member(mut p: Parser, obj: ExprInfo, depth: u64) {
         p.record_member_at(obj.ident_start, obj.ident_len, key.start + 1u32, key.end - 1u32, obj.ident_start)
     }
     p.bump()
+}
+
+/// Parse the arguments of `Promise.all` (`is_all`) or one of its variants. Each `import('x')` that is an
+/// element of the array literal is a use of its module.
+priv fn Parser.parse_promise_args(mut p: Parser, is_all: bool, depth: u64) -> ExprInfo {
+    let st = p.lex.save()
+    p.lex.advance() // `(`
+    let is_direct: bool = p.lex.cur.kind is .LBracket
+    while p.lex.cur.kind is .LParen { p.lex.advance() }
+    let array_start: u32 = p.lex.cur.start
+    if p.lex.cur.kind is .LBracket { p.promise_array = array_start }
+    p.lex.restore(st)
+    p.parse_call_args(depth + 1u64)
+    if is_all && is_direct { return expr_promise_all(array_start) }
+    expr_none()
 }
 
 priv fn Parser.parse_call_args(mut p: Parser, depth: u64) {
@@ -3105,15 +3258,37 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
     }
 
     if k is .LBracket {
+        let array_start: u32 = p.lex.cur.start
+        let is_promise_array: bool = array_start == p.promise_array
+        let elements_from: u64 = p.promise_elements.len()
+        let position: u64 = 0u64
+        let has_spread: bool = false
         p.bump()
         while !(p.lex.cur.kind is .RBracket) && !(p.lex.cur.kind is .Eof) {
             let before: u32 = p.lex.cur.start
             if p.lex.cur.kind is .Comma {
                 p.bump()
+                position += 1u64
                 continue
             }
-            if p.lex.cur.kind is .DotDotDot { p.bump() }
-            let _ = p.parse_expr(2u64, depth + 1u64)
+            if p.lex.cur.kind is .DotDotDot {
+                p.bump()
+                has_spread = true
+            }
+            let element: ExprInfo = p.parse_expr(2u64, depth + 1u64)
+            if is_promise_array && element.is_promise {
+                p.record_module_use(element.ident_start, element.ident_len, element.ident_start)
+                // After a spread the position is unknown
+                if !has_spread {
+                    p.promise_elements.push(PromiseElement {
+                        array_start: array_start,
+                        position: position,
+                        literal_start: element.ident_start,
+                        literal_len: element.ident_len,
+                    })
+                }
+            }
+            position += 1u64
             if p.lex.cur.kind is .Comma {
                 p.bump()
             } else if p.lex.cur.start == before {
@@ -3121,6 +3296,10 @@ priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
             }
         }
         if p.lex.cur.kind is .RBracket { p.bump() }
+        // `Promise.all([...].reverse())` changes the positions
+        if is_promise_array && !(p.lex.cur.kind is .RParen) && !(p.lex.cur.kind is .Comma) {
+            p.truncate_promise_elements(elements_from)
+        }
         return expr_none()
     }
 

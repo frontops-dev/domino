@@ -532,6 +532,41 @@ for (const [name, source] of [
   traced(`namespace use: ${name}`, workspace(XY, source), { [INDEX]: XY2 }, BOTH)
 }
 
+{
+  const f = (body) => `export const f = async () => {\n  ${body}\n};\n`
+  for (const [name, source] of [
+    ['destructured', f("const [{ x }] = await Promise.all([import('@a/lib')]);\n  return x;")],
+    ['in second place', f("const [, m] = await Promise.all([load(), import('@a/lib')]);\n  return m.x;")],
+    ['kept as an array', f("const all = await Promise.all([import('@a/lib')]);\n  return all[0].x;")],
+    ['with type arguments', f("const [m] = await Promise.all<[L]>([import('@a/lib')]);\n  return m.x;")],
+    ['returned', f("return Promise.all([import('@a/lib')]);")],
+    ['with then', f("return Promise.all([import('@a/lib')]).then(([m]) => m.x);")],
+    ['with allSettled', f("const [r] = await Promise.allSettled([import('@a/lib')]);\n  return r.value.x;")],
+    ['with race', f("return (await Promise.race([import('@a/lib')])).x;")],
+    ['with any', f("return (await Promise.any([import('@a/lib')])).x;")],
+    ['stored', f("const p = import('@a/lib');\n  return (await p).x;")],
+    ['stored, then destructured', f("const p = import('@a/lib');\n  const { x } = await p;\n  return x;")],
+    ['stored, with then', f("const p = import('@a/lib');\n  return p.then((m) => m.x);")],
+    ['stored, in Promise.all', f("const p = import('@a/lib');\n  const [m] = await Promise.all([p]);\n  return m.x;")],
+    ['stored in the module scope', `const p = import('@a/lib');\n${f('return (await p).x;')}`],
+    ['stored and exported', "export const p = import('@a/lib');\n"],
+  ]) {
+    traced(`promise of import(): ${name}`, workspace(XY, source), { [INDEX]: XY2 }, BOTH)
+  }
+
+  // No use of the changed export: only 'lib' is affected
+  for (const [name, source] of [
+    ['another member in Promise.all', f("const [{ y }] = await Promise.all([import('@a/lib')]);\n  return y;")],
+    ['another member of an element', f("const [, m] = await Promise.all([load(), import('@a/lib')]);\n  return m.y;")],
+    ['lazy()', "export const f = lazy(() => import('@a/lib'));\n"],
+    ['a loader', "const load = () => import('@a/lib');\nexport const f = { load, other: () => import('@a/lib') };\n"],
+    ['loaders in Promise.all', f("return Promise.all([() => import('@a/lib')]);")],
+    ['a shadowed name', "const p = import('@a/lib');\nexport const f = (p) => p.x;\n"],
+  ]) {
+    traced(`promise of import(), not used: ${name}`, workspace(XY, source), { [INDEX]: XY2 }, ['lib'])
+  }
+}
+
 for (const [name, barrel] of [
   ['export * as', "export * as ns from './a';\n"],
   ['import * as, then export', "import * as ns from './a';\nexport { ns };\n"],

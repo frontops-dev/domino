@@ -756,7 +756,7 @@ priv fn find_affected_internal(
                                                 affected_deps,
                                                 is_unbound,
                                             )
-                                            insert_name_keys(mut state.exported_names, fp, exposed)
+                                            mark_exported(mut state, fp, exposed)
                                             push_missing(mut syms, exposed)
                                         }
                                     }
@@ -883,7 +883,7 @@ priv fn find_affected_internal(
                     names_imported_built = true
                 }
                 if names_imported_by_source.get_view(fp) is .Some(imp_names) {
-                    insert_name_keys(mut state.exported_names, fp, imp_names)
+                    mark_exported(mut state, fp, imp_names)
                     let ini: u64 = 0u64
                     while ini < imp_names.len() {
                         syms_to_trace.push(imp_names[ini].clone())
@@ -923,7 +923,7 @@ priv fn find_affected_internal(
                                     names_imported_built = true
                                 }
                                 if names_imported_by_source.get_view(fp) is .Some(imp_names) {
-                                    insert_name_keys(mut state.exported_names, fp, imp_names)
+                                    mark_exported(mut state, fp, imp_names)
                                     let ini: u64 = 0u64
                                     while ini < imp_names.len() {
                                         if !explicit.contains(imp_names[ini]) {
@@ -1194,6 +1194,20 @@ priv fn insert_name_keys(mut keys: Set<str>, file_path: str, names: Vec<str>) {
     let i: u64 = 0u64
     while i < names.len() {
         let _ = keys.insert(domino.semantic.make_index_key(file_path, names[i]))
+        i += 1u64
+    }
+}
+
+/// Record that importers may have `names` of `file_path`. One that was already visited as a private name
+/// had its importers left out, so it is to be traced again.
+priv fn mark_exported(mut state: AffectedState, file_path: str, names: Vec<str>) {
+    let i: u64 = 0u64
+    while i < names.len() {
+        let key: str = domino.semantic.make_index_key(file_path, names[i])
+        if !state.exported_names.contains(key) {
+            let _ = state.visited.remove(key)
+            let _ = state.exported_names.insert(move key)
+        }
         i += 1u64
     }
 }

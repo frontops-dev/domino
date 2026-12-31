@@ -514,3 +514,27 @@ test('npm: a package becomes a workspace link while another copy of the version 
     ['uses-ms'],
   )
 })
+
+// `b` has a private `x` and an `x` from `dep2`. In one of the two orders the private one is visited first.
+for (const first of ['a', 'z']) {
+  test(`npm: a private name is traced when a changed package exports the same name, after project ${first}`, () => {
+    const lock = (version) =>
+      npmLock({ 'node_modules/dep1': { version }, 'node_modules/dep2': { version } }, { dep1: '1', dep2: '1' })
+    assertAffected(
+      {
+        'nx.json': '{}',
+        'package.json': '{}',
+        'package-lock.json': lock('1.0.0'),
+        [`libs/${first}/project.json`]: project_json(first),
+        [`libs/${first}/src/index.ts`]: "import { v } from 'dep1';\nexport const a = v;\n",
+        'libs/b/project.json': project_json('b'),
+        'libs/b/src/index.ts': `import { a } from '../../${first}/src/index';\nconst x = a;\nexport const y = 1;\nexport * from 'dep2';\n`,
+        'libs/user/project.json': project_json('user'),
+        'libs/user/src/index.ts': "import { x } from '../../b/src/index';\nexport const u = x;\n",
+      },
+      { 'package-lock.json': lock('1.0.1') },
+      [first, 'b', 'user'].sort(),
+      { args: ['--lockfile-strategy', 'full'] },
+    )
+  })
+}

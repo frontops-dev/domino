@@ -180,7 +180,8 @@ test('the report names only the inner project as the source', () => {
   const { report } = find_affected_with_report({ cwd: root, base: 'main', projects })
   const outer = report.projects.find((p) => p.name === 'outer')
   assert.ok(outer, 'outer imports inner, so it is affected')
-  const text = JSON.stringify(outer.causes)
-  assert.ok(!/direct/i.test(text), `no direct change: ${text}`)
-  assert.ok(!text.includes('"sourceProject":"outer"'), `outer is not its own source: ${text}`)
+  assert.deepStrictEqual(
+    outer.causes.map((c) => [c.type, c.source_project]),
+    [['imported_symbol', 'inner']],
+  )
 })

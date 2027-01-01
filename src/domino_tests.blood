@@ -1325,3 +1325,25 @@ test "ProjectIndex applies excludes to a project whose sourceRoot is above its r
         assert(index.get_package_names_by_path("libs/lib/a.spec.ts").is_empty())
     }
 }
+
+/// Whether `filter_negated_files` keeps `file`, with `!{projectRoot}/e2e/**` as a negated input.
+priv fn survives_negation(projects: [Project], file: str) -> bool {
+    let inputs: ResolvedNamedInputs = ResolvedNamedInputs { global_patterns: [], negation_patterns: ["e2e/**"] }
+    let files: Vec<ChangedFile> = [ChangedFile { file_path: file.clone(), old_path: .None, changed_lines: [1u64] }]
+    filter_negated_files(inputs, move files, projects).len() == 1u64
+}
+
+test "filter_negated_files matches against the deepest project root only" {
+    let outer: Project = bare_project("outer", "libs/outer")
+    let inner: Project = bare_project("inner", "libs/outer/e2e")
+    let orders: Vec<Vec<Project>> = [[outer.clone(), inner.clone()], [inner.clone(), outer.clone()]]
+    for projects in orders {
+        assert(survives_negation(projects.view_of(), "libs/outer/e2e/src/a.ts"))
+        assert(!survives_negation(projects.view_of(), "libs/outer/e2e/e2e/a.ts"))
+        assert(!survives_negation([outer.clone()], "libs/outer/e2e/src/a.ts"))
+        assert(survives_negation(projects.view_of(), "tools/e2e/a.ts"))
+    }
+    let root: Project = bare_project("ws", "")
+    assert(!survives_negation([root.clone(), outer.clone()], "e2e/a.ts"))
+    assert(survives_negation([bare_project("e2e", "e2e"), move root], "e2e/a.ts"))
+}

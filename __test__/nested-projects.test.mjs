@@ -145,6 +145,34 @@ for (const [name, extra, change, expected] of CASES) {
   test(name, () => assert_affected({ ...NESTED, ...extra }, change, expected, { stage: true }))
 }
 
+// A negated `{projectRoot}` input is relative to the project the file belongs to, not to one around it.
+const negated = (pattern) => JSON.stringify({ namedInputs: { default: ['{projectRoot}/**/*', pattern] } })
+const WORKSPACE = { 'project.json': JSON.stringify({ name: 'workspace' }) }
+for (const [name, extra, change, expected] of [
+  ['of the outer project keeps the inner project', { 'nx.json': negated('!{projectRoot}/inner/**') }, { [INNER]: X2 }, ['inner']],
+  [
+    'of a workspace-root project keeps the projects in it',
+    { ...WORKSPACE, 'nx.json': negated('!{projectRoot}/libs/**') },
+    { 'libs/lib/src/index.ts': X2 },
+    ['lib'],
+  ],
+  ['of the inner project drops its file', { 'nx.json': negated('!{projectRoot}/src/**') }, { [INNER]: X2 }, []],
+  [
+    'of the outer project drops its own file',
+    { 'nx.json': negated('!{projectRoot}/e2e/**') },
+    { 'libs/outer/e2e/a.ts': X1 },
+    [],
+  ],
+  [
+    'of a workspace-root project drops a top-level file',
+    { ...WORKSPACE, 'nx.json': negated('!{projectRoot}/*.ts') },
+    { 'main.ts': X1 },
+    [],
+  ],
+]) {
+  test(`negated input ${name}`, () => assert_affected({ ...NESTED, ...extra }, change, expected, { stage: true }))
+}
+
 // domino does not trace side-effect imports yet (#103). The nested case used to pass only because
 // every change in `inner` also selected `outer`.
 for (const [name, specifier, changed, expected] of [

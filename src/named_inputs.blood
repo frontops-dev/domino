@@ -291,6 +291,8 @@ pub fn root_tsconfig_triggers(changed_files: [ChangedFile], existing: [GlobalTri
     out
 }
 
+/// Drops the files a negated `{projectRoot}` input matches. As in Nx, `{projectRoot}` is the deepest
+/// project root containing the file: a project around it must not hide the changes of a nested one.
 pub fn filter_negated_files(
     inputs: ResolvedNamedInputs,
     move changed_files: Vec<ChangedFile>,
@@ -301,16 +303,14 @@ pub fn filter_negated_files(
     let i: u64 = 0u64
     while i < changed_files.len() {
         let fp: str = changed_files[i].file_path.clone()
-        let negated: bool = false
+        let owner: u64 = projects.len()
         let j: u64 = 0u64
         while j < projects.len() {
-            if inputs.is_negated(fp, projects[j].root) {
-                negated = true
-                break
-            }
+            let deeper: bool = owner == projects.len() || projects[j].root.len() > projects[owner].root.len()
+            if deeper && path_starts_with(fp, projects[j].root) { owner = j }
             j += 1u64
         }
-        if !negated {
+        if owner == projects.len() || !inputs.is_negated(fp, projects[owner].root) {
             out.push(changed_files[i].clone())
         }
         i += 1u64

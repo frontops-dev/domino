@@ -1,0 +1,13 @@
+namespace domino
+
+test "parse_tree_listing keeps regular files with their raw paths" {
+    let listing: str = "100644 blob aaaa      12\tsrc/a b.ts\x00120000 blob bbbb       4\tlink.ts\x00160000 commit cccc       -\tsub\x00100755 blob dddd       0\tsrc/\u{e9}\t.ts\x00"
+    let blobs: Vec<BaseBlob> = parse_tree_listing(listing)
+    assert(blobs.len() == 2u64)
+    assert(blobs[0u64].oid == "aaaa")
+    assert(blobs[0u64].size == 12u64)
+    assert(blobs[0u64].path == "src/a b.ts")
+    assert(blobs[1u64].size == 0u64)
+    assert(blobs[1u64].path == "src/\u{e9}\t.ts")
+    assert(parse_tree_listing("").is_empty())
+}

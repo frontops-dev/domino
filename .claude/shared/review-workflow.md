@@ -7,7 +7,7 @@ Shared validation and presentation workflow used by commands like `/review-pr`, 
 For each issue reported by a specialist, the orchestrating command must validate:
 
 1. **Check CLAUDE.md guidelines**
-   - Does the project's CLAUDE.md accept this pattern? (e.g., `unsafe` transmute in analyzer.rs is documented and intentional)
+   - Does the project's CLAUDE.md accept this pattern? (e.g., module pinning in the Node-API shim is documented and intentional)
    - Is there a project convention that makes this acceptable?
 
 2. **Spot-check the code**
@@ -37,10 +37,10 @@ Use this shell output format with severity groupings:
 
 ▶ CRITICAL ISSUES (count)
 
-#1 Issue Title -- `path/to/file.rs:42`
+#1 Issue Title -- `path/to/file.blood:42`
 **Why this matters:** [Explain relevance to THIS project, not generic best practices]
 **Suggestion:**
-\`\`\`rust
+\`\`\`blood
 // suggested fix
 \`\`\`
 
@@ -48,7 +48,7 @@ Use this shell output format with severity groupings:
 
 ▶ MEDIUM ISSUES (count)
 
-#2 Issue Title -- `path/to/file.rs:88`
+#2 Issue Title -- `path/to/file.blood:88`
 **Why this matters:** [...]
 **Suggestion:** [...]
 
@@ -56,15 +56,15 @@ Use this shell output format with severity groupings:
 
 ▶ LOW ISSUES (count)
 
-#3 Issue Title -- `path/to/file.rs:120`
+#3 Issue Title -- `path/to/file.blood:120`
 **Suggestion:** [...]
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 ▶ WHAT'S DONE WELL
 
-- Clean ownership patterns in core.rs
-- Good error handling with thiserror
+- Clean ownership patterns in core.blood
+- Errors carry context
 - Well-structured tests
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -74,7 +74,7 @@ Mark issues found in unchanged code (impacted by changes) with `[OUTSIDE CHANGE]
 
 ## Writing Style Rules
 
-- Be direct: "This should use `?` instead of `unwrap()`" not "It might be beneficial to consider..."
+- Be direct: "This should return the error instead of ignoring it" not "It might be beneficial to consider..."
 - Use natural language like a colleague in code review
 - NO em-dashes mid-sentence in GitHub comments; use periods or commas instead
 - NO templated phrases: "It's worth noting that...", "This review covers..."
@@ -88,9 +88,9 @@ Show what was filtered and why:
 
 ```
 Filtered X issues:
-- "Unnecessary clone in core.rs:55" -- Pre-existing (verified via git show)
-- "Missing docs on process_files" -- Clippy would catch this
-- "unsafe in analyzer.rs:189" -- Documented transmute per CLAUDE.md
+- "Unnecessary clone in core.blood:55" -- Pre-existing (verified via git show)
+- "Unused variable in git.blood:12" -- `blood lint` would catch this
+- "Module pinning in domino_napi.c" -- Documented per CLAUDE.md
 ```
 
 ## Post-Validation Options
@@ -105,8 +105,8 @@ After presenting the report, offer:
 
 | Specialist | Scope | When to Use |
 |---|---|---|
-| `rust-specialist` | Ownership, lifetimes, error handling, performance, idioms, Cargo | All `.rs` and `Cargo.toml` changes |
-| `security-specialist` | Unsafe code, FFI, supply chain, input validation | Files with `unsafe`, FFI, new deps |
+| `blood-specialist` | Ownership, effects, errors, parser and resolver, FFI | All `.blood`, `napi/` and `package.blood` changes |
+| `security-specialist` | C code, FFI, supply chain, input validation | C code, FFI, new deps |
 | `test-specialist` | Test coverage, quality, patterns | Test files and source without tests |
 | `ai-specialist` | Agent definitions, commands, prompt quality | `.claude/` directory changes |
 

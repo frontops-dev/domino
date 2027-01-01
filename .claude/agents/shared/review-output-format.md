@@ -26,7 +26,7 @@ SUMMARY: assessment=NEEDS_ATTENTION files=3 positives=Clean ownership patterns|G
 | `EXCELLENT` | No issues found. Code is well-written with notable positive patterns. |
 | `GOOD` | Only low-severity findings or minor suggestions. No functional concerns. |
 | `NEEDS_ATTENTION` | Medium-severity findings that should be addressed before merge. |
-| `CRITICAL` | Critical-severity findings. Memory safety, soundness, or correctness issues. |
+| `CRITICAL` | Critical-severity findings. Memory safety, security, or correctness issues. |
 
 ### SUMMARY Fields
 
@@ -41,7 +41,7 @@ SUMMARY: assessment=NEEDS_ATTENTION files=3 positives=Clean ownership patterns|G
 Each finding is a single JSON object on its own line:
 
 ```
-{"s":"critical","t":"Unsafe block without safety docs","f":"src/semantic/analyzer.rs","l":42,"d":"transmute without SAFETY comment documenting the invariants that make this safe","x":"Add // SAFETY: comment explaining why the transmute is sound — document the lifetime guarantees","c":95}
+{"s":"critical","t":"Template literal desyncs the lexer","f":"src/oxc/lexer.blood","l":42,"d":"A nested template drops the imports that follow it","x":"Fix the re-lex and add a test","c":95}
 ```
 
 ### Field Definitions
@@ -59,39 +59,31 @@ Each finding is a single JSON object on its own line:
 
 ---
 
-## Severity Guidelines (Rust-Specific)
+## Severity Guidelines
 
 ### critical
 
-Issues that can cause undefined behavior, data loss, or security vulnerabilities:
+Issues that can cause crashes, silently wrong results, or security vulnerabilities:
 
-- Undefined behavior (UB) potential
-- Memory safety violations (use-after-free, double-free, buffer overflow)
-- Soundness holes in public API (safe code can trigger UB)
-- Data races (missing Send/Sync bounds, shared mutable state)
-- Unsafe code without `// SAFETY:` documentation
-- FFI boundary violations
-- Panic in FFI callbacks (UB across FFI boundary)
+- Affected projects missed (parser, resolver or pipeline error)
+- Memory safety violations in the C shim or at the FFI boundary
+- Command or option injection
 
 ### medium
 
 Issues that affect correctness, maintainability, or performance:
 
-- Non-idiomatic patterns that harm readability
-- Suboptimal error handling (bare `?` without context, `unwrap()` in production paths)
+- Suboptimal error handling
 - Unnecessary allocations or clones
 - Missing test coverage for new functionality
-- Logic errors that do not cause UB but produce wrong results
-- Missing `#[must_use]` on important Result-returning functions
 
 ### low
 
 Suggestions and minor improvements:
 
-- Style preferences beyond `cargo fmt`
+- Style preferences
 - Documentation gaps
 - Minor performance optimizations
-- Alternative API designs
 - Naming improvements
 
 ---
@@ -112,14 +104,13 @@ Suggestions and minor improvements:
 ### Clean Review (No Issues)
 
 ```
-SUMMARY: assessment=EXCELLENT files=5 positives=Strong error handling with thiserror|Efficient use of iterators|Well-documented unsafe blocks
+SUMMARY: assessment=EXCELLENT files=5 positives=Errors carry context|Parser tests cover the new syntax
 ```
 
 ### Review with Findings
 
 ```
-SUMMARY: assessment=NEEDS_ATTENTION files=3 positives=Clean module structure|Good test coverage
-{"s":"medium","t":"Missing error context on fallible operation","f":"src/git.rs","l":87,"d":"The `?` operator is used without .context() or .map_err(), making it hard to diagnose failures in git diff parsing","x":"Add .context(\"Failed to parse git diff output\") using anyhow::Context","c":82}
-{"s":"low","t":"Unnecessary clone of PathBuf","f":"src/core.rs","l":215,"d":"path.clone() is called but the owned value is not used after this point — the clone is unnecessary","x":"Remove .clone() and pass the owned PathBuf directly","c":75}
-{"s":"critical","t":"Unsound transmute in public function","f":"src/semantic/analyzer.rs","l":142,"d":"transmute is used to extend a lifetime but the source reference can be invalidated if the caller drops the allocator","x":"Ensure the allocator is stored alongside the transmuted reference, or use a self-referential struct pattern","c":91,"i":true}
+SUMMARY: assessment=NEEDS_ATTENTION files=3 positives=Clear module structure|Good test coverage
+{"s":"medium","t":"Skipped file is not reported","f":"src/semantic/analyzer.blood","l":87,"d":"A file that cannot be read is dropped without a warning","x":"Log it with std.Log.warn","c":82}
+{"s":"low","t":"Unnecessary clone of path","f":"src/core.blood","l":215,"d":"path.clone() is called but the value is not used afterwards","x":"Move the value instead","c":75}
 ```

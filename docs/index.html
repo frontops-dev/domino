@@ -6,7 +6,7 @@
     <title>domino — Semantic Change Detection for Monorepos</title>
     <meta
       name="description"
-      content="A high-performance Rust implementation of True Affected — semantic change detection for monorepos using the Oxc parser."
+      content="A high-performance implementation of True Affected — semantic change detection for monorepos, written in Blood."
     />
     <!-- Favicon -->
     <link rel="icon" href="./assets/logo.svg" type="image/svg+xml" />
@@ -17,7 +17,7 @@
     <meta property="og:title" content="domino — Semantic Change Detection for Monorepos" />
     <meta
       property="og:description"
-      content="A high-performance Rust implementation of True Affected. Analyzes AST-level code changes and follows symbol references to find truly affected projects in your monorepo. 3–5× faster than TypeScript."
+      content="A high-performance implementation of True Affected. Analyzes AST-level code changes and follows symbol references to find truly affected projects in your monorepo."
     />
     <meta property="og:image" content="https://frontops-dev.github.io/domino/assets/banner.png" />
     <meta property="og:image:width" content="1200" />
@@ -28,7 +28,7 @@
     <meta name="twitter:title" content="domino — Semantic Change Detection for Monorepos" />
     <meta
       name="twitter:description"
-      content="A high-performance Rust implementation of True Affected. Analyzes AST-level code changes and follows symbol references to find truly affected projects in your monorepo. 3–5× faster than TypeScript."
+      content="A high-performance implementation of True Affected. Analyzes AST-level code changes and follows symbol references to find truly affected projects in your monorepo."
     />
     <meta name="twitter:image" content="https://frontops-dev.github.io/domino/assets/banner.png" />
 
@@ -866,10 +866,10 @@
             <img src="./assets/logo.svg" alt="domino logo" class="hero-logo" />
             <h1>domino</h1>
             <p class="hero-tagline">
-              A high-performance Rust implementation of <strong style="color: var(--text)"
+              A high-performance implementation of <strong style="color: var(--text)"
                 >True Affected</strong
               >
-              — semantic change detection for monorepos using the Oxc parser.
+              — semantic change detection for monorepos, written in Blood.
             </p>
             <div class="hero-actions">
               <a href="#installation" class="btn btn-primary"> Get started → </a>
@@ -895,8 +895,8 @@
               </div>
               <div class="hero-feature">
                 <div class="hero-feature-icon">⚡</div>
-                <div class="hero-feature-title">3–5× Faster</div>
-                <div class="hero-feature-desc">Powered by Rust and the Oxc parser</div>
+                <div class="hero-feature-title">Native</div>
+                <div class="hero-feature-desc">Compiled binaries with a built-in parser</div>
               </div>
               <div class="hero-feature">
                 <div class="hero-feature-icon">🔗</div>
@@ -911,7 +911,7 @@
               <div class="hero-feature">
                 <div class="hero-feature-icon">🏗️</div>
                 <div class="hero-feature-title">Workspace Support</div>
-                <div class="hero-feature-desc">Nx, Turborepo, npm/yarn/pnpm/bun workspaces</div>
+                <div class="hero-feature-desc">Nx, Turborepo, Rush, npm/yarn/pnpm/bun workspaces</div>
               </div>
               <div class="hero-feature">
                 <div class="hero-feature-icon">🟢</div>
@@ -927,7 +927,8 @@
               Installation
               <a href="#installation" class="anchor">#</a>
             </h2>
-            <p>domino is distributed as an npm package with native binaries for all major platforms.</p>
+            <p>domino is distributed as an npm package with native binaries for Linux (glibc 2.28+ and musl), macOS 15+ and
+              Windows x64 (which needs the Visual C++ 2015-2022 redistributable).</p>
 
             <h3>npx (no install required)</h3>
             <p>The easiest way to use domino — no installation needed:</p>
@@ -944,11 +945,12 @@
 <span class="t-cmd">pnpm</span> add -g @front-ops/domino</code></pre>
 
             <h3>Binary from source</h3>
-            <p>If you prefer a standalone binary built from source:</p>
+            <p>Building from source needs <a href="https://github.com/anomalyco/blood">Blood</a> 0.0.23 and Node.js. Blood is early pre-alpha.</p>
             <pre><code><span class="t-cmd">git</span> clone https://github.com/frontops-dev/domino.git
 <span class="t-cmd">cd</span> domino
-<span class="t-cmd">cargo</span> build --release
-<span class="t-comment"># Binary available at ./target/release/domino</span></code></pre>
+<span class="t-cmd">blood</span> pkg fetch
+<span class="t-cmd">npm</span> run build:cli
+<span class="t-comment"># Binary available at ./domino</span></code></pre>
           </section>
 
           <!-- Quick Start -->
@@ -1204,8 +1206,8 @@ console.<span class="t-cmd">log</span>(affected)
                 <div class="flow-step-body">
                   <div class="flow-step-title">Semantic Parsing</div>
                   <div class="flow-step-desc">
-                    All TypeScript/JavaScript files in the workspace are parsed using Oxc, building a full AST and
-                    semantic model with an import/export graph.
+                    All TypeScript/JavaScript files in the workspace are parsed with the built-in parser, which indexes symbols,
+                    scopes and references into an import/export graph.
                   </div>
                 </div>
               </div>
@@ -1258,7 +1260,7 @@ console.<span class="t-cmd">log</span>(affected)
               Architecture
               <a href="#architecture" class="anchor">#</a>
             </h2>
-            <p>domino is a Rust crate that also ships as an npm package via N-API bindings.</p>
+            <p>domino is a Blood program that ships as a CLI binary and as a Node-API addon, both through npm.</p>
 
             <div class="table-wrap">
               <table>
@@ -1272,43 +1274,43 @@ console.<span class="t-cmd">log</span>(affected)
                 <tbody>
                   <tr>
                     <td><strong>Core Algorithm</strong></td>
-                    <td><code>src/core.rs</code></td>
-                    <td>Orchestrates the 6-step detection pipeline</td>
+                    <td><code>src/core.blood</code></td>
+                    <td>Orchestrates the detection pipeline</td>
                   </tr>
                   <tr>
                     <td><strong>Git Integration</strong></td>
-                    <td><code>src/git.rs</code></td>
+                    <td><code>src/git.blood</code></td>
                     <td>Parses diffs, extracts changed files and line ranges</td>
                   </tr>
                   <tr>
                     <td><strong>Semantic Analyzer</strong></td>
-                    <td><code>src/semantic/analyzer.rs</code></td>
-                    <td>Parses all files with Oxc, builds import/export index</td>
+                    <td><code>src/semantic/analyzer.blood</code></td>
+                    <td>Parses all files, builds the import and re-export indexes</td>
                   </tr>
                   <tr>
                     <td><strong>Reference Finder</strong></td>
-                    <td><code>src/semantic/reference_finder.rs</code></td>
-                    <td>Follows symbol references across files via oxc_resolver</td>
+                    <td><code>src/semantic/reference_finder.blood</code></td>
+                    <td>Follows symbol references across files</td>
                   </tr>
                   <tr>
                     <td><strong>Lockfile Analyzer</strong></td>
-                    <td><code>src/lockfile.rs</code></td>
+                    <td><code>src/lockfile.blood</code></td>
                     <td>Parses all lockfile formats, builds reverse dep graph</td>
                   </tr>
                   <tr>
                     <td><strong>Workspace</strong></td>
                     <td><code>src/workspace/</code></td>
-                    <td>Project discovery for Nx, Turbo, and generic workspaces</td>
+                    <td>Project discovery for Nx, Turbo, Rush and generic workspaces</td>
                   </tr>
                   <tr>
                     <td><strong>CLI</strong></td>
-                    <td><code>src/cli.rs</code></td>
-                    <td>Command-line interface (clap)</td>
+                    <td><code>src/cli.blood</code></td>
+                    <td>Command-line interface</td>
                   </tr>
                   <tr>
                     <td><strong>N-API Bindings</strong></td>
-                    <td><code>src/lib.rs</code></td>
-                    <td>Node.js integration via napi-rs</td>
+                    <td><code>napi/</code>, <code>src/ffi.blood</code></td>
+                    <td>Node.js integration via a C Node-API shim</td>
                   </tr>
                 </tbody>
               </table>
@@ -1319,34 +1321,26 @@ console.<span class="t-cmd">log</span>(affected)
               <table>
                 <thead>
                   <tr>
-                    <th>Crate</th>
+                    <th>Component</th>
                     <th>Purpose</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr>
-                    <td><code>oxc_parser</code></td>
-                    <td>Fast JavaScript/TypeScript parsing</td>
+                    <td><a href="https://github.com/anomalyco/blood">Blood</a></td>
+                    <td>Implementation language (early pre-alpha)</td>
                   </tr>
                   <tr>
-                    <td><code>oxc_semantic</code></td>
-                    <td>Semantic analysis and symbol tables</td>
+                    <td><code>src/oxc/</code></td>
+                    <td>TS/TSX/JS/JSX parser, scope analysis and module resolver</td>
                   </tr>
                   <tr>
-                    <td><code>oxc_resolver</code></td>
-                    <td>Module resolution (same engine as Rolldown and Nova)</td>
+                    <td>Node-API</td>
+                    <td>Node.js native addon interface</td>
                   </tr>
                   <tr>
-                    <td><code>napi-rs</code></td>
-                    <td>Node.js native addon bindings</td>
-                  </tr>
-                  <tr>
-                    <td><code>serde / serde_yaml</code></td>
-                    <td>JSON/YAML lockfile parsing</td>
-                  </tr>
-                  <tr>
-                    <td><code>rustc-hash</code></td>
-                    <td>FxHashMap/FxHashSet for performance-critical lookups</td>
+                    <td><code>yaml</code>, <code>walk</code>, <code>regex</code></td>
+                    <td>Blood packages for YAML, directory walking and regular expressions</td>
                   </tr>
                 </tbody>
               </table>
@@ -1360,57 +1354,17 @@ console.<span class="t-cmd">log</span>(affected)
               <a href="#performance" class="anchor">#</a>
             </h2>
             <p>
-              domino is significantly faster than the original TypeScript implementation, primarily because Rust and
-              Oxc avoid the overhead of the TypeScript compiler.
+              domino is a native binary that needs no TypeScript compiler. Benchmarks against the earlier Rust releases
+              can be reproduced with <code>bench/benchmark.py</code>; see the
+              <a href="https://github.com/frontops-dev/domino#benchmarks">README</a>.
             </p>
 
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Metric</th>
-                    <th>TypeScript (traf)</th>
-                    <th>Rust (domino)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <td>Parser</td>
-                    <td>ts-morph (TypeScript compiler)</td>
-                    <td><span class="tag tag-green">Oxc parser</span></td>
-                  </tr>
-                  <tr>
-                    <td>Parsing speed</td>
-                    <td>Baseline</td>
-                    <td><span class="tag tag-green">3–5× faster</span></td>
-                  </tr>
-                  <tr>
-                    <td>Memory usage</td>
-                    <td>Baseline</td>
-                    <td><span class="tag tag-green">~50% less</span></td>
-                  </tr>
-                  <tr>
-                    <td>Startup time</td>
-                    <td>~1–2 s (Node.js + deps)</td>
-                    <td><span class="tag tag-green">&lt;100 ms</span></td>
-                  </tr>
-                  <tr>
-                    <td>Binary size</td>
-                    <td>Requires Node.js runtime</td>
-                    <td><span class="tag tag-blue">Single binary</span></td>
-                  </tr>
-                  <tr>
-                    <td>Lockfile detection</td>
-                    <td>Not available</td>
-                    <td><span class="tag tag-green">Built-in</span></td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-
             <h3>Internal optimisations</h3>
-            <p>Several data-structure choices make the hot path as fast as possible:</p>
             <ul style="color: var(--text-muted); padding-left: 20px; display: flex; flex-direction: column; gap: 6px; font-size: 14px; margin-top: 8px;">
+              <li>
+                <strong style="color: var(--text)">Parallel parsing</strong> — source files are parsed across worker
+                threads.
+              </li>
               <li>
                 <strong style="color: var(--text)">Import index</strong> — maps
                 <code>(source_file, symbol_name)</code> → importers for O(1) reverse lookup instead of scanning all
@@ -1419,14 +1373,6 @@ console.<span class="t-cmd">log</span>(affected)
               <li>
                 <strong style="color: var(--text)">Resolution cache</strong> — caches
                 <code>(from_file, specifier)</code> → resolved path to avoid redundant module resolution.
-              </li>
-              <li>
-                <strong style="color: var(--text)">FxHashMap / FxHashSet</strong> throughout the lockfile module for
-                performance-critical lookups.
-              </li>
-              <li>
-                <strong style="color: var(--text)">Arena allocator</strong> — Oxc uses an arena allocator for AST
-                nodes, reducing allocator pressure.
               </li>
             </ul>
           </section>
@@ -1509,7 +1455,7 @@ console.<span class="t-cmd">log</span>(affected)
                   <tr>
                     <th>Feature</th>
                     <th>traf (TypeScript)</th>
-                    <th>domino (Rust)</th>
+                    <th>domino</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1548,11 +1494,6 @@ console.<span class="t-cmd">log</span>(affected)
                     <td><span class="tag tag-orange">✗</span></td>
                     <td><span class="tag tag-green">✓</span></td>
                   </tr>
-                  <tr>
-                    <td>Performance</td>
-                    <td>Baseline</td>
-                    <td><span class="tag tag-green">3–5× faster</span></td>
-                  </tr>
                 </tbody>
               </table>
             </div>
@@ -1566,44 +1507,29 @@ console.<span class="t-cmd">log</span>(affected)
             </h2>
 
             <h3>Build</h3>
-            <pre><code><span class="t-comment"># Debug build</span>
-<span class="t-cmd">cargo</span> build
+            <pre><code><span class="t-cmd">blood</span> pkg fetch
 
-<span class="t-comment"># Release build (optimised)</span>
-<span class="t-cmd">cargo</span> build --release
-
-<span class="t-comment"># Node.js bindings</span>
-<span class="t-cmd">yarn</span> build</code></pre>
+<span class="t-comment"># CLI and Node.js addon</span>
+<span class="t-cmd">npm</span> run build</code></pre>
 
             <h3>Tests</h3>
-            <pre><code><span class="t-comment"># Unit tests</span>
-<span class="t-cmd">cargo</span> test --lib
+            <pre><code><span class="t-comment"># Blood unit tests</span>
+<span class="t-cmd">blood</span> test
 
-<span class="t-comment"># Integration tests (must be serial — modify git state)</span>
-<span class="t-cmd">cargo</span> test --test integration_test -- --test-threads=1
+<span class="t-comment"># CLI and Node.js tests (build first)</span>
+<span class="t-cmd">npm</span> test
 
-<span class="t-comment"># JavaScript tests</span>
-<span class="t-cmd">yarn</span> test</code></pre>
+<span class="t-comment"># End-to-end scenarios</span>
+<span class="t-cmd">python3</span> bench/parity_test.py --blood ./domino</code></pre>
 
-            <h3>Lint &amp; Format</h3>
-            <pre><code><span class="t-cmd">cargo</span> fmt --all
-<span class="t-cmd">cargo</span> clippy --all-targets --all-features
-<span class="t-cmd">yarn</span> lint</code></pre>
-
-            <div class="callout callout-warn">
-              <span class="callout-icon">⚠️</span>
-              <div class="callout-body">
-                <p>
-                  Integration tests modify git state and <strong style="color: var(--text)">must run serially</strong>:
-                  always pass <code>--test-threads=1</code>.
-                </p>
-              </div>
-            </div>
+            <h3>Check &amp; Lint</h3>
+            <pre><code><span class="t-cmd">blood</span> check
+<span class="t-cmd">blood</span> lint</code></pre>
           </section>
         </div>
 
         <footer>
-          <span>Built with Rust + Oxc</span>
+          <span>Built with Blood</span>
           <span>
             <a href="https://github.com/frontops-dev/domino" target="_blank" rel="noopener">GitHub</a>
             &nbsp;·&nbsp;

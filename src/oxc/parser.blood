@@ -1,0 +1,4204 @@
+namespace domino.oxc
+
+priv const MAX_PARSE_DEPTH: u64 = 256u64
+// Kept free below an expression or a type, so that the strict parsers of arrow and function type
+// parameters fail because of the syntax and not because of the limit.
+priv const EXPR_HEADROOM: u64 = 16u64
+priv const TYPE_HEADROOM: u64 = 4u64
+
+// Kinds of speculative parse remembered by `Parser.spec_failures`.
+priv const SPEC_ARROW: u64 = 0u64
+priv const SPEC_GENERIC_ARROW: u64 = 1u64
+priv const SPEC_TYPE_ARGS: u64 = 2u64
+priv const SPEC_FN_TYPE: u64 = 3u64
+priv const SPEC_INFER_CONSTRAINT: u64 = 4u64
+priv const SPEC_KINDS: u64 = 8u64
+
+// What `Parser.skip_deep` skips: the `{` or `[` group or the JSX element that starts here, an
+// expression or statement, an expression up to a comma, or a type.
+priv const SKIP_GROUP: u64 = 0u64
+priv const SKIP_JSX: u64 = 1u64
+priv const SKIP_SEQUENCE: u64 = 2u64
+priv const SKIP_ITEM: u64 = 3u64
+priv const SKIP_TYPE: u64 = 4u64
+
+// What is open around the current token during `Parser.skip_deep`.
+priv const OPEN_NONE: u64 = 0u64
+priv const OPEN_BRACKET: u64 = 1u64
+priv const OPEN_CONDITION: u64 = 2u64
+priv const OPEN_TEMPLATE: u64 = 3u64
+priv const OPEN_ANGLE: u64 = 4u64
+priv const OPEN_JSX_TAG: u64 = 5u64
+priv const OPEN_JSX_CHILDREN: u64 = 6u64
+
+// Where a variable declaration stands.
+priv const VARS_NESTED: u64 = 0u64
+priv const VARS_TOP: u64 = 1u64
+priv const VARS_EXPORTED: u64 = 2u64
+
+@derive(Copy, Eq)
+priv struct ExprInfo {
+    /// The value is that of an identifier or, for `require('x')` and `await import('x')`, that of the
+    /// module named by the string literal at `ident_start`.
+    priv is_ident: bool
+    /// `import('x')`, with the literal at `ident_start`.
+    priv is_promise: bool
+    /// `Promise.all([...])`, awaited or not, with the `[` at `ident_start`.
+    priv is_promise_all: bool
+    priv is_arrow: bool
+    priv ident_start: u32
+    priv ident_len: u32
+}
+
+priv fn expr_none() -> ExprInfo {
+    ExprInfo { is_ident: false, is_promise: false, is_promise_all: false, is_arrow: false, ident_start: 0u32, ident_len: 0u32 }
+}
+
+priv fn expr_arrow() -> ExprInfo {
+    ExprInfo { is_ident: false, is_promise: false, is_promise_all: false, is_arrow: true, ident_start: 0u32, ident_len: 0u32 }
+}
+
+priv fn expr_ident(tok: Token) -> ExprInfo {
+    ExprInfo { is_ident: true, is_promise: false, is_promise_all: false, is_arrow: false, ident_start: tok.start, ident_len: tok.end - tok.start }
+}
+
+priv fn expr_promise(literal: Token) -> ExprInfo {
+    ExprInfo { is_ident: false, is_promise: true, is_promise_all: false, is_arrow: false, ident_start: literal.start, ident_len: literal.end - literal.start }
+}
+
+priv fn expr_promise_all(array_start: u32) -> ExprInfo {
+    ExprInfo { is_ident: false, is_promise: false, is_promise_all: true, is_arrow: false, ident_start: array_start, ident_len: 1u32 }
+}
+
+priv fn empty_span() -> Span {
+    Span { start: 0u32, end: 0u32 }
+}
+
+/// A local name for a module loaded at run time: `m` in `const m = await import('x')`.
+@derive(Copy, Eq)
+priv struct ModuleAlias {
+    priv name_start: u32
+    priv name_len: u32
+    priv literal_start: u32
+    priv literal_len: u32
+    /// The name holds the promise, as in `const p = import('x')`: its members are not those of the module.
+    priv is_promise: bool
+}
+
+/// `import('x')` as the element number `position` of the array passed to `Promise.all`.
+@derive(Copy, Eq)
+priv struct PromiseElement {
+    priv array_start: u32
+    priv position: u64
+    priv literal_start: u32
+    priv literal_len: u32
+}
+
+@derive(Eq)
+priv struct ParserCheckpoint {
+    priv lex_state: LexerState
+    priv aliases_len: u64
+    priv elements_len: u64
+    priv scopes_len: u64
+    priv decls_len: u64
+    priv refs_len: u64
+    priv members_len: u64
+    priv imports_len: u64
+    priv cur_scope: u32
+    priv last_end: u32
+    priv true_branch_start: u32
+    priv expr_start: u32
+}
+
+priv struct Parser {
+    priv lex: Lexer
+    priv is_ts: bool
+    priv is_jsx: bool
+    priv imports: Vec<domino.Import>
+    priv exports: Vec<domino.Export>
+    priv items: Vec<TopItem>
+    priv item_names: Vec<Span>
+    priv export_spec_groups: Vec<Vec<ExportSpecSpan>>
+    priv scopes: Vec<ScopeNode>
+    priv decls: Vec<ScopeDecl>
+    priv refs: Vec<IdentRef>
+    priv member_accesses: Vec<MemberAccess>
+    priv structured_specifier_offsets: Vec<u32>
+    priv cur_scope: u32
+    priv module_aliases: Vec<ModuleAlias>
+    priv promise_elements: Vec<PromiseElement>
+    /// Start of the last array literal found to be the argument of `Promise.all` or one of its variants.
+    priv promise_array: u32
+    /// Depth of the destructuring pattern whose elements become top-level items.
+    priv pattern_depth: u64
+    /// Roots of the assignment targets in the current top-level statement, outside functions.
+    priv assigned: Vec<Span>
+    priv in_top_statement: bool
+    priv is_commonjs: bool
+    /// Start of the object literal assigned to `module.exports`, whose properties become items, and
+    /// the `module` or `exports` before it.
+    priv commonjs_object: u32
+    priv commonjs_root: Span
+    priv last_end: u32
+    /// Failed speculative parses, so nested ones are never retried (which would be exponential):
+    /// `offset * SPEC_KINDS + kind` -> 0, or the depth of an attempt that hit `MAX_PARSE_DEPTH`.
+    priv spec_failures: Map<u64, u64>
+    /// How often `MAX_PARSE_DEPTH` cut a parse short.
+    priv depth_hits: u64
+    /// Start of the innermost `c ? <here>` branch, where `(x) : y => z` is ambiguous.
+    priv true_branch_start: u32
+    /// Start of the innermost assignment expression, the only place where `(` can open an arrow function.
+    priv expr_start: u32
+}
+
+/// Parse a TypeScript/TSX/JavaScript/JSX source file (strips leading UTF-8 BOM).
+pub fn parse_file(file_path: str, raw_source: str) -> ParsedFile {
+    let source: str = domino.strip_bom(raw_source)
+    let parsed: ParsedFile = parse_file_detached(file_path, source)
+    parsed.source = move source
+    parsed
+}
+
+/// Parse `source` (already BOM-stripped) by borrowing it without copying the string.
+/// The caller is responsible for moving `source` into `returned.source` afterwards.
+pub fn parse_file_detached(file_path: str, source: str) -> ParsedFile {
+    let ext: Option<view str> = domino.path_extension(file_path)
+    let is_ts: bool = match ext {
+        .Some(e) => e == "ts" || e == "tsx" || e == "mts" || e == "cts"
+        .None => true
+    }
+    let is_jsx: bool = match ext {
+        .Some(e) => e == "tsx" || e == "jsx" || e == "js" || e == "mjs" || e == "cjs"
+        .None => false
+    }
+    parse_source_detached(source, is_ts, is_jsx)
+}
+
+priv fn parse_source_detached(source: str, is_ts: bool, is_jsx: bool) -> ParsedFile {
+    let lex = Lexer.new(source)
+    let scopes: Vec<ScopeNode> = [ScopeNode { parent: std.u32.MAX, is_fn_or_root: true }]
+    let est_refs: u64 = source.len() / 24u64 + 8u64
+    let p = Parser {
+        lex: move lex,
+        is_ts: is_ts,
+        is_jsx: is_jsx,
+        imports: [],
+        exports: [],
+        items: Vec.with_capacity(16u64),
+        item_names: Vec.with_capacity(16u64),
+        export_spec_groups: [],
+        scopes: move scopes,
+        decls: Vec.with_capacity(32u64),
+        refs: Vec.with_capacity(est_refs),
+        member_accesses: Vec.with_capacity(16u64),
+        structured_specifier_offsets: [],
+        cur_scope: 0u32,
+        module_aliases: [],
+        promise_elements: [],
+        promise_array: std.u32.MAX,
+        pattern_depth: std.u64.MAX,
+        assigned: [],
+        in_top_statement: false,
+        is_commonjs: false,
+        commonjs_object: std.u32.MAX,
+        commonjs_root: empty_span(),
+        last_end: 0u32,
+        spec_failures: Map.new(),
+        depth_hits: 0u64,
+        true_branch_start: std.u32.MAX,
+        expr_start: std.u32.MAX,
+    }
+    p.parse_program()
+    ParsedFile {
+        source: "",
+        lines: domino.LineIndex.new(source),
+        imports: move p.imports,
+        exports: move p.exports,
+        items: move p.items,
+        item_names: move p.item_names,
+        export_spec_groups: move p.export_spec_groups,
+        scopes: move p.scopes,
+        decls: move p.decls,
+        refs: move p.refs,
+        member_accesses: move p.member_accesses,
+        structured_specifier_offsets: move p.structured_specifier_offsets,
+        is_commonjs: p.is_commonjs,
+    }
+}
+
+priv fn Parser.bump(mut p: Parser) {
+    p.last_end = p.lex.cur.end
+    p.lex.advance()
+}
+
+/// Whether `depth` reached the nesting limit (counted, so speculation can tell why it failed).
+priv fn Parser.too_deep(mut p: Parser, depth: u64) -> bool {
+    if depth < MAX_PARSE_DEPTH { return false }
+    p.depth_hits += 1u64
+    true
+}
+
+/// Whether the speculative parse `kind` at `start` is known to fail. A failure caused by the
+/// nesting limit is retried only from a shallower depth.
+priv fn Parser.is_known_failure(mut p: Parser, kind: u64, start: u32, depth: u64) -> bool {
+    let key: u64 = start.to_u64() * SPEC_KINDS + kind
+    let .Some(failed_depth) = p.spec_failures.get_cloned(key) else { return false }
+    if failed_depth == 0u64 { return true }
+    if depth < failed_depth { return false }
+    p.depth_hits += 1u64
+    true
+}
+
+/// Remember that the speculative parse `kind` at `start` failed. `hits` is `depth_hits` before it.
+priv fn Parser.record_failure(mut p: Parser, kind: u64, start: u32, depth: u64, hits: u64) {
+    let key: u64 = start.to_u64() * SPEC_KINDS + kind
+    let failed_depth: u64 = if p.depth_hits == hits { 0u64 } else { depth }
+    p.spec_failures.insert(key, failed_depth)
+}
+
+/// Whether the current token ends a JSX tag, first splitting tokens such as `>=` in `<p>= text`.
+priv fn Parser.at_jsx_gt(mut p: Parser) -> bool {
+    p.lex.relex_jsx_gt()
+    p.lex.cur.kind is .Gt
+}
+
+/// Whether a `using x = ...` / `await using x = ...` declaration starts here
+/// (or, in a `for` head, `using x of ...`).
+priv fn Parser.at_using_decl(mut p: Parser, in_for_head: bool) -> bool {
+    if !(p.lex.cur.kind is .KwAwait) && !p.is_contextual("using") { return false }
+    let st = p.lex.save()
+    if p.lex.cur.kind is .KwAwait { p.lex.advance() }
+    let is_decl: bool = false
+    if p.is_contextual("using") {
+        p.lex.advance()
+        if (p.lex.cur.kind is .Ident) && !p.lex.cur.had_newline_before {
+            let is_of: bool = p.lex.tok_eq("of")
+            p.lex.advance()
+            is_decl = (p.lex.cur.kind is .Eq) || (p.is_ts && (p.lex.cur.kind is .Colon))
+                || (in_for_head && !is_of && p.is_contextual("of"))
+        }
+    }
+    p.lex.restore(st)
+    is_decl
+}
+
+/// Whether `<` starts a generic arrow function in a JSX file. Same rule as TypeScript: only
+/// `<T,`, `<T =`, and `<T extends X` are type parameters, anything else is an element.
+priv fn Parser.at_jsx_generic_arrow(mut p: Parser) -> bool {
+    let st = p.lex.save()
+    p.lex.advance()
+    if p.lex.cur.kind is .KwConst { p.lex.advance() }
+    let is_generic: bool = false
+    if p.lex.is_ident_like() {
+        p.lex.advance()
+        if p.lex.cur.kind is .KwExtends {
+            p.lex.advance()
+            is_generic = !(p.lex.cur.kind is .Eq) && !(p.lex.cur.kind is .Gt) && !(p.lex.cur.kind is .Slash)
+        } else {
+            is_generic = (p.lex.cur.kind is .Comma) || (p.lex.cur.kind is .Eq)
+        }
+    }
+    p.lex.restore(st)
+    is_generic
+}
+
+/// Whether a type member's `[` is followed by `K in` (mapped type) or `k:` (index signature),
+/// as opposed to a computed key such as `[Events.Login]`.
+priv fn Parser.at_type_key_binding(mut p: Parser) -> bool {
+    if !p.lex.is_ident_like() { return false }
+    let st = p.lex.save()
+    p.lex.advance()
+    let is_binding: bool = (p.lex.cur.kind is .KwIn) || (p.lex.cur.kind is .Colon)
+    p.lex.restore(st)
+    is_binding
+}
+
+/// Whether type arguments start here, first splitting `<<` in `Array<<T>(x: T) => T>`.
+priv fn Parser.at_type_args(mut p: Parser) -> bool {
+    p.lex.relex_lt()
+    p.lex.cur.kind is .Lt
+}
+
+/// Whether `f<T>` before the current token has type arguments rather than two comparisons.
+/// Same rule as TypeScript's `canFollowTypeArgumentsInExpression`.
+priv fn Parser.can_follow_type_args(p: Parser) -> bool {
+    let k: TokenKind = p.lex.cur.kind
+    if k is .LParen || (k is .NoSubTemplate) || (k is .TemplateHead) { return true }
+    if k is .Lt || (k is .Gt) || (k is .GtGt) || (k is .GtGtGt) || (k is .GtEq) || (k is .Plus) || (k is .Minus) {
+        return false
+    }
+    if p.lex.cur.had_newline_before || binop_prec(k) > 0u64 { return true }
+    if p.is_contextual("as") || p.is_contextual("satisfies") { return true }
+    // Otherwise anything that cannot start an expression
+    match k {
+        .Ident | .PrivateIdent | .StrLit | .NumLit | .RegexLit | .LBracket | .LBrace
+        | .Bang | .Tilde | .PlusPlus | .MinusMinus | .KwFunction | .KwClass | .KwNew | .KwImport
+        | .KwThis | .KwSuper | .KwTrue | .KwFalse | .KwNull | .KwTypeof | .KwVoid | .KwDelete
+        | .KwAwait | .KwYield | .KwLet | .KwStatic => false
+        _ => true
+    }
+}
+
+/// Whether `declare` before the current token is a modifier, not a name as in `declare('x')`.
+priv fn Parser.at_declare_body(p: Parser) -> bool {
+    if p.lex.cur.had_newline_before { return false }
+    let k: TokenKind = p.lex.cur.kind
+    (k is .KwFunction) || (k is .KwClass) || (k is .KwConst) || (k is .KwLet) || (k is .KwVar)
+        || p.is_contextual("abstract") || p.is_contextual("interface") || p.is_contextual("type")
+        || p.is_contextual("enum") || p.is_contextual("namespace") || p.is_contextual("module")
+        || p.is_contextual("global") || p.is_contextual("async")
+}
+
+/// Skip what is nested below `MAX_PARSE_DEPTH` by tokens and without recursion, recording every
+/// identifier but property names as a reference: too many affected projects rather than too few.
+/// Stops at the bracket or `;` that ends `what`, so the parse continues in sync.
+priv fn Parser.skip_deep(mut p: Parser, what: u64) {
+    let cp = p.checkpoint()
+    if p.try_skip_deep(what, p.is_jsx) || !p.is_jsx { return }
+    // Unbalanced: a `<` was taken for JSX by mistake
+    p.rollback(cp)
+    let _ = p.try_skip_deep(what, false)
+}
+
+/// Whether a token of kind `k` can name a module in `import()` and `require()`: a string or a
+/// template without substitutions.
+priv fn is_module_text(k: TokenKind) -> bool {
+    (k is .StrLit) || (k is .NoSubTemplate)
+}
+
+/// The module that a `require` call names, from its `(`. On success the current token is the `)`,
+/// otherwise the caller restores the lexer.
+priv fn Parser.require_literal(mut p: Parser) -> Option<Token> {
+    if !(p.lex.cur.kind is .LParen) { return .None }
+    p.lex.advance()
+    let literal: Token = p.lex.cur
+    if !is_module_text(literal.kind) { return .None }
+    p.lex.advance()
+    if p.lex.cur.kind is .Comma { p.lex.advance() }
+    if !(p.lex.cur.kind is .RParen) { return .None }
+    .Some(literal)
+}
+
+/// Record `require('x')` at the current token without moving.
+priv fn Parser.record_skipped_require(mut p: Parser) {
+    let st = p.lex.save()
+    p.lex.advance()
+    if p.require_literal() is .Some(literal) {
+        p.record_loaded_module(literal, false)
+    }
+    p.lex.restore(st)
+}
+
+/// Returns `false` when something is still open at the end of the file.
+priv fn Parser.try_skip_deep(mut p: Parser, what: u64, allow_jsx: bool) -> bool {
+    let stack: Vec<u64> = []
+    let prev: TokenKind = TokenKind.Semi
+    let obj: ExprInfo = expr_none()
+    // Unmatched `<` of an expression, which may enclose types: `f<A, B>(x)` or `<T,>(x: T) => x`
+    let angles: u64 = 0u64
+    // Between `implements` and the class body, where a comma ends nothing
+    let in_implements: bool = false
+    if what == SKIP_JSX && allow_jsx {
+        stack.push(OPEN_JSX_TAG)
+        p.bump()
+    }
+    while !(p.lex.cur.kind is .Eof) {
+        let n_open: u64 = stack.len()
+        let top: u64 = if n_open == 0u64 { OPEN_NONE } else { stack[n_open - 1u64] }
+        let closes: bool = false
+
+        if top == OPEN_JSX_CHILDREN {
+            if p.lex.cur.kind is .LBrace {
+                stack.push(OPEN_BRACKET)
+                prev = TokenKind.LBrace
+                p.bump()
+                continue
+            }
+            if !(p.lex.cur.kind is .Lt) { return false }
+            p.bump()
+            if !(p.lex.cur.kind is .Slash) {
+                stack.push(OPEN_JSX_TAG)
+                prev = TokenKind.Lt
+                continue
+            }
+            while !p.at_jsx_gt() && !(p.lex.cur.kind is .Eof) { p.bump() }
+            closes = true
+        } else if top == OPEN_JSX_TAG {
+            if p.at_jsx_gt() {
+                let tag: u64 = n_open - 1u64
+                stack[tag] = OPEN_JSX_CHILDREN
+                p.last_end = p.lex.cur.end
+                p.lex.scan_jsx_text()
+                continue
+            }
+            if p.lex.cur.kind is .Slash {
+                p.bump()
+                if !p.at_jsx_gt() { continue }
+                closes = true
+            } else if p.lex.cur.kind is .StrLit {
+                p.lex.relex_jsx_string()
+            }
+        } else if top == OPEN_ANGLE || what == SKIP_TYPE {
+            p.lex.relex_lt()
+            if top == OPEN_ANGLE { p.lex.relex_jsx_gt() }
+        }
+
+        let k: TokenKind = p.lex.cur.kind
+        if !closes && (k is .RParen || (k is .RBracket) || (k is .RBrace)) {
+            if top == OPEN_NONE { return true }
+            if top == OPEN_JSX_TAG { return false }
+            if top == OPEN_ANGLE {
+                let _ = try { stack.pop()?; true } catch { NotFound { .. } => break }
+                continue
+            }
+            if top == OPEN_TEMPLATE {
+                if k is .RBrace {
+                    p.lex.relex_template_continuation()
+                    if p.lex.cur.kind is .TemplateTail {
+                        let _ = try { stack.pop()?; true } catch { NotFound { .. } => break }
+                    }
+                }
+                prev = p.lex.cur.kind
+                p.bump()
+                continue
+            }
+            closes = true
+        }
+        if closes {
+            let _ = try { stack.pop()?; true } catch { NotFound { .. } => break }
+            let n_left: u64 = stack.len()
+            // After `if (...)` a `/` starts a regex
+            if top == OPEN_CONDITION {
+                prev = TokenKind.Semi
+            } else if k is .RBrace {
+                prev = k
+            } else {
+                prev = TokenKind.RParen
+            }
+            obj = expr_none()
+            if n_left > 0u64 && stack[n_left - 1u64] == OPEN_JSX_CHILDREN {
+                p.last_end = p.lex.cur.end
+                p.lex.scan_jsx_text()
+            } else {
+                p.bump()
+            }
+            if n_left == 0u64 && (what == SKIP_GROUP || what == SKIP_JSX) { return true }
+            continue
+        }
+        let is_gt: bool = (k is .Gt) || (k is .GtGt) || (k is .GtGtGt) || (k is .GtEq)
+        if top == OPEN_ANGLE && is_gt {
+            let _ = try { stack.pop()?; true } catch { NotFound { .. } => break }
+            let _ = p.split_gt()
+            prev = TokenKind.RParen
+            continue
+        }
+
+        let after_operand: bool = ends_operand(prev)
+        let after_dot: bool = (prev is .Dot) || (prev is .QuestionDot)
+        let is_name: bool = p.lex.is_ident_like()
+        let had_angles: bool = angles > 0u64
+        let may_be_type: bool = (prev is .Colon) || (prev is .Pipe) || (prev is .Amp) || (prev is .Eq)
+        if top == OPEN_NONE {
+            if k is .Semi || ((k is .Comma) && what != SKIP_SEQUENCE && angles == 0u64 && !in_implements) { return true }
+            if what == SKIP_TYPE && (is_gt || (k is .Eq) || ((k is .LBrace) && after_operand)) { return true }
+            // A name on a new line after a complete operand starts another statement or member
+            if p.lex.cur.had_newline_before && (after_operand || (prev is .RBrace)) && is_name
+                && !(k is .KwIn) && !(k is .KwInstanceof) && !(k is .KwExtends)
+            {
+                return true
+            }
+            if p.is_contextual("implements") {
+                in_implements = true
+            } else if k is .LBrace {
+                in_implements = false
+            }
+            if is_gt {
+                let closed: u64 = if k is .GtGtGt { 3u64 } else if k is .GtGt { 2u64 } else { 1u64 }
+                let left: u64 = if angles > closed { angles - closed } else { 0u64 }
+                angles = left
+            }
+        }
+        let closes_angle: bool = is_gt && had_angles && angles == 0u64
+
+        if k is .KwImport && !after_dot {
+            prev = k
+            obj = expr_none()
+            p.bump()
+            if p.lex.cur.kind is .LParen {
+                stack.push(OPEN_BRACKET)
+                prev = TokenKind.LParen
+                p.bump()
+                if is_module_text(p.lex.cur.kind) {
+                    let literal: Token = p.lex.cur
+                    p.record_loaded_module(literal, false)
+                }
+            }
+            continue
+        }
+        if is_name && after_dot {
+            if obj.is_ident { p.record_member(obj.ident_start, obj.ident_len, p.lex.cur) }
+            obj = expr_none()
+            prev = TokenKind.Ident
+            p.bump()
+            continue
+        }
+        if k is .Ident {
+            p.record_ref(p.lex.cur)
+            obj = expr_ident(p.lex.cur)
+            if p.lex.tok_eq("require") { p.record_skipped_require() }
+        } else if !(k is .Dot) && !(k is .QuestionDot) {
+            obj = expr_none()
+        }
+
+        if k is .LParen || (k is .LBracket) || (k is .LBrace) {
+            let is_condition: bool = (k is .LParen)
+                && (prev is .KwIf || (prev is .KwWhile) || (prev is .KwFor) || (prev is .KwWith))
+            let bracket: u64 = if is_condition { OPEN_CONDITION } else { OPEN_BRACKET }
+            stack.push(bracket)
+        } else if k is .TemplateHead {
+            stack.push(OPEN_TEMPLATE)
+        } else if k is .Lt {
+            if top == OPEN_ANGLE || (top == OPEN_NONE && what == SKIP_TYPE)
+                || (top == OPEN_JSX_TAG && !(prev is .Eq))
+            {
+                stack.push(OPEN_ANGLE)
+            } else if top == OPEN_JSX_TAG || (allow_jsx && what != SKIP_TYPE && !after_operand
+                && !(prev is .RBrace) && p.at_jsx_element(may_be_type))
+            {
+                stack.push(OPEN_JSX_TAG)
+            } else if top == OPEN_NONE && p.is_ts {
+                angles += 1u64
+            }
+        } else if !after_operand && (k is .Slash || ((k is .AssignOp) && p.lex.src.byte(p.lex.cur.start.to_u64()) == 47u8)) {
+            p.lex.relex_regex()
+        }
+        if closes_angle || ((k is .KwConst) && after_operand) {
+            // `f<T>` and `x as const` are operands
+            prev = TokenKind.RParen
+        } else if !((k is .Bang) && after_operand) {
+            // and so is `x!`
+            prev = p.lex.cur.kind
+        }
+        p.bump()
+        if what == SKIP_JSX && stack.is_empty() { return true }
+    }
+    stack.is_empty()
+}
+
+/// Whether an operand can end with this token, so that `/` or `<` after it is an operator.
+priv fn ends_operand(k: TokenKind) -> bool {
+    match k {
+        .Ident | .PrivateIdent | .StrLit | .NumLit | .RegexLit | .NoSubTemplate | .TemplateTail
+        | .KwThis | .KwSuper | .KwTrue | .KwFalse | .KwNull | .RParen | .RBracket
+        | .PlusPlus | .MinusMinus => true
+        _ => false
+    }
+}
+
+/// Whether `<` in operand position of a JSX file starts an element, not type parameters as in
+/// `<T,>(x: T) => ...` or, where a type can start, `<T>(x: T) => ...`. Elsewhere `<b>(a): ...` is
+/// an element with text.
+priv fn Parser.at_jsx_element(mut p: Parser, may_be_type: bool) -> bool {
+    if !p.is_ts { return true }
+    if p.at_jsx_generic_arrow() { return false }
+    if !may_be_type { return true }
+    let st = p.lex.save()
+    let is_fn: bool = false
+    p.lex.advance()
+    if p.lex.is_ident_like() {
+        p.lex.advance()
+        if p.lex.cur.kind is .Gt {
+            p.lex.advance()
+            if p.lex.cur.kind is .LParen {
+                let parens: u64 = 0u64
+                while !(p.lex.cur.kind is .Eof) {
+                    if p.lex.cur.kind is .LParen {
+                        parens += 1u64
+                    } else if p.lex.cur.kind is .RParen {
+                        parens -= 1u64
+                    }
+                    p.lex.advance()
+                    if parens == 0u64 { break }
+                }
+                is_fn = (p.lex.cur.kind is .Arrow) || (p.lex.cur.kind is .Colon)
+            }
+        }
+    }
+    p.lex.restore(st)
+    !is_fn
+}
+
+priv fn Parser.split_gt(mut p: Parser) -> bool {
+    let gt_end: u32 = p.lex.cur.start + 1u32
+    if p.lex.split_gt() {
+        p.last_end = gt_end
+        return true
+    }
+    false
+}
+
+priv fn Parser.checkpoint(p: Parser) -> ParserCheckpoint {
+    ParserCheckpoint {
+        lex_state: p.lex.save(),
+        aliases_len: p.module_aliases.len(),
+        elements_len: p.promise_elements.len(),
+        scopes_len: p.scopes.len(),
+        decls_len: p.decls.len(),
+        refs_len: p.refs.len(),
+        members_len: p.member_accesses.len(),
+        imports_len: p.imports.len(),
+        cur_scope: p.cur_scope,
+        last_end: p.last_end,
+        true_branch_start: p.true_branch_start,
+        expr_start: p.expr_start,
+    }
+}
+
+priv fn Parser.rollback(mut p: Parser, cp: ParserCheckpoint) {
+    p.lex.restore(cp.lex_state)
+    while p.module_aliases.len() > cp.aliases_len {
+        let _ = try { p.module_aliases.pop()?; true } catch { NotFound { .. } => break }
+    }
+    p.truncate_promise_elements(cp.elements_len)
+    while p.scopes.len() > cp.scopes_len {
+        let _ = try { p.scopes.pop()?; true } catch { NotFound { .. } => break }
+    }
+    while p.decls.len() > cp.decls_len {
+        let _ = try { p.decls.pop()?; true } catch { NotFound { .. } => break }
+    }
+    while p.refs.len() > cp.refs_len {
+        let _ = try { p.refs.pop()?; true } catch { NotFound { .. } => break }
+    }
+    while p.member_accesses.len() > cp.members_len {
+        let _ = try { p.member_accesses.pop()?; true } catch { NotFound { .. } => break }
+    }
+    while p.imports.len() > cp.imports_len {
+        let _ = try { p.imports.pop()?; true } catch { NotFound { .. } => break }
+    }
+    p.cur_scope = cp.cur_scope
+    p.last_end = cp.last_end
+    p.true_branch_start = cp.true_branch_start
+    p.expr_start = cp.expr_start
+}
+
+priv fn Parser.push_item(mut p: Parser, kind: TopItemKind, start: u32, end: u32, first: u32, count: u32) {
+    if end <= start { return }
+    p.items.push(TopItem { kind: kind, start: start, end: end, first: first, count: count })
+}
+
+/// Record the top-level item that starts at `start` and ends before the current token.
+priv fn Parser.push_named_item(mut p: Parser, kind: TopItemKind, start: u32, name: Span) {
+    let first: u32 = p.item_names.len().to_u32()
+    let count: u32 = 0u32
+    if name.end > name.start {
+        p.item_names.push(name)
+        count = 1u32
+    }
+    if count == 0u32 && (kind is .Decl) { return }
+    p.push_item(kind, start, p.last_end, first, count)
+}
+
+/// Finish the top-level declaration of `name` that starts at `start`.
+priv fn Parser.finish_decl(mut p: Parser, start: u32, name: Span, is_export: bool) {
+    p.push_named_item(TopItemKind.Decl, start, name)
+    if is_export { p.push_export_name_span(name) }
+}
+
+/// The names declared in the module scope since `decls` had `from` entries.
+priv fn Parser.root_names(p: Parser, from: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let i: u64 = from
+    while i < p.decls.len() {
+        let d: ScopeDecl = p.decls[i]
+        if d.scope_id == 0u32 {
+            out.push(Span { start: d.name_start, end: d.name_start + d.name_len })
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Record the element of a top-level destructuring pattern that starts at `start`. Its names are
+/// those declared since `decls` had `from` entries.
+priv fn Parser.push_pattern_element(mut p: Parser, start: u32, from: u64) {
+    let names: Vec<Span> = p.root_names(from)
+    p.push_names_item(start, move names)
+}
+
+/// Record the top-level item that starts at `start`, ends before the current token and declares or
+/// changes `names`.
+priv fn Parser.push_names_item(mut p: Parser, start: u32, move names: Vec<Span>) {
+    if names.is_empty() { return }
+    let first: u32 = p.item_names.len().to_u32()
+    let count: u32 = names.len().to_u32()
+    p.item_names.append_move(move names)
+    p.push_item(TopItemKind.Decl, start, p.last_end, first, count)
+}
+
+priv fn Parser.push_export_name_span(mut p: Parser, sp: Span) {
+    if sp.end <= sp.start { return }
+    p.exports.push(domino.Export {
+        exported_name: p.lex.src[sp.start.to_u64()..sp.end.to_u64()].clone(),
+        local_name: .None,
+        re_export_from: .None,
+    })
+}
+
+priv fn Parser.push_scope(mut p: Parser, is_fn: bool) -> u32 {
+    let prev: u32 = p.cur_scope
+    let id: u32 = p.scopes.len().to_u32()
+    p.scopes.push(ScopeNode { parent: prev, is_fn_or_root: is_fn })
+    p.cur_scope = id
+    prev
+}
+
+priv fn Parser.pop_scope(mut p: Parser, prev: u32) {
+    p.cur_scope = prev
+}
+
+priv fn Parser.hoist_scope(p: Parser) -> u32 {
+    let cur: u32 = p.cur_scope
+    let guard: u64 = 0u64
+    while cur != 0u32 && guard < 256u64 {
+        let idx: u64 = cur.to_u64()
+        if idx >= p.scopes.len() { return 0u32 }
+        if p.scopes[idx].is_fn_or_root { return cur }
+        cur = p.scopes[idx].parent
+        guard += 1u64
+    }
+    0u32
+}
+
+priv fn Parser.record_decl(mut p: Parser, tok: Token, hoisted: bool) {
+    if tok.end <= tok.start { return }
+    let sc: u32 = if hoisted { p.hoist_scope() } else { p.cur_scope }
+    p.decls.push(ScopeDecl {
+        name_start: tok.start,
+        name_len: tok.end - tok.start,
+        scope_id: sc,
+    })
+}
+
+priv fn Parser.record_ref(mut p: Parser, tok: Token) {
+    if tok.end <= tok.start { return }
+    p.refs.push(IdentRef {
+        start: tok.start,
+        len: tok.end - tok.start,
+        scope_id: p.cur_scope,
+    })
+}
+
+priv fn Parser.record_member(mut p: Parser, obj_start: u32, obj_len: u32, prop_tok: Token) {
+    p.record_member_at(obj_start, obj_len, prop_tok.start, prop_tok.end, obj_start)
+}
+
+/// Record a use at `offset` of the member named by `prop_start..prop_end`.
+priv fn Parser.record_member_at(mut p: Parser, obj_start: u32, obj_len: u32, prop_start: u32, prop_end: u32, offset: u32) {
+    if obj_len == 0u32 || prop_end <= prop_start { return }
+    p.take_module_use(obj_start)
+    p.member_accesses.push(MemberAccess {
+        obj_start: obj_start,
+        obj_len: obj_len,
+        prop_start: prop_start,
+        prop_len: prop_end - prop_start,
+        offset: offset,
+    })
+}
+
+/// Record a use at `offset` of the whole module named by the string literal at `start`.
+priv fn Parser.record_module_use(mut p: Parser, start: u32, len: u32, offset: u32) {
+    p.member_accesses.push(MemberAccess {
+        obj_start: start,
+        obj_len: len,
+        prop_start: start,
+        prop_len: 0u32,
+        offset: offset,
+    })
+}
+
+/// Drop the whole-module use just recorded for the literal at `literal_start`: the module turned
+/// out to be used through a member or a local name.
+priv fn Parser.take_module_use(mut p: Parser, literal_start: u32) {
+    let n: u64 = p.member_accesses.len()
+    if n == 0u64 { return }
+    let last: MemberAccess = p.member_accesses[n - 1u64]
+    if last.prop_len == 0u32 && last.obj_start == literal_start {
+        let _ = try { p.member_accesses.pop()?; true } catch { NotFound { .. } => false }
+    }
+}
+
+/// `take_module_use` for a use that others may have followed.
+priv fn Parser.drop_module_use(mut p: Parser, literal_start: u32) {
+    let n: u64 = p.member_accesses.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ma: MemberAccess = p.member_accesses[i]
+        if ma.prop_len == 0u32 && ma.obj_start == literal_start {
+            let last: MemberAccess = p.member_accesses[n - 1u64]
+            p.member_accesses[i] = last
+            let _ = try { p.member_accesses.pop()?; true } catch { NotFound { .. } => false }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn Parser.truncate_promise_elements(mut p: Parser, len: u64) {
+    while p.promise_elements.len() > len {
+        let _ = try { p.promise_elements.pop()?; true } catch { NotFound { .. } => break }
+    }
+}
+
+/// Keys of the object pattern at the current token, or `.None` when it has nested patterns, defaults,
+/// computed keys or a rest element. On success the lexer is past the closing `}`.
+priv fn Parser.simple_pattern_keys(mut p: Parser) -> Option<Vec<Token>> {
+    let keys: Vec<Token> = []
+    if !(p.lex.cur.kind is .LBrace) { return .None }
+    p.lex.advance()
+    while !(p.lex.cur.kind is .RBrace) {
+        if !p.lex.is_ident_like() { return .None }
+        keys.push(p.lex.cur)
+        p.lex.advance()
+        if p.lex.cur.kind is .Colon {
+            p.lex.advance()
+            if !p.lex.is_ident_like() { return .None }
+            p.lex.advance()
+        }
+        if p.lex.cur.kind is .Comma {
+            p.lex.advance()
+        } else if !(p.lex.cur.kind is .RBrace) {
+            return .None
+        }
+    }
+    p.lex.advance()
+    if keys.is_empty() { return .None }
+    .Some(move keys)
+}
+
+/// Record a use of the member of `obj` that each of the pattern `keys` names.
+priv fn Parser.record_pattern_keys(mut p: Parser, obj: ExprInfo, keys: Vec<Token>) {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key: Token = keys[i]
+        p.record_member_at(obj.ident_start, obj.ident_len, key.start, key.end, key.start)
+        i += 1u64
+    }
+}
+
+/// `const { a, b: c } = obj` and `const m = await import('x')`: record which members of the
+/// initializer `init` are used. `pattern` is the lexer state at the start of the pattern, `name` the
+/// span of a plain identifier.
+priv fn Parser.bind_initializer(mut p: Parser, init: ExprInfo, pattern: LexerState, name: Span, level: u64) {
+    let first_byte: u8 = p.lex.src.byte(init.ident_start.to_u64())
+    let is_module: bool = is_module_quote(first_byte)
+    if pattern.cur.kind is .LBrace {
+        let after = p.lex.save()
+        p.lex.restore(pattern)
+        let keys_opt: Option<Vec<Token>> = p.simple_pattern_keys()
+        p.lex.restore(after)
+        if keys_opt is .Some(keys) {
+            p.record_pattern_keys(init, keys)
+        }
+    } else if is_module && level != VARS_EXPORTED && name.end > name.start {
+        p.take_module_use(init.ident_start)
+        p.module_aliases.push(ModuleAlias {
+            name_start: name.start,
+            name_len: name.end - name.start,
+            literal_start: init.ident_start,
+            literal_len: init.ident_len,
+            is_promise: false,
+        })
+    }
+}
+
+/// `const p = import('x')`: every use of `p` is a use of the module. Any use may follow when `p` is
+/// exported or a pattern.
+priv fn Parser.bind_promise(mut p: Parser, init: ExprInfo, name: Span, level: u64) {
+    if level == VARS_EXPORTED || name.end <= name.start {
+        p.record_module_use(init.ident_start, init.ident_len, init.ident_start)
+        return
+    }
+    p.module_aliases.push(ModuleAlias {
+        name_start: name.start,
+        name_len: name.end - name.start,
+        literal_start: init.ident_start,
+        literal_len: init.ident_len,
+        is_promise: true,
+    })
+}
+
+/// `const [{ a }, m] = await Promise.all([import('x'), import('y')])`: match the elements of the array
+/// pattern at `pattern` with the modules by position. From the first element with a default, a rest
+/// or a nested pattern on, the modules stay used as a whole.
+priv fn Parser.bind_promise_all(mut p: Parser, init: ExprInfo, pattern: LexerState, level: u64) {
+    if !(pattern.cur.kind is .LBracket) { return }
+    let after = p.lex.save()
+    p.lex.restore(pattern)
+    p.lex.advance() // `[`
+    let position: u64 = 0u64
+    while !(p.lex.cur.kind is .RBracket) && !(p.lex.cur.kind is .Eof) {
+        if p.lex.cur.kind is .Comma {
+            p.lex.advance()
+            position += 1u64
+            continue
+        }
+        let element = p.lex.save()
+        let name: Span = empty_span()
+        if p.lex.cur.kind is .LBrace {
+            let keys_opt: Option<Vec<Token>> = p.simple_pattern_keys()
+            if keys_opt.is_none() { break }
+        } else if p.lex.is_ident_like() {
+            name = Span { start: p.lex.cur.start, end: p.lex.cur.end }
+            p.lex.advance()
+        } else {
+            break
+        }
+        if !(p.lex.cur.kind is .Comma) && !(p.lex.cur.kind is .RBracket) { break }
+        // An exported name may be used in any way
+        if name.end <= name.start || level != VARS_EXPORTED {
+            p.bind_promise_element(init.ident_start, position, element, name, level)
+        }
+    }
+    p.lex.restore(after)
+}
+
+/// Bind the module at `position` of the array at `array_start`, if any, to the pattern element at `element`.
+priv fn Parser.bind_promise_element(mut p: Parser, array_start: u32, position: u64, element: LexerState, name: Span, level: u64) {
+    let i: u64 = 0u64
+    while i < p.promise_elements.len() {
+        let pe: PromiseElement = p.promise_elements[i]
+        if pe.array_start == array_start && pe.position == position {
+            p.drop_module_use(pe.literal_start)
+            let loaded: ExprInfo = ExprInfo { is_ident: true, is_promise: false, is_promise_all: false, is_arrow: false, ident_start: pe.literal_start, ident_len: pe.literal_len }
+            p.bind_initializer(loaded, element, name, level)
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// `import('x').then(<here>`: record what an arrow function callback takes from the module.
+priv fn Parser.bind_then_callback(mut p: Parser, loaded: ExprInfo) {
+    let before = p.lex.save()
+    p.lex.advance() // `(`
+    if p.is_contextual("async") { p.lex.advance() }
+    let in_parens: bool = p.lex.cur.kind is .LParen
+    if in_parens { p.lex.advance() }
+    let keys: Vec<Token> = []
+    let param: Option<Token> = .None
+    if in_parens && (p.lex.cur.kind is .LBrace) {
+        if p.simple_pattern_keys() is .Some(found) {
+            let i: u64 = 0u64
+            while i < found.len() {
+                keys.push(found[i])
+                i += 1u64
+            }
+        }
+    } else if p.lex.cur.kind is .Ident {
+        param = .Some(p.lex.cur)
+        p.lex.advance()
+    }
+    if in_parens && (p.lex.cur.kind is .RParen) { p.lex.advance() }
+    let is_arrow: bool = (p.lex.cur.kind is .Arrow) || (in_parens && (p.lex.cur.kind is .Colon))
+    p.lex.restore(before)
+
+    if is_arrow && !keys.is_empty() {
+        p.record_pattern_keys(loaded, keys)
+        return
+    }
+    if is_arrow {
+        if param is .Some(tok) {
+            p.module_aliases.push(ModuleAlias {
+                name_start: tok.start,
+                name_len: tok.end - tok.start,
+                literal_start: loaded.ident_start,
+                literal_len: loaded.ident_len,
+                is_promise: false,
+            })
+            return
+        }
+    }
+    p.record_module_use(loaded.ident_start, loaded.ident_len, loaded.ident_start)
+}
+
+/// Turn the uses of every `ModuleAlias` into uses of its module.
+priv fn Parser.resolve_module_aliases(mut p: Parser) {
+    if p.module_aliases.is_empty() { return }
+    let names: Set<str> = Set.new()
+    let alias_by_start: Map<u32, u64> = Map.new()
+    let a: u64 = 0u64
+    while a < p.module_aliases.len() {
+        let al: ModuleAlias = p.module_aliases[a]
+        let _ = names.insert(p.lex.src[al.name_start.to_u64()..(al.name_start + al.name_len).to_u64()].clone())
+        alias_by_start.insert(al.name_start, a)
+        a += 1u64
+    }
+
+    // `"${scope}:${name}"` -> index of the alias declared there plus one, or 0 for another variable
+    let declared: Map<str, u64> = Map.new()
+    let found: Set<u64> = Set.new()
+    let d: u64 = 0u64
+    while d < p.decls.len() {
+        let decl: ScopeDecl = p.decls[d]
+        let name: str = p.lex.src[decl.name_start.to_u64()..(decl.name_start + decl.name_len).to_u64()].clone()
+        if names.contains(name) {
+            let key: str = "${decl.scope_id}:${name}"
+            if alias_by_start.get_cloned(decl.name_start) is .Some(idx) {
+                let _ = found.insert(idx)
+                declared.insert(move key, idx + 1u64)
+            } else if !declared.contains(key) {
+                declared.insert(move key, 0u64)
+            }
+        }
+        d += 1u64
+    }
+
+    // Offset of each reference to an alias -> index of the alias
+    let alias_refs: Map<u32, u64> = Map.new()
+    let r: u64 = 0u64
+    while r < p.refs.len() {
+        let rf: IdentRef = p.refs[r]
+        let name: str = p.lex.src[rf.start.to_u64()..(rf.start + rf.len).to_u64()].clone()
+        if names.contains(name) {
+            let scope: u32 = rf.scope_id
+            while scope.to_u64() < p.scopes.len() {
+                if declared.get_cloned("${scope}:${name}") is .Some(slot) {
+                    if slot > 0u64 { alias_refs.insert(rf.start, slot - 1u64) }
+                    break
+                }
+                scope = p.scopes[scope.to_u64()].parent
+            }
+        }
+        r += 1u64
+    }
+
+    let with_member: Set<u32> = Set.new()
+    let n_members: u64 = p.member_accesses.len()
+    let m: u64 = 0u64
+    while m < n_members {
+        let ma: MemberAccess = p.member_accesses[m]
+        if ma.prop_len > 0u32 {
+            if alias_refs.get_cloned(ma.obj_start) is .Some(idx) {
+                let al: ModuleAlias = p.module_aliases[idx]
+                // `p.then(...)` of a promise is a use of the whole module
+                if !al.is_promise {
+                    let _ = with_member.insert(ma.obj_start)
+                    p.member_accesses.push(MemberAccess {
+                        obj_start: al.literal_start,
+                        obj_len: al.literal_len,
+                        prop_start: ma.prop_start,
+                        prop_len: ma.prop_len,
+                        offset: ma.offset,
+                    })
+                }
+            }
+        }
+        m += 1u64
+    }
+
+    let offsets: [u32] = alias_refs.keys_view()
+    let targets: [u64] = alias_refs.values_view()
+    let w: u64 = 0u64
+    while w < offsets.len() {
+        if !with_member.contains(offsets[w]) {
+            let al: ModuleAlias = p.module_aliases[targets[w]]
+            p.record_module_use(al.literal_start, al.literal_len, offsets[w])
+        }
+        w += 1u64
+    }
+    let u: u64 = 0u64
+    while u < p.module_aliases.len() {
+        // The parser did not see the declaration, so any member may be used
+        if !found.contains(u) {
+            let al: ModuleAlias = p.module_aliases[u]
+            p.record_module_use(al.literal_start, al.literal_len, al.literal_start)
+        }
+        u += 1u64
+    }
+}
+
+priv fn Parser.eat_semi(mut p: Parser) {
+    if p.lex.cur.kind is .Semi {
+        p.bump()
+    }
+}
+
+priv fn Parser.is_contextual(p: Parser, kw: str) -> bool {
+    (p.lex.cur.kind is .Ident) && p.lex.tok_eq(kw)
+}
+
+priv fn Parser.parse_program(mut p: Parser) {
+    while !(p.lex.cur.kind is .Eof) {
+        let before: u32 = p.lex.cur.start
+        p.parse_top_level_item()
+        if p.lex.cur.start == before && !(p.lex.cur.kind is .Eof) {
+            p.bump()
+        }
+    }
+    p.resolve_module_aliases()
+    p.dedup_dynamic_imports()
+}
+
+/// Keep one import per string literal of `import()` and `require()`. All uses are found by the
+/// literal, so each further entry would report every one of them again.
+priv fn Parser.dedup_dynamic_imports(mut p: Parser) {
+    let seen: Set<str> = Set.new()
+    let has_duplicates: bool = false
+    let i: u64 = 0u64
+    while i < p.imports.len() {
+        if p.imports[i].is_dynamic && !seen.insert(p.imports[i].local_name.clone()) { has_duplicates = true }
+        i += 1u64
+    }
+    if !has_duplicates { return }
+
+    let kept: Vec<domino.Import> = []
+    let kept_literals: Set<str> = Set.new()
+    let j: u64 = 0u64
+    while j < p.imports.len() {
+        if !p.imports[j].is_dynamic || kept_literals.insert(p.imports[j].local_name.clone()) {
+            kept.push(p.imports[j].clone())
+        }
+        j += 1u64
+    }
+    p.imports = move kept
+}
+
+/// Record the assignment to `target` in a top-level statement. Its references start at `refs_from`,
+/// the current token is the first one of the value.
+priv fn Parser.record_assignment(mut p: Parser, target: Token, refs_from: u64, is_plain: bool) {
+    if (target.kind is .LBrace) || (target.kind is .LBracket) {
+        // `[a, b.c] = ...`, `({ a, b: c } = ...)`
+        let i: u64 = refs_from
+        while i < p.refs.len() {
+            let r: IdentRef = p.refs[i]
+            p.assigned.push(Span { start: r.start, end: r.start + r.len })
+            i += 1u64
+        }
+        return
+    }
+    if !(target.kind is .Ident) { return }
+    let root: Span = Span { start: target.start, end: target.end }
+    if commonjs_target(p.lex.src, target.start) is .Some(name) {
+        p.is_commonjs = true
+        if name.end > name.start {
+            p.assigned.push(name)
+            return
+        }
+        if is_plain && (p.lex.cur.kind is .LBrace) {
+            p.commonjs_object = p.lex.cur.start
+            p.commonjs_root = root
+            let first: u32 = p.item_names.len().to_u32()
+            p.item_names.push(root)
+            p.push_item(TopItemKind.Decl, target.start, p.lex.cur.end, first, 1u32)
+            return
+        }
+    }
+    p.assigned.push(root)
+}
+
+/// Parse a top-level statement that is not a declaration. It counts for the variables it assigns
+/// outside functions: `x = ...`, `x.title = ...`, `if (c) { x = ... }`.
+priv fn Parser.parse_top_statement(mut p: Parser, start: u32) {
+    let decls_from: u64 = p.decls.len()
+    p.assigned = []
+    p.in_top_statement = true
+    p.parse_statement(0u64)
+    p.in_top_statement = false
+    let names: Vec<Span> = p.root_names(decls_from)
+    let i: u64 = 0u64
+    while i < p.assigned.len() {
+        names.push(p.assigned[i])
+        i += 1u64
+    }
+    p.push_names_item(start, move names)
+}
+
+priv fn Parser.parse_decorators(mut p: Parser, depth: u64) {
+    while p.lex.cur.kind is .At {
+        p.bump()
+        if p.lex.cur.kind is .LParen {
+            p.bump()
+            let _ = p.parse_expr(0u64, depth + 1u64)
+            if p.lex.cur.kind is .RParen { p.bump() }
+        } else {
+            // Decorator member expression + optional call args: `@Foo.Bar<T>(a, b)`
+            let base = p.parse_primary_or_ident(depth + 1u64)
+            let _ = p.parse_postfix(base, depth + 1u64)
+        }
+    }
+}
+
+priv fn Parser.parse_top_level_item(mut p: Parser) {
+    if p.lex.cur.kind is .Semi {
+        p.bump()
+        return
+    }
+    let item_start: u32 = p.lex.cur.start
+    p.parse_decorators(0u64)
+
+    match p.lex.cur.kind {
+        .KwImport => {
+            // Distinguish `import(...)` or `import.meta` from ImportDeclaration
+            let st = p.lex.save()
+            p.bump()
+            if p.lex.cur.kind is .LParen || p.lex.cur.kind is .Dot {
+                p.lex.restore(st)
+                p.parse_top_statement(item_start)
+            } else {
+                p.lex.restore(st)
+                p.parse_import_decl(item_start, false)
+            }
+        }
+        .KwExport => p.parse_export_decl(item_start)
+        .KwFunction => {
+            let nm: Span = p.parse_function_decl(true, 0u64)
+            p.finish_decl(item_start, nm, false)
+        }
+        .KwClass => {
+            let nm: Span = p.parse_class_decl(true, 0u64)
+            p.finish_decl(item_start, nm, false)
+        }
+        .KwConst | .KwLet | .KwVar => {
+            // Check for `const enum`
+            let is_const: bool = p.lex.cur.kind is .KwConst
+            let is_var: bool = p.lex.cur.kind is .KwVar
+            if is_const {
+                let st = p.lex.save()
+                p.bump()
+                if p.is_ts && p.is_contextual("enum") {
+                    let nm: Span = p.parse_ts_enum_decl(0u64)
+                    p.finish_decl(item_start, nm, false)
+                    return
+                }
+                p.lex.restore(st)
+            }
+            p.parse_module_vars(item_start, is_var, false)
+        }
+        _ => {
+            if p.at_using_decl(false) {
+                if p.lex.cur.kind is .KwAwait { p.bump() }
+                p.parse_module_vars(item_start, false, false)
+                return
+            }
+            // Contextual top-level declarations: `async function`, `abstract class`, `declare ...`, `interface`, `type`, `enum`, `namespace`, `module`
+            if p.is_contextual("async") {
+                let st = p.lex.save()
+                p.bump()
+                if (p.lex.cur.kind is .KwFunction) && !p.lex.cur.had_newline_before {
+                    let nm: Span = p.parse_function_decl(true, 0u64)
+                    p.finish_decl(item_start, nm, false)
+                    return
+                }
+                p.lex.restore(st)
+            }
+            if p.is_ts && p.is_contextual("abstract") {
+                let st = p.lex.save()
+                p.bump()
+                if (p.lex.cur.kind is .KwClass) && !p.lex.cur.had_newline_before {
+                    let nm: Span = p.parse_class_decl(true, 0u64)
+                    p.finish_decl(item_start, nm, false)
+                    return
+                }
+                p.lex.restore(st)
+            }
+            if p.is_ts && p.is_contextual("declare") {
+                let st = p.lex.save()
+                p.bump()
+                if p.at_declare_body() {
+                    p.parse_declare_body(item_start, false)
+                    return
+                }
+                p.lex.restore(st)
+            }
+            if p.is_ts && p.is_contextual("interface") {
+                let st = p.lex.save()
+                p.bump()
+                if p.lex.is_ident_like() && !p.lex.cur.had_newline_before {
+                    let nm: Span = p.parse_ts_interface_after_kw(0u64)
+                    p.finish_decl(item_start, nm, false)
+                    return
+                }
+                p.lex.restore(st)
+            }
+            if p.is_ts && p.is_contextual("type") {
+                let st = p.lex.save()
+                p.bump()
+                if p.lex.is_ident_like() && !p.lex.cur.had_newline_before {
+                    let st2 = p.lex.save()
+                    p.bump()
+                    let is_alias: bool = (p.lex.cur.kind is .Eq) || (p.lex.cur.kind is .Lt)
+                    p.lex.restore(st2)
+                    if is_alias {
+                        let nm: Span = p.parse_ts_type_alias_after_kw(0u64)
+                        p.finish_decl(item_start, nm, false)
+                        return
+                    }
+                }
+                p.lex.restore(st)
+            }
+            if p.is_ts && p.is_contextual("enum") {
+                let st = p.lex.save()
+                p.bump()
+                if p.lex.is_ident_like() && !p.lex.cur.had_newline_before {
+                    p.lex.restore(st)
+                    let nm: Span = p.parse_ts_enum_decl(0u64)
+                    p.finish_decl(item_start, nm, false)
+                    return
+                }
+                p.lex.restore(st)
+            }
+            if p.is_ts && (p.is_contextual("namespace") || p.is_contextual("module")) {
+                let st = p.lex.save()
+                p.bump()
+                if (p.lex.is_ident_like() || (p.lex.cur.kind is .StrLit)) && !p.lex.cur.had_newline_before {
+                    let nm: Span = p.parse_ts_namespace_after_kw(0u64)
+                    p.finish_decl(item_start, nm, false)
+                    return
+                }
+                p.lex.restore(st)
+            }
+            p.parse_top_statement(item_start)
+        }
+    }
+}
+
+/// Parse what follows `declare`. The item starts at `item_start`, with `export` when `is_export`.
+priv fn Parser.parse_declare_body(mut p: Parser, item_start: u32, is_export: bool) {
+    let nm: Span = empty_span()
+    if p.lex.cur.kind is .KwFunction {
+        nm = p.parse_function_decl(true, 0u64)
+    } else if p.lex.cur.kind is .KwClass {
+        nm = p.parse_class_decl(true, 0u64)
+    } else if p.is_contextual("abstract") {
+        p.bump()
+        if p.lex.cur.kind is .KwClass { nm = p.parse_class_decl(true, 0u64) }
+    } else if p.lex.cur.kind is .KwConst || p.lex.cur.kind is .KwLet || p.lex.cur.kind is .KwVar {
+        let is_const: bool = p.lex.cur.kind is .KwConst
+        let is_var: bool = p.lex.cur.kind is .KwVar
+        let st = p.lex.save()
+        if is_const { p.bump() }
+        if is_const && p.is_contextual("enum") {
+            nm = p.parse_ts_enum_decl(0u64)
+        } else {
+            p.lex.restore(st)
+            p.parse_module_vars(item_start, is_var, is_export)
+            return
+        }
+    } else if p.is_contextual("interface") {
+        p.bump()
+        nm = p.parse_ts_interface_after_kw(0u64)
+    } else if p.is_contextual("type") {
+        p.bump()
+        nm = p.parse_ts_type_alias_after_kw(0u64)
+    } else if p.is_contextual("enum") {
+        nm = p.parse_ts_enum_decl(0u64)
+    } else if p.is_contextual("namespace") || p.is_contextual("module") || p.is_contextual("global") {
+        p.bump()
+        nm = p.parse_ts_namespace_after_kw(0u64)
+    } else if p.is_contextual("async") {
+        p.bump()
+        if p.lex.cur.kind is .KwFunction { nm = p.parse_function_decl(true, 0u64) }
+    } else {
+        p.parse_statement(0u64)
+        return
+    }
+    p.finish_decl(item_start, nm, is_export)
+}
+
+/// Parse a top-level `const` / `let` / `var` declaration.
+priv fn Parser.parse_module_vars(mut p: Parser, item_start: u32, is_var: bool, is_export: bool) {
+    let level: u64 = if is_export { VARS_EXPORTED } else { VARS_TOP }
+    let names: Vec<Span> = p.parse_var_decl(is_var, item_start, level, 0u64)
+    if !is_export { return }
+    let i: u64 = 0u64
+    while i < names.len() {
+        p.push_export_name_span(names[i])
+        i += 1u64
+    }
+}
+
+priv fn Parser.parse_import_decl(mut p: Parser, item_start: u32, is_export: bool) {
+    // Consume `import`
+    p.bump()
+    let is_type_only: bool = false
+
+    // Side-effect import: `import 'mod'`
+    if p.lex.cur.kind is .StrLit {
+        p.bump()
+        p.skip_import_attributes()
+        p.eat_semi()
+        return
+    }
+
+    // Check `import type ...` (but NOT `import type from 'mod'` or `import type, ...` or `import type = ...`)
+    if p.is_ts && p.is_contextual("type") {
+        let st = p.lex.save()
+        p.bump()
+        if !(p.is_contextual("from")) && !(p.lex.cur.kind is .Comma) && !(p.lex.cur.kind is .Eq) {
+            is_type_only = true
+        } else {
+            p.lex.restore(st)
+        }
+    }
+
+    // Pending imports before we read `from 'specifier'`
+    let pending_imported: Vec<str> = []
+    let pending_local: Vec<str> = []
+    let pending_type: Vec<bool> = []
+
+    // Default specifier or TS `import Foo = require('mod')`
+    if p.lex.is_ident_like() {
+        let def_tok: Token = p.lex.cur
+        let def_name: str = p.lex.tok_text()
+        p.bump()
+        // TS `import Foo = require('mod')` or `import Foo = A.B`
+        if p.lex.cur.kind is .Eq {
+            p.record_decl(def_tok, false)
+            p.bump()
+            if p.is_contextual("require") {
+                p.bump()
+                if p.lex.cur.kind is .LParen {
+                    p.bump()
+                    if p.lex.cur.kind is .StrLit {
+                        let mod_str: str = unquote_string(p.lex.src, p.lex.cur.start, p.lex.cur.end)
+                        p.imports.push(domino.Import {
+                            imported_name: "*",
+                            local_name: move def_name,
+                            from_module: move mod_str,
+                            is_type_only: is_type_only,
+                            is_dynamic: false,
+                        })
+                        p.bump()
+                    }
+                    if p.lex.cur.kind is .RParen { p.bump() }
+                }
+            } else {
+                p.parse_ts_type_name(0u64)
+            }
+            p.eat_semi()
+            p.finish_decl(item_start, Span { start: def_tok.start, end: def_tok.end }, is_export)
+            return
+        }
+        p.record_decl(def_tok, false)
+        pending_imported.push("default")
+        pending_local.push(move def_name)
+        pending_type.push(is_type_only)
+        if p.lex.cur.kind is .Comma {
+            p.bump()
+        }
+    }
+
+    // Namespace import `* as ns`
+    if p.lex.cur.kind is .Star {
+        p.bump()
+        if p.is_contextual("as") { p.bump() }
+        if p.lex.is_ident_like() {
+            let ns_tok: Token = p.lex.cur
+            let ns_name: str = p.lex.tok_text()
+            p.record_decl(ns_tok, false)
+            pending_imported.push("*")
+            pending_local.push(move ns_name)
+            pending_type.push(is_type_only)
+            p.bump()
+        }
+    } else if p.lex.cur.kind is .LBrace {
+        // Named imports `{ [type] a [as b], ... }`
+        p.bump()
+        while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
+            let before: u32 = p.lex.cur.start
+            let spec_type: bool = is_type_only
+            if p.is_ts && p.is_contextual("type") {
+                let st = p.lex.save()
+                p.bump()
+                if (p.lex.is_ident_like() || (p.lex.cur.kind is .StrLit)) && !(p.is_contextual("as")) {
+                    spec_type = true
+                } else {
+                    p.lex.restore(st)
+                }
+            }
+            let imp_tok: Token = p.lex.cur
+            let imp_name: str = if p.lex.cur.kind is .StrLit {
+                let s: str = unquote_string(p.lex.src, p.lex.cur.start, p.lex.cur.end)
+                p.bump()
+                s
+            } else if p.lex.is_ident_like() {
+                let s: str = p.lex.tok_text()
+                p.bump()
+                s
+            } else {
+                p.bump()
+                continue
+            }
+            let loc_tok: Token = imp_tok
+            let loc_name: str = imp_name.clone()
+            if p.is_contextual("as") {
+                p.bump()
+                if p.lex.is_ident_like() {
+                    loc_tok = p.lex.cur
+                    loc_name = p.lex.tok_text()
+                    p.bump()
+                }
+            }
+            p.record_decl(loc_tok, false)
+            pending_imported.push(move imp_name)
+            pending_local.push(move loc_name)
+            pending_type.push(spec_type)
+            if p.lex.cur.kind is .Comma {
+                p.bump()
+            } else if p.lex.cur.start == before {
+                p.bump()
+            }
+        }
+        if p.lex.cur.kind is .RBrace { p.bump() }
+    }
+
+    // `from 'specifier'`
+    if p.is_contextual("from") {
+        p.bump()
+    }
+    if p.lex.cur.kind is .StrLit {
+        let src_start: u32 = p.lex.cur.start
+        let from_mod: str = unquote_string(p.lex.src, p.lex.cur.start, p.lex.cur.end)
+        p.bump()
+        if !pending_imported.is_empty() {
+            p.structured_specifier_offsets.push(src_start)
+            let i: u64 = 0u64
+            while i < pending_imported.len() {
+                p.imports.push(domino.Import {
+                    imported_name: pending_imported[i].clone(),
+                    local_name: pending_local[i].clone(),
+                    from_module: from_mod.clone(),
+                    is_type_only: pending_type[i],
+                    is_dynamic: false,
+                })
+                i += 1u64
+            }
+        }
+    }
+    p.skip_import_attributes()
+    p.eat_semi()
+}
+
+priv fn Parser.skip_import_attributes(mut p: Parser) {
+    if p.lex.cur.kind is .KwWith || p.is_contextual("assert") {
+        let st = p.lex.save()
+        p.bump()
+        if p.lex.cur.kind is .LBrace {
+            p.skip_balanced_braces()
+        } else {
+            p.lex.restore(st)
+        }
+    }
+}
+
+priv fn Parser.skip_balanced_braces(mut p: Parser) {
+    if !(p.lex.cur.kind is .LBrace) { return }
+    let depth: u64 = 0u64
+    while !(p.lex.cur.kind is .Eof) {
+        if p.lex.cur.kind is .LBrace {
+            depth += 1u64
+        } else if p.lex.cur.kind is .RBrace {
+            depth -= 1u64
+            p.bump()
+            if depth == 0u64 { return }
+            continue
+        }
+        p.bump()
+    }
+}
+
+priv fn Parser.parse_export_decl(mut p: Parser, item_start: u32) {
+    // Consume `export`
+    p.bump()
+
+    // `export default ...`
+    if p.lex.cur.kind is .KwDefault {
+        p.bump()
+        let nm: Span = empty_span()
+        // `export default @Dec class Foo {}`
+        p.parse_decorators(0u64)
+        let st = p.lex.save()
+        let is_async: bool = p.is_contextual("async")
+        let is_abstract: bool = p.is_ts && p.is_contextual("abstract")
+        if is_async || is_abstract {
+            p.bump()
+            let is_decl: bool = !p.lex.cur.had_newline_before
+                && ((is_async && (p.lex.cur.kind is .KwFunction)) || (is_abstract && (p.lex.cur.kind is .KwClass)))
+            if !is_decl { p.lex.restore(st) }
+        }
+        if p.lex.cur.kind is .KwFunction {
+            nm = p.parse_function_decl(true, 0u64)
+        } else if p.lex.cur.kind is .KwClass {
+            nm = p.parse_class_decl(true, 0u64)
+        } else if p.is_ts && p.is_contextual("interface") {
+            p.bump()
+            nm = p.parse_ts_interface_after_kw(0u64)
+        } else {
+            let _ = p.parse_expr(0u64, 0u64)
+            p.eat_semi()
+        }
+        p.exports.push(domino.Export {
+            exported_name: "default",
+            local_name: .None,
+            re_export_from: .None,
+        })
+        p.push_named_item(TopItemKind.Default, item_start, nm)
+        return
+    }
+
+    // `export type ...` (either `export type { ... }`, `export type * from '...'`, or `export type Foo = ...`)
+    if p.is_ts && p.is_contextual("type") {
+        let st = p.lex.save()
+        p.bump()
+        if p.lex.cur.kind is .LBrace {
+            p.parse_export_specifiers(item_start)
+            return
+        } else if p.lex.cur.kind is .Star {
+            p.parse_export_all()
+            return
+        } else if p.lex.is_ident_like() && !p.lex.cur.had_newline_before {
+            let nm: Span = p.parse_ts_type_alias_after_kw(0u64)
+            p.finish_decl(item_start, nm, true)
+            return
+        }
+        p.lex.restore(st)
+    }
+
+    // `export * [as ns] from '...'`
+    if p.lex.cur.kind is .Star {
+        p.parse_export_all()
+        return
+    }
+
+    // `export { ... } [from '...']`
+    if p.lex.cur.kind is .LBrace {
+        p.parse_export_specifiers(item_start)
+        return
+    }
+
+    // `export import Foo = Bar.Baz` (TS)
+    if p.lex.cur.kind is .KwImport {
+        p.parse_import_decl(item_start, true)
+        return
+    }
+
+    // `export = expr` (TS CommonJS export assignment)
+    if p.is_ts && (p.lex.cur.kind is .Eq) {
+        p.bump()
+        let _ = p.parse_expr(0u64, 0u64)
+        p.eat_semi()
+        return
+    }
+
+    // `export as namespace Foo;`
+    if p.is_ts && p.is_contextual("as") {
+        p.bump()
+        if p.is_contextual("namespace") { p.bump() }
+        if p.lex.is_ident_like() { p.bump() }
+        p.eat_semi()
+        return
+    }
+
+    // `export declare ...`
+    if p.is_ts && p.is_contextual("declare") {
+        p.bump()
+        p.parse_declare_body(item_start, true)
+        return
+    }
+
+    // Inline exported declarations
+    // Handle decorators after `export`: `export @Dec class Foo {}`
+    p.parse_decorators(0u64)
+    let nm: Span = empty_span()
+    if p.lex.cur.kind is .KwFunction {
+        nm = p.parse_function_decl(true, 0u64)
+    } else if p.is_contextual("async") {
+        p.bump()
+        if p.lex.cur.kind is .KwFunction { nm = p.parse_function_decl(true, 0u64) }
+    } else if p.lex.cur.kind is .KwClass {
+        nm = p.parse_class_decl(true, 0u64)
+    } else if p.is_ts && p.is_contextual("abstract") {
+        p.bump()
+        if p.lex.cur.kind is .KwClass { nm = p.parse_class_decl(true, 0u64) }
+    } else if p.lex.cur.kind is .KwConst || p.lex.cur.kind is .KwLet || p.lex.cur.kind is .KwVar {
+        let is_const: bool = p.lex.cur.kind is .KwConst
+        let is_var: bool = p.lex.cur.kind is .KwVar
+        let st = p.lex.save()
+        if is_const { p.bump() }
+        if is_const && p.is_ts && p.is_contextual("enum") {
+            nm = p.parse_ts_enum_decl(0u64)
+        } else {
+            p.lex.restore(st)
+            p.parse_module_vars(item_start, is_var, true)
+            return
+        }
+    } else if p.is_ts && p.is_contextual("interface") {
+        p.bump()
+        nm = p.parse_ts_interface_after_kw(0u64)
+    } else if p.is_ts && p.is_contextual("enum") {
+        nm = p.parse_ts_enum_decl(0u64)
+    } else if p.is_ts && (p.is_contextual("namespace") || p.is_contextual("module")) {
+        p.bump()
+        nm = p.parse_ts_namespace_after_kw(0u64)
+    }
+    p.finish_decl(item_start, nm, true)
+}
+
+priv fn Parser.parse_export_all(mut p: Parser) {
+    p.bump() // consume `*`
+    let ns_name: str = ""
+    if p.is_contextual("as") {
+        p.bump()
+        if p.lex.cur.kind is .StrLit {
+            ns_name = unquote_string(p.lex.src, p.lex.cur.start, p.lex.cur.end)
+            p.bump()
+        } else if p.lex.is_ident_like() {
+            ns_name = p.lex.tok_text()
+            p.bump()
+        }
+    }
+    if p.is_contextual("from") { p.bump() }
+    if p.lex.cur.kind is .StrLit {
+        let src_start: u32 = p.lex.cur.start
+        let from_mod: str = unquote_string(p.lex.src, p.lex.cur.start, p.lex.cur.end)
+        p.bump()
+        p.structured_specifier_offsets.push(src_start)
+        // `export * as ns` exports one name, which stands for all of the module: local name `*`
+        let is_namespace: bool = !ns_name.is_empty()
+        let exported: str = if is_namespace { ns_name.clone() } else { "*" }
+        let local: Option<str> = if is_namespace { .Some("*") } else { .None }
+        p.exports.push(domino.Export {
+            exported_name: move exported,
+            local_name: move local,
+            re_export_from: .Some(move from_mod),
+        })
+    }
+    p.skip_import_attributes()
+    p.eat_semi()
+}
+
+priv fn Parser.parse_export_specifiers(mut p: Parser, item_start: u32) {
+    p.bump() // consume `{`
+    let local_toks: Vec<Token> = []
+    let local_names: Vec<str> = []
+    let exported_names: Vec<str> = []
+    let spec_spans: Vec<ExportSpecSpan> = []
+
+    while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
+        let before: u32 = p.lex.cur.start
+        let spec_start: u32 = before
+        if p.is_ts && p.is_contextual("type") {
+            let st = p.lex.save()
+            p.bump()
+            if (p.lex.is_ident_like() || (p.lex.cur.kind is .StrLit)) && !(p.is_contextual("as")) {
+                // consumed inline `type` modifier
+            } else {
+                p.lex.restore(st)
+            }
+        }
+        let loc_tok: Token = p.lex.cur
+        let loc_name: str = if p.lex.cur.kind is .StrLit {
+            let s: str = unquote_string(p.lex.src, p.lex.cur.start, p.lex.cur.end)
+            p.bump()
+            s
+        } else if p.lex.is_ident_like() {
+            let s: str = p.lex.tok_text()
+            p.bump()
+            s
+        } else {
+            p.bump()
+            continue
+        }
+        let exp_name: str = loc_name.clone()
+        let spec_end: u32 = p.last_end
+        if p.is_contextual("as") {
+            p.bump()
+            if p.lex.cur.kind is .StrLit {
+                exp_name = unquote_string(p.lex.src, p.lex.cur.start, p.lex.cur.end)
+                spec_end = p.lex.cur.end
+                p.bump()
+            } else if p.lex.is_ident_like() {
+                exp_name = p.lex.tok_text()
+                spec_end = p.lex.cur.end
+                p.bump()
+            }
+        }
+        local_toks.push(loc_tok)
+        local_names.push(move loc_name)
+        exported_names.push(exp_name.clone())
+        spec_spans.push(ExportSpecSpan {
+            exported_name: move exp_name,
+            start: spec_start,
+            end: spec_end,
+        })
+        if p.lex.cur.kind is .Comma {
+            p.bump()
+        } else if p.lex.cur.start == before {
+            p.bump()
+        }
+    }
+    if p.lex.cur.kind is .RBrace { p.bump() }
+
+    let re_export_from: Option<str> = .None
+    if p.is_contextual("from") {
+        p.bump()
+        if p.lex.cur.kind is .StrLit {
+            let src_start: u32 = p.lex.cur.start
+            let from_mod: str = unquote_string(p.lex.src, p.lex.cur.start, p.lex.cur.end)
+            p.bump()
+            if !spec_spans.is_empty() {
+                p.structured_specifier_offsets.push(src_start)
+            }
+            re_export_from = .Some(move from_mod)
+        }
+    }
+    p.skip_import_attributes()
+    p.eat_semi()
+
+    let i: u64 = 0u64
+    while i < exported_names.len() {
+        if re_export_from.is_none() {
+            // Local export `export { Foo }` references local symbol `Foo`
+            let lt: Token = local_toks[i]
+            if lt.kind is .Ident {
+                p.record_ref(lt)
+            }
+        }
+        p.exports.push(domino.Export {
+            exported_name: exported_names[i].clone(),
+            local_name: .Some(local_names[i].clone()),
+            re_export_from: match re_export_from {
+                .Some(ref_m) => .Some(ref_m.clone())
+                .None => .None
+            },
+        })
+        i += 1u64
+    }
+
+    if !spec_spans.is_empty() {
+        let group: u32 = p.export_spec_groups.len().to_u32()
+        p.export_spec_groups.push(move spec_spans)
+        p.push_item(TopItemKind.Specifiers, item_start, p.last_end, group, 0u32)
+    }
+}
+
+/// Parse a variable declaration. With `VARS_TOP` or `VARS_EXPORTED` its declarators become items, the
+/// first one starting at `item_start`, and all declared names are returned.
+priv fn Parser.parse_var_decl(mut p: Parser, is_var: bool, item_start: u32, level: u64, depth: u64) -> Vec<Span> {
+    // Consume `const` / `let` / `var`
+    p.bump()
+    let names: Vec<Span> = []
+    let is_top: bool = level != VARS_NESTED
+    let start: u32 = item_start
+
+    while !(p.lex.cur.kind is .Eof) {
+        let pattern = p.lex.save()
+        let is_pattern: bool = !(p.lex.is_ident_like())
+        let decls_from: u64 = p.decls.len()
+        let first: u32 = p.item_names.len().to_u32()
+        if is_top && is_pattern { p.pattern_depth = depth + 1u64 }
+        let simple_span: Span = p.parse_binding_pattern(is_var, depth + 1u64)
+        if is_top { p.pattern_depth = std.u64.MAX }
+        let pattern_end: u32 = p.last_end
+        if is_top {
+            let bound: Vec<Span> = p.root_names(decls_from)
+            let b: u64 = 0u64
+            while b < bound.len() {
+                names.push(bound[b])
+                b += 1u64
+            }
+        }
+        // Optional definite assignment `!`
+        if p.is_ts && (p.lex.cur.kind is .Bang) { p.bump() }
+        // Optional `: Type`
+        if p.is_ts && (p.lex.cur.kind is .Colon) {
+            p.bump()
+            p.parse_type(depth + 1u64)
+        }
+        // Optional `= init`
+        if p.lex.cur.kind is .Eq {
+            p.bump()
+            let init: ExprInfo = p.parse_expr(2u64, depth + 1u64)
+            if init.is_ident { p.bind_initializer(init, pattern, simple_span, level) }
+            if init.is_promise { p.bind_promise(init, simple_span, level) }
+            if init.is_promise_all { p.bind_promise_all(init, pattern, level) }
+        }
+        let has_more: bool = p.lex.cur.kind is .Comma
+        if !has_more { p.eat_semi() }
+        if is_top {
+            if is_pattern {
+                // The elements are items already. The rest of the declarator counts for all of them.
+                let count: u32 = p.item_names.len().to_u32() - first
+                if count > 0u32 {
+                    p.push_item(TopItemKind.Decl, start, pattern.cur.end, first, count)
+                    p.push_item(TopItemKind.Decl, pattern_end - 1u32, p.last_end, first, count)
+                }
+            } else {
+                p.push_named_item(TopItemKind.Decl, start, simple_span)
+            }
+        }
+        if !has_more { break }
+        p.bump()
+        start = p.lex.cur.start
+    }
+    names
+}
+
+/// Parse binding pattern (`id`, `{ a, b: c = d }`, `[a, ...rest]`), recording all bound identifiers
+/// into the current scope. Returns the identifier `Span` ONLY for a simple `BindingIdentifier`.
+priv fn Parser.parse_binding_pattern(mut p: Parser, hoisted: bool, depth: u64) -> Span {
+    if p.too_deep(depth) && (p.lex.cur.kind is .LBrace || (p.lex.cur.kind is .LBracket)) {
+        p.skip_deep(SKIP_GROUP)
+        return empty_span()
+    }
+    if p.lex.cur.kind is .LBrace {
+        p.bump()
+        while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
+            let before: u32 = p.lex.cur.start
+            let decls_from: u64 = p.decls.len()
+            if p.lex.cur.kind is .DotDotDot {
+                p.bump()
+                let _ = p.parse_binding_pattern(hoisted, depth + 1u64)
+            } else if p.lex.cur.kind is .LBracket {
+                // Computed property key `[expr]: pat`
+                p.bump()
+                let _ = p.parse_expr(0u64, depth + 1u64)
+                if p.lex.cur.kind is .RBracket { p.bump() }
+                if p.lex.cur.kind is .Colon {
+                    p.bump()
+                    let _ = p.parse_binding_pattern(hoisted, depth + 1u64)
+                }
+            } else if p.lex.cur.kind is .StrLit || (p.lex.cur.kind is .NumLit) {
+                p.bump()
+                if p.lex.cur.kind is .Colon {
+                    p.bump()
+                    let _ = p.parse_binding_pattern(hoisted, depth + 1u64)
+                }
+            } else if p.lex.is_ident_like() {
+                let key_tok: Token = p.lex.cur
+                p.bump()
+                if p.lex.cur.kind is .Colon {
+                    p.bump()
+                    let _ = p.parse_binding_pattern(hoisted, depth + 1u64)
+                } else {
+                    // Shorthand binding `{ a }` or `{ a = default }`
+                    p.record_decl(key_tok, hoisted)
+                }
+            }
+            if p.lex.cur.kind is .Eq {
+                p.bump()
+                let _ = p.parse_expr(2u64, depth + 1u64)
+            }
+            if depth == p.pattern_depth { p.push_pattern_element(before, decls_from) }
+            if p.lex.cur.kind is .Comma {
+                p.bump()
+            } else if p.lex.cur.start == before {
+                p.bump()
+            }
+        }
+        if p.lex.cur.kind is .RBrace { p.bump() }
+        return empty_span()
+    }
+
+    if p.lex.cur.kind is .LBracket {
+        p.bump()
+        while !(p.lex.cur.kind is .RBracket) && !(p.lex.cur.kind is .Eof) {
+            let before: u32 = p.lex.cur.start
+            let decls_from: u64 = p.decls.len()
+            if p.lex.cur.kind is .Comma {
+                p.bump()
+                continue
+            }
+            if p.lex.cur.kind is .DotDotDot { p.bump() }
+            let _ = p.parse_binding_pattern(hoisted, depth + 1u64)
+            if p.lex.cur.kind is .Eq {
+                p.bump()
+                let _ = p.parse_expr(2u64, depth + 1u64)
+            }
+            if depth == p.pattern_depth { p.push_pattern_element(before, decls_from) }
+            if p.lex.cur.kind is .Comma {
+                p.bump()
+            } else if p.lex.cur.start == before {
+                p.bump()
+            }
+        }
+        if p.lex.cur.kind is .RBracket { p.bump() }
+        return empty_span()
+    }
+
+    if p.lex.is_ident_like() {
+        let id_tok: Token = p.lex.cur
+        p.record_decl(id_tok, hoisted)
+        p.bump()
+        return Span { start: id_tok.start, end: id_tok.end }
+    }
+
+    empty_span()
+}
+
+/// Parse a function declaration or expression, from the `function` keyword. Returns its name.
+priv fn Parser.parse_function_decl(mut p: Parser, bind_outer: bool, depth: u64) -> Span {
+    // Consume `function`
+    p.bump()
+    if p.lex.cur.kind is .Star { p.bump() }
+    let name_span: Span = empty_span()
+    let name_tok: Option<Token> = .None
+    if p.lex.is_ident_like() {
+        name_tok = .Some(p.lex.cur)
+        name_span = Span { start: p.lex.cur.start, end: p.lex.cur.end }
+        if bind_outer {
+            p.record_decl(p.lex.cur, true)
+        }
+        p.bump()
+    }
+    let prev_sc: u32 = p.push_scope(true)
+    if !bind_outer {
+        if name_tok is .Some(nt) {
+            p.record_decl(nt, false)
+        }
+    }
+    if p.is_ts && (p.lex.cur.kind is .Lt) { p.parse_ts_type_params(depth + 1u64) }
+    if p.lex.cur.kind is .LParen { p.parse_params(depth + 1u64) }
+    if p.is_ts && (p.lex.cur.kind is .Colon) {
+        p.bump()
+        p.parse_ts_return_type(depth + 1u64)
+    }
+    if p.lex.cur.kind is .LBrace {
+        p.parse_block_body(depth + 1u64)
+    } else {
+        p.eat_semi()
+    }
+    p.pop_scope(prev_sc)
+    name_span
+}
+
+priv fn Parser.parse_params(mut p: Parser, depth: u64) {
+    if !(p.lex.cur.kind is .LParen) { return }
+    p.bump()
+    while !(p.lex.cur.kind is .RParen) && !(p.lex.cur.kind is .Eof) {
+        let before: u32 = p.lex.cur.start
+        p.parse_decorators(depth + 1u64)
+        // TS parameter modifiers (`public`, `private`, `protected`, `readonly`, `override`)
+        while p.is_ts && (p.is_contextual("public") || p.is_contextual("private")
+            || p.is_contextual("protected") || p.is_contextual("readonly") || p.is_contextual("override"))
+        {
+            let st = p.lex.save()
+            p.bump()
+            if p.lex.cur.kind is .Colon || (p.lex.cur.kind is .Comma) || (p.lex.cur.kind is .RParen)
+                || (p.lex.cur.kind is .Eq) || (p.lex.cur.kind is .Question)
+            {
+                p.lex.restore(st)
+                break
+            }
+        }
+        if p.lex.cur.kind is .DotDotDot { p.bump() }
+        // Handle `this: Type` parameter in TS
+        if p.is_ts && (p.lex.cur.kind is .KwThis) {
+            p.bump()
+        } else {
+            let _ = p.parse_binding_pattern(false, depth + 1u64)
+        }
+        if p.is_ts && (p.lex.cur.kind is .Question) { p.bump() }
+        if p.is_ts && (p.lex.cur.kind is .Colon) {
+            p.bump()
+            p.parse_type(depth + 1u64)
+        }
+        if p.lex.cur.kind is .Eq {
+            p.bump()
+            let _ = p.parse_expr(2u64, depth + 1u64)
+        }
+        if p.lex.cur.kind is .Comma {
+            p.bump()
+        } else if p.lex.cur.start == before {
+            p.bump()
+        }
+    }
+    if p.lex.cur.kind is .RParen { p.bump() }
+}
+
+/// Strict binding-pattern parser for speculative arrow-function lookahead.
+/// Rejects parenthesized object/array literals like `({ ...a, items: x.filter(({ id }) => ...) })`
+/// that contain non-pattern syntax (member expressions, calls, nested arrows) instead of skipping tokens.
+priv fn Parser.try_parse_binding_pattern_strict(mut p: Parser, hoisted: bool, depth: u64) -> bool {
+    if p.too_deep(depth) { return false }
+    if p.lex.cur.kind is .LBrace {
+        p.bump()
+        while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
+            if p.lex.cur.kind is .DotDotDot {
+                p.bump()
+                if !p.try_parse_binding_pattern_strict(hoisted, depth + 1u64) { return false }
+            } else if p.lex.cur.kind is .LBracket {
+                p.bump()
+                let _ = p.parse_expr(0u64, depth + 1u64)
+                if !(p.lex.cur.kind is .RBracket) { return false }
+                p.bump()
+                if !(p.lex.cur.kind is .Colon) { return false }
+                p.bump()
+                if !p.try_parse_binding_pattern_strict(hoisted, depth + 1u64) { return false }
+            } else if p.lex.cur.kind is .StrLit || (p.lex.cur.kind is .NumLit) {
+                p.bump()
+                if !(p.lex.cur.kind is .Colon) { return false }
+                p.bump()
+                if !p.try_parse_binding_pattern_strict(hoisted, depth + 1u64) { return false }
+            } else if p.lex.is_ident_like() {
+                let key_tok: Token = p.lex.cur
+                p.bump()
+                if p.lex.cur.kind is .Colon {
+                    p.bump()
+                    if !p.try_parse_binding_pattern_strict(hoisted, depth + 1u64) { return false }
+                } else {
+                    p.record_decl(key_tok, hoisted)
+                }
+            } else {
+                return false
+            }
+            if p.lex.cur.kind is .Eq {
+                p.bump()
+                let _ = p.parse_expr(2u64, depth + 1u64)
+            }
+            if p.lex.cur.kind is .Comma {
+                p.bump()
+            } else if p.lex.cur.kind is .RBrace {
+                break
+            } else {
+                return false
+            }
+        }
+        if !(p.lex.cur.kind is .RBrace) { return false }
+        p.bump()
+        return true
+    }
+
+    if p.lex.cur.kind is .LBracket {
+        p.bump()
+        while !(p.lex.cur.kind is .RBracket) && !(p.lex.cur.kind is .Eof) {
+            if p.lex.cur.kind is .Comma {
+                p.bump()
+                continue
+            }
+            if p.lex.cur.kind is .DotDotDot { p.bump() }
+            if !p.try_parse_binding_pattern_strict(hoisted, depth + 1u64) { return false }
+            if p.lex.cur.kind is .Eq {
+                p.bump()
+                let _ = p.parse_expr(2u64, depth + 1u64)
+            }
+            if p.lex.cur.kind is .Comma {
+                p.bump()
+            } else if p.lex.cur.kind is .RBracket {
+                break
+            } else {
+                return false
+            }
+        }
+        if !(p.lex.cur.kind is .RBracket) { return false }
+        p.bump()
+        return true
+    }
+
+    if p.lex.is_ident_like() {
+        let id_tok: Token = p.lex.cur
+        p.record_decl(id_tok, hoisted)
+        p.bump()
+        return true
+    }
+
+    false
+}
+
+/// Strict parameter-list parser for speculative lookahead (arrow functions and TS function types).
+/// Returns `false` immediately if any element is not a valid parameter or lacks `,`/`)` separation,
+/// preventing parenthesized types/expressions like `((x: T) => R) | null` from matching as a single param list.
+priv fn Parser.try_parse_params_strict(mut p: Parser, depth: u64) -> bool {
+    if p.too_deep(depth) { return false }
+    if !(p.lex.cur.kind is .LParen) { return false }
+    p.bump()
+    while !(p.lex.cur.kind is .RParen) && !(p.lex.cur.kind is .Eof) {
+        p.parse_decorators(depth + 1u64)
+        while p.is_ts && (p.is_contextual("public") || p.is_contextual("private")
+            || p.is_contextual("protected") || p.is_contextual("readonly") || p.is_contextual("override"))
+        {
+            let st = p.lex.save()
+            p.bump()
+            if p.lex.cur.kind is .Colon || (p.lex.cur.kind is .Comma) || (p.lex.cur.kind is .RParen)
+                || (p.lex.cur.kind is .Eq) || (p.lex.cur.kind is .Question)
+            {
+                p.lex.restore(st)
+                break
+            }
+        }
+        if p.lex.cur.kind is .DotDotDot { p.bump() }
+        if p.is_ts && (p.lex.cur.kind is .KwThis) {
+            p.bump()
+        } else if p.lex.is_ident_like() || (p.lex.cur.kind is .LBrace) || (p.lex.cur.kind is .LBracket) {
+            if !p.try_parse_binding_pattern_strict(false, depth + 1u64) { return false }
+        } else {
+            return false
+        }
+        if p.is_ts && (p.lex.cur.kind is .Question) { p.bump() }
+        if p.is_ts && (p.lex.cur.kind is .Colon) {
+            p.bump()
+            p.parse_type(depth + 1u64)
+        }
+        if p.lex.cur.kind is .Eq {
+            p.bump()
+            let _ = p.parse_expr(2u64, depth + 1u64)
+        }
+        if p.lex.cur.kind is .Comma {
+            p.bump()
+        } else if p.lex.cur.kind is .RParen {
+            break
+        } else {
+            return false
+        }
+    }
+    if !(p.lex.cur.kind is .RParen) { return false }
+    p.bump()
+    true
+}
+
+/// Parse a class declaration or expression, from the `class` keyword. Returns its name.
+priv fn Parser.parse_class_decl(mut p: Parser, bind_outer: bool, depth: u64) -> Span {
+    p.bump() // consume `class`
+    let name_span: Span = empty_span()
+    if p.lex.is_ident_like() && !(p.lex.cur.kind is .KwExtends) && !(p.is_contextual("implements")) {
+        let id_tok: Token = p.lex.cur
+        name_span = Span { start: id_tok.start, end: id_tok.end }
+        if bind_outer {
+            p.record_decl(id_tok, false)
+        }
+        p.bump()
+    }
+    let prev_sc: u32 = p.push_scope(false)
+    if p.is_ts && (p.lex.cur.kind is .Lt) {
+        p.parse_ts_type_params(depth + 1u64)
+    }
+    if p.lex.cur.kind is .KwExtends {
+        p.bump()
+        // Parse heritage expression (identifier, member expr, call expr) + optional type args
+        let base = p.parse_primary_or_ident(depth + 1u64)
+        let _ = p.parse_postfix(base, depth + 1u64)
+        if p.is_ts && p.at_type_args() {
+            p.parse_ts_type_args(depth + 1u64)
+        }
+    }
+    if p.is_ts && p.is_contextual("implements") {
+        p.bump()
+        while !(p.lex.cur.kind is .LBrace) && !(p.lex.cur.kind is .Eof) {
+            let before: u32 = p.lex.cur.start
+            p.parse_type(depth + 1u64)
+            if p.lex.cur.kind is .Comma {
+                p.bump()
+            } else {
+                if p.lex.cur.start == before { p.bump() }
+                break
+            }
+        }
+    }
+    if p.lex.cur.kind is .LBrace {
+        p.parse_class_body(depth + 1u64)
+    }
+    p.pop_scope(prev_sc)
+    name_span
+}
+
+priv fn Parser.parse_class_body(mut p: Parser, depth: u64) {
+    if p.too_deep(depth) { p.skip_deep(SKIP_GROUP); return }
+    p.bump() // consume `{`
+    while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
+        let before: u32 = p.lex.cur.start
+        if p.lex.cur.kind is .Semi {
+            p.bump()
+            continue
+        }
+        p.parse_decorators(depth + 1u64)
+        // `static { ... }` block
+        if p.lex.cur.kind is .KwStatic {
+            let st = p.lex.save()
+            p.bump()
+            if p.lex.cur.kind is .LBrace {
+                let prev_sc: u32 = p.push_scope(true)
+                p.parse_block_body(depth + 1u64)
+                p.pop_scope(prev_sc)
+                continue
+            }
+            p.lex.restore(st)
+        }
+        // Member modifiers
+        while (p.lex.cur.kind is .KwStatic) || p.is_contextual("public") || p.is_contextual("private")
+            || p.is_contextual("protected") || p.is_contextual("readonly") || p.is_contextual("abstract")
+            || p.is_contextual("override") || p.is_contextual("declare") || p.is_contextual("accessor")
+            || p.is_contextual("async") || p.is_contextual("get") || p.is_contextual("set")
+        {
+            let st = p.lex.save()
+            p.bump()
+            if p.lex.cur.kind is .LParen || (p.lex.cur.kind is .Colon) || (p.lex.cur.kind is .Eq)
+                || (p.lex.cur.kind is .Semi) || (p.lex.cur.kind is .Question) || (p.lex.cur.kind is .Bang)
+                || (p.lex.cur.kind is .Lt) || (p.lex.cur.kind is .RBrace)
+            {
+                p.lex.restore(st)
+                break
+            }
+        }
+        if p.lex.cur.kind is .Star { p.bump() }
+        // Member name: computed `[expr]`, string, number, private `#x`, or ident/keyword
+        if p.lex.cur.kind is .LBracket {
+            p.bump()
+            // Could be index signature `[k: string]: T` or computed member `[expr]`
+            let is_idx_sig: bool = false
+            if p.is_ts && p.lex.is_ident_like() {
+                let st = p.lex.save()
+                p.bump()
+                if p.lex.cur.kind is .Colon { is_idx_sig = true }
+                p.lex.restore(st)
+            }
+            if is_idx_sig {
+                p.bump() // key ident
+                p.bump() // `:`
+                p.parse_type(depth + 1u64)
+                if p.lex.cur.kind is .RBracket { p.bump() }
+                if p.lex.cur.kind is .Colon {
+                    p.bump()
+                    p.parse_type(depth + 1u64)
+                }
+                p.eat_semi()
+                continue
+            }
+            let _ = p.parse_expr(0u64, depth + 1u64)
+            if p.lex.cur.kind is .RBracket { p.bump() }
+        } else if p.lex.is_ident_like() || (p.lex.cur.kind is .PrivateIdent)
+            || (p.lex.cur.kind is .StrLit) || (p.lex.cur.kind is .NumLit)
+        {
+            p.bump()
+        }
+        if p.is_ts && (p.lex.cur.kind is .Question || (p.lex.cur.kind is .Bang)) { p.bump() }
+
+        // Method vs Field
+        if p.lex.cur.kind is .Lt || (p.lex.cur.kind is .LParen) {
+            let prev_sc: u32 = p.push_scope(true)
+            if p.is_ts && (p.lex.cur.kind is .Lt) {
+                p.parse_ts_type_params(depth + 1u64)
+            }
+            p.parse_params(depth + 1u64)
+            if p.is_ts && (p.lex.cur.kind is .Colon) {
+                p.bump()
+                p.parse_ts_return_type(depth + 1u64)
+            }
+            if p.lex.cur.kind is .LBrace {
+                p.parse_block_body(depth + 1u64)
+            } else {
+                p.eat_semi()
+            }
+            p.pop_scope(prev_sc)
+        } else {
+            if p.is_ts && (p.lex.cur.kind is .Colon) {
+                p.bump()
+                p.parse_type(depth + 1u64)
+            }
+            if p.lex.cur.kind is .Eq {
+                p.bump()
+                let _ = p.parse_expr(2u64, depth + 1u64)
+            }
+            p.eat_semi()
+        }
+        if p.lex.cur.start == before && !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
+            p.bump()
+        }
+    }
+    if p.lex.cur.kind is .RBrace { p.bump() }
+}
+
+priv fn Parser.parse_ts_interface_after_kw(mut p: Parser, depth: u64) -> Span {
+    let name_span: Span = empty_span()
+    if p.lex.is_ident_like() {
+        p.record_decl(p.lex.cur, false)
+        name_span = Span { start: p.lex.cur.start, end: p.lex.cur.end }
+        p.bump()
+    }
+    let prev_sc: u32 = p.push_scope(false)
+    if p.lex.cur.kind is .Lt {
+        p.parse_ts_type_params(depth + 1u64)
+    }
+    if p.lex.cur.kind is .KwExtends {
+        p.bump()
+        while !(p.lex.cur.kind is .LBrace) && !(p.lex.cur.kind is .Eof) {
+            let before: u32 = p.lex.cur.start
+            p.parse_type(depth + 1u64)
+            if p.lex.cur.kind is .Comma {
+                p.bump()
+            } else {
+                if p.lex.cur.start == before { p.bump() }
+                break
+            }
+        }
+    }
+    if p.lex.cur.kind is .LBrace {
+        p.parse_ts_type_literal(depth + 1u64)
+    }
+    p.pop_scope(prev_sc)
+    name_span
+}
+
+priv fn Parser.parse_ts_type_alias_after_kw(mut p: Parser, depth: u64) -> Span {
+    let name_span: Span = empty_span()
+    if p.lex.is_ident_like() {
+        p.record_decl(p.lex.cur, false)
+        name_span = Span { start: p.lex.cur.start, end: p.lex.cur.end }
+        p.bump()
+    }
+    let prev_sc: u32 = p.push_scope(false)
+    if p.lex.cur.kind is .Lt { p.parse_ts_type_params(depth + 1u64) }
+    if p.lex.cur.kind is .Eq {
+        p.bump()
+        p.parse_type(depth + 1u64)
+    }
+    p.eat_semi()
+    p.pop_scope(prev_sc)
+    name_span
+}
+
+priv fn Parser.parse_ts_enum_decl(mut p: Parser, depth: u64) -> Span {
+    p.bump() // consume `enum`
+    let name_span: Span = empty_span()
+    if p.lex.is_ident_like() {
+        p.record_decl(p.lex.cur, false)
+        name_span = Span { start: p.lex.cur.start, end: p.lex.cur.end }
+        p.bump()
+    }
+    if p.lex.cur.kind is .LBrace {
+        p.bump()
+        while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
+            let before: u32 = p.lex.cur.start
+            if p.lex.is_ident_like() || (p.lex.cur.kind is .StrLit) {
+                p.bump()
+            }
+            if p.lex.cur.kind is .Eq {
+                p.bump()
+                let _ = p.parse_expr(2u64, depth + 1u64)
+            }
+            if p.lex.cur.kind is .Comma {
+                p.bump()
+            } else if p.lex.cur.start == before {
+                p.bump()
+            }
+        }
+        if p.lex.cur.kind is .RBrace { p.bump() }
+    }
+    name_span
+}
+
+/// Parse a namespace after its keyword. Returns its name, the first one of `A.B.C`, and an empty
+/// span for `module 'x'` and `global`.
+priv fn Parser.parse_ts_namespace_after_kw(mut p: Parser, depth: u64) -> Span {
+    let name_span: Span = empty_span()
+    if p.lex.cur.kind is .StrLit {
+        p.bump()
+    } else if p.lex.is_ident_like() {
+        p.record_decl(p.lex.cur, false)
+        name_span = Span { start: p.lex.cur.start, end: p.lex.cur.end }
+        p.bump()
+        while p.lex.cur.kind is .Dot {
+            p.bump()
+            if p.lex.is_ident_like() { p.bump() }
+        }
+    }
+    if p.lex.cur.kind is .LBrace {
+        let prev_sc: u32 = p.push_scope(false)
+        p.bump()
+        while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
+            let before: u32 = p.lex.cur.start
+            if p.lex.cur.kind is .KwExport { p.bump() }
+            p.parse_statement(depth + 1u64)
+            if p.lex.cur.start == before && !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
+                p.bump()
+            }
+        }
+        if p.lex.cur.kind is .RBrace { p.bump() }
+        p.pop_scope(prev_sc)
+    } else {
+        p.eat_semi()
+    }
+    name_span
+}
+
+priv fn Parser.parse_block_body(mut p: Parser, depth: u64) {
+    if p.too_deep(depth) { p.skip_deep(SKIP_GROUP); return }
+    p.bump() // consume `{`
+    while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
+        let before: u32 = p.lex.cur.start
+        p.parse_statement(depth + 1u64)
+        if p.lex.cur.start == before && !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
+            p.bump()
+        }
+    }
+    if p.lex.cur.kind is .RBrace { p.bump() }
+}
+
+priv fn Parser.parse_statement(mut p: Parser, depth: u64) {
+    if p.too_deep(depth) {
+        if p.lex.cur.kind is .LBrace {
+            p.skip_deep(SKIP_GROUP)
+        } else {
+            p.skip_deep(SKIP_SEQUENCE)
+            p.eat_semi()
+        }
+        return
+    }
+    match p.lex.cur.kind {
+        .Semi => p.bump()
+        .LBrace => {
+            let prev_sc: u32 = p.push_scope(false)
+            p.parse_block_body(depth + 1u64)
+            p.pop_scope(prev_sc)
+        }
+        .KwConst | .KwLet | .KwVar => {
+            let is_var: bool = p.lex.cur.kind is .KwVar
+            let _ = p.parse_var_decl(is_var, 0u32, VARS_NESTED, depth + 1u64)
+        }
+        .KwFunction => {
+            let _ = p.parse_function_decl(true, depth + 1u64)
+        }
+        .KwClass => {
+            let _ = p.parse_class_decl(true, depth + 1u64)
+        }
+        .KwReturn => {
+            p.bump()
+            if !(p.lex.cur.kind is .Semi) && !(p.lex.cur.kind is .RBrace)
+                && !(p.lex.cur.kind is .Eof) && !p.lex.cur.had_newline_before
+            {
+                let _ = p.parse_expr(0u64, depth + 1u64)
+            }
+            p.eat_semi()
+        }
+        .KwThrow => {
+            p.bump()
+            if !(p.lex.cur.kind is .Semi) && !(p.lex.cur.kind is .Eof) {
+                let _ = p.parse_expr(0u64, depth + 1u64)
+            }
+            p.eat_semi()
+        }
+        .KwBreak | .KwContinue => {
+            p.bump()
+            if (p.lex.cur.kind is .Ident) && !p.lex.cur.had_newline_before {
+                // Skip label identifier without recording as symbol ref
+                p.bump()
+            }
+            p.eat_semi()
+        }
+        .KwDebugger => {
+            p.bump()
+            p.eat_semi()
+        }
+        .KwIf => {
+            // `else if` chains iterate, so a long one does not count as nesting
+            while p.lex.cur.kind is .KwIf {
+                p.bump()
+                if p.lex.cur.kind is .LParen {
+                    p.bump()
+                    let _ = p.parse_expr(0u64, depth + 1u64)
+                    if p.lex.cur.kind is .RParen { p.bump() }
+                }
+                p.parse_statement(depth + 1u64)
+                if !(p.lex.cur.kind is .KwElse) { return }
+                p.bump()
+            }
+            p.parse_statement(depth + 1u64)
+        }
+        .KwWhile => {
+            p.bump()
+            if p.lex.cur.kind is .LParen {
+                p.bump()
+                let _ = p.parse_expr(0u64, depth + 1u64)
+                if p.lex.cur.kind is .RParen { p.bump() }
+            }
+            p.parse_statement(depth + 1u64)
+        }
+        .KwDo => {
+            p.bump()
+            p.parse_statement(depth + 1u64)
+            if p.lex.cur.kind is .KwWhile {
+                p.bump()
+                if p.lex.cur.kind is .LParen {
+                    p.bump()
+                    let _ = p.parse_expr(0u64, depth + 1u64)
+                    if p.lex.cur.kind is .RParen { p.bump() }
+                }
+            }
+            p.eat_semi()
+        }
+        .KwFor => {
+            p.bump()
+            if p.lex.cur.kind is .KwAwait { p.bump() }
+            let prev_sc: u32 = p.push_scope(false)
+            if p.lex.cur.kind is .LParen {
+                p.bump()
+                if !(p.lex.cur.kind is .Semi) {
+                    if p.lex.cur.kind is .KwConst || p.lex.cur.kind is .KwLet || p.lex.cur.kind is .KwVar
+                        || p.at_using_decl(true)
+                    {
+                        let is_var: bool = p.lex.cur.kind is .KwVar
+                        if p.lex.cur.kind is .KwAwait { p.bump() }
+                        p.bump()
+                        let _ = p.parse_binding_pattern(is_var, depth + 1u64)
+                        if p.is_ts && (p.lex.cur.kind is .Colon) {
+                            p.bump()
+                            p.parse_type(depth + 1u64)
+                        }
+                        if p.lex.cur.kind is .KwIn || p.is_contextual("of") {
+                            p.bump()
+                            let _ = p.parse_expr(0u64, depth + 1u64)
+                            if p.lex.cur.kind is .RParen { p.bump() }
+                            p.parse_statement(depth + 1u64)
+                            p.pop_scope(prev_sc)
+                            return
+                        }
+                        if p.lex.cur.kind is .Eq {
+                            p.bump()
+                            let _ = p.parse_expr(2u64, depth + 1u64)
+                        }
+                        while p.lex.cur.kind is .Comma {
+                            p.bump()
+                            let _ = p.parse_binding_pattern(is_var, depth + 1u64)
+                            if p.is_ts && (p.lex.cur.kind is .Colon) {
+                                p.bump()
+                                p.parse_type(depth + 1u64)
+                            }
+                            if p.lex.cur.kind is .Eq {
+                                p.bump()
+                                let _ = p.parse_expr(2u64, depth + 1u64)
+                            }
+                        }
+                    } else {
+                        let _ = p.parse_expr(0u64, depth + 1u64)
+                        if p.lex.cur.kind is .KwIn || p.is_contextual("of") {
+                            p.bump()
+                            let _ = p.parse_expr(0u64, depth + 1u64)
+                            if p.lex.cur.kind is .RParen { p.bump() }
+                            p.parse_statement(depth + 1u64)
+                            p.pop_scope(prev_sc)
+                            return
+                        }
+                    }
+                }
+                if p.lex.cur.kind is .Semi { p.bump() }
+                if !(p.lex.cur.kind is .Semi) && !(p.lex.cur.kind is .RParen) {
+                    let _ = p.parse_expr(0u64, depth + 1u64)
+                }
+                if p.lex.cur.kind is .Semi { p.bump() }
+                if !(p.lex.cur.kind is .RParen) && !(p.lex.cur.kind is .Eof) {
+                    let _ = p.parse_expr(0u64, depth + 1u64)
+                }
+                if p.lex.cur.kind is .RParen { p.bump() }
+            }
+            p.parse_statement(depth + 1u64)
+            p.pop_scope(prev_sc)
+        }
+        .KwSwitch => {
+            p.bump()
+            if p.lex.cur.kind is .LParen {
+                p.bump()
+                let _ = p.parse_expr(0u64, depth + 1u64)
+                if p.lex.cur.kind is .RParen { p.bump() }
+            }
+            if p.lex.cur.kind is .LBrace {
+                let prev_sc: u32 = p.push_scope(false)
+                p.bump()
+                while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
+                    let before: u32 = p.lex.cur.start
+                    if p.lex.cur.kind is .KwCase {
+                        p.bump()
+                        let _ = p.parse_expr(0u64, depth + 1u64)
+                        if p.lex.cur.kind is .Colon { p.bump() }
+                    } else if p.lex.cur.kind is .KwDefault {
+                        p.bump()
+                        if p.lex.cur.kind is .Colon { p.bump() }
+                    } else {
+                        p.parse_statement(depth + 1u64)
+                    }
+                    if p.lex.cur.start == before && !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
+                        p.bump()
+                    }
+                }
+                if p.lex.cur.kind is .RBrace { p.bump() }
+                p.pop_scope(prev_sc)
+            }
+        }
+        .KwTry => {
+            p.bump()
+            if p.lex.cur.kind is .LBrace {
+                let prev_sc: u32 = p.push_scope(false)
+                p.parse_block_body(depth + 1u64)
+                p.pop_scope(prev_sc)
+            }
+            if p.lex.cur.kind is .KwCatch {
+                p.bump()
+                let prev_sc: u32 = p.push_scope(false)
+                if p.lex.cur.kind is .LParen {
+                    p.bump()
+                    let _ = p.parse_binding_pattern(false, depth + 1u64)
+                    if p.is_ts && (p.lex.cur.kind is .Colon) {
+                        p.bump()
+                        p.parse_type(depth + 1u64)
+                    }
+                    if p.lex.cur.kind is .RParen { p.bump() }
+                }
+                if p.lex.cur.kind is .LBrace {
+                    p.parse_block_body(depth + 1u64)
+                }
+                p.pop_scope(prev_sc)
+            }
+            if p.lex.cur.kind is .KwFinally {
+                p.bump()
+                if p.lex.cur.kind is .LBrace {
+                    let prev_sc: u32 = p.push_scope(false)
+                    p.parse_block_body(depth + 1u64)
+                    p.pop_scope(prev_sc)
+                }
+            }
+        }
+        .KwWith => {
+            p.bump()
+            if p.lex.cur.kind is .LParen {
+                p.bump()
+                let _ = p.parse_expr(0u64, depth + 1u64)
+                if p.lex.cur.kind is .RParen { p.bump() }
+            }
+            p.parse_statement(depth + 1u64)
+        }
+        _ => {
+            if p.at_using_decl(false) {
+                if p.lex.cur.kind is .KwAwait { p.bump() }
+                let _ = p.parse_var_decl(false, 0u32, VARS_NESTED, depth + 1u64)
+                return
+            }
+            // Check contextual statements inside blocks: `async function`, `interface`, `type`, `enum`, labeled statement
+            if p.is_contextual("async") {
+                let st = p.lex.save()
+                p.bump()
+                if (p.lex.cur.kind is .KwFunction) && !p.lex.cur.had_newline_before {
+                    let _ = p.parse_function_decl(true, depth + 1u64)
+                    return
+                }
+                p.lex.restore(st)
+            }
+            if p.is_ts && p.is_contextual("interface") {
+                let st = p.lex.save()
+                p.bump()
+                if p.lex.is_ident_like() && !p.lex.cur.had_newline_before {
+                    let _ = p.parse_ts_interface_after_kw(depth + 1u64)
+                    return
+                }
+                p.lex.restore(st)
+            }
+            if p.is_ts && p.is_contextual("type") {
+                let st = p.lex.save()
+                p.bump()
+                if p.lex.is_ident_like() && !p.lex.cur.had_newline_before {
+                    let st2 = p.lex.save()
+                    p.bump()
+                    let is_alias: bool = (p.lex.cur.kind is .Eq) || (p.lex.cur.kind is .Lt)
+                    p.lex.restore(st2)
+                    if is_alias {
+                        let _ = p.parse_ts_type_alias_after_kw(depth + 1u64)
+                        return
+                    }
+                }
+                p.lex.restore(st)
+            }
+            if p.is_ts && p.is_contextual("enum") {
+                let st = p.lex.save()
+                p.bump()
+                if p.lex.is_ident_like() && !p.lex.cur.had_newline_before {
+                    p.lex.restore(st)
+                    let _ = p.parse_ts_enum_decl(depth + 1u64)
+                    return
+                }
+                p.lex.restore(st)
+            }
+            // Labeled statement: `ident: stmt`
+            if p.lex.cur.kind is .Ident {
+                let st = p.lex.save()
+                p.bump()
+                if p.lex.cur.kind is .Colon {
+                    p.bump()
+                    p.parse_statement(depth + 1u64)
+                    return
+                }
+                p.lex.restore(st)
+            }
+            let _ = p.parse_expr(0u64, depth + 1u64)
+            p.eat_semi()
+        }
+    }
+}
+
+priv fn binop_prec(k: TokenKind) -> u64 {
+    match k {
+        .Comma => 1u64
+        .Eq | .AssignOp => 2u64
+        .Question => 3u64
+        .QuestionQuestion => 4u64
+        .PipePipe => 5u64
+        .AmpAmp => 6u64
+        .Pipe => 7u64
+        .Caret => 8u64
+        .Amp => 9u64
+        .EqEq | .EqEqEq | .BangEq | .BangEqEq => 10u64
+        .Lt | .Gt | .LtEq | .GtEq | .KwIn | .KwInstanceof => 11u64
+        .LtLt | .GtGt | .GtGtGt => 12u64
+        .Plus | .Minus => 13u64
+        .Star | .Slash | .Percent => 14u64
+        .StarStar => 15u64
+        _ => 0u64
+    }
+}
+
+priv fn Parser.parse_expr(mut p: Parser, min_prec: u64, depth: u64) -> ExprInfo {
+    if p.too_deep(depth) {
+        let what: u64 = if min_prec > 1u64 { SKIP_ITEM } else { SKIP_SEQUENCE }
+        p.skip_deep(what)
+        return expr_none()
+    }
+    if min_prec < 3u64 { p.expr_start = p.lex.cur.start }
+    let in_true_branch: bool = p.lex.cur.start == p.true_branch_start
+    let first_tok: Token = p.lex.cur
+    let refs_from: u64 = p.refs.len()
+    let lhs: ExprInfo = p.parse_unary(depth + 1u64)
+
+    loop {
+        let k: TokenKind = p.lex.cur.kind
+        // An arrow function ends its expression: `*` or `[` on the next line starts a class member
+        if lhs.is_arrow && !(k is .Comma) { break }
+        // TS `expr as Type` / `expr satisfies Type` (only on same line)
+        if p.is_ts && !p.lex.cur.had_newline_before && (p.is_contextual("as") || p.is_contextual("satisfies")) {
+            if 11u64 < min_prec { break }
+            p.bump()
+            if p.lex.cur.kind is .KwConst {
+                p.bump()
+            } else {
+                p.parse_type(depth + 1u64)
+            }
+            continue
+        }
+
+        let prec: u64 = binop_prec(k)
+        if prec == 0u64 || prec < min_prec { break }
+
+        if k is .Question {
+            p.bump()
+            p.true_branch_start = p.lex.cur.start
+            let _ = p.parse_expr(0u64, depth + 1u64)
+            let rhs: ExprInfo = expr_none()
+            if p.lex.cur.kind is .Colon {
+                p.bump()
+                if in_true_branch { p.true_branch_start = p.lex.cur.start }
+                p.expr_start = p.lex.cur.start
+                // Binds tighter than `?` and `=`: this loop continues `a ? b : c ? d : e` and
+                // `a ? b : c = d`, so a long chain does not count as nesting
+                rhs = p.parse_expr(4u64, depth + 1u64)
+            }
+            lhs = expr_none()
+            if rhs.is_arrow { lhs = rhs }
+            continue
+        }
+
+        p.bump()
+        let next_min: u64 = if (k is .Eq) || (k is .AssignOp) || (k is .StarStar) {
+            prec
+        } else {
+            prec + 1u64
+        }
+        if prec == 2u64 && p.in_top_statement && p.hoist_scope() == 0u32 {
+            p.record_assignment(first_tok, refs_from, k is .Eq)
+        }
+        // `c ? a = (x) : y => z` is as ambiguous as without the `a =`
+        if in_true_branch && prec == 2u64 { p.true_branch_start = p.lex.cur.start }
+        let rhs: ExprInfo = p.parse_expr(next_min, depth + 1u64)
+        lhs = expr_none()
+        if rhs.is_arrow { lhs = rhs }
+    }
+    lhs
+}
+
+priv fn Parser.parse_unary(mut p: Parser, depth: u64) -> ExprInfo {
+    if p.too_deep(depth) { p.skip_deep(SKIP_ITEM); return expr_none() }
+    match p.lex.cur.kind {
+        .Plus | .Minus | .Bang | .Tilde | .PlusPlus | .MinusMinus
+        | .KwTypeof | .KwVoid | .KwDelete | .KwAwait | .KwYield => {
+            let is_yield: bool = p.lex.cur.kind is .KwYield
+            let is_await: bool = p.lex.cur.kind is .KwAwait
+            p.bump()
+            if is_yield && (p.lex.cur.kind is .Star) { p.bump() }
+            if is_yield && (p.lex.cur.kind is .Semi || (p.lex.cur.kind is .RBrace)
+                || (p.lex.cur.kind is .RParen) || (p.lex.cur.kind is .Comma) || p.lex.cur.had_newline_before)
+            {
+                return expr_none()
+            }
+            if is_yield { p.expr_start = p.lex.cur.start }
+            let operand: ExprInfo = p.parse_unary(depth + 1u64)
+            if is_await && operand.is_promise_all { return operand }
+            if !(is_await && operand.is_promise) { return expr_none() }
+            p.record_module_use(operand.ident_start, operand.ident_len, operand.ident_start)
+            ExprInfo { is_ident: true, is_promise: false, is_promise_all: false, is_arrow: false, ident_start: operand.ident_start, ident_len: operand.ident_len }
+        }
+        .KwNew => {
+            while p.lex.cur.kind is .KwNew { p.bump() }
+            if p.lex.cur.kind is .Dot {
+                // `new.target`
+                p.bump()
+                if p.lex.is_ident_like() { p.bump() }
+                return p.parse_postfix(expr_none(), depth + 1u64)
+            }
+            let base = p.parse_primary_or_ident(depth + 1u64)
+            let _ = p.parse_postfix(base, depth + 1u64)
+            expr_none()
+        }
+        _ => {
+            let base = p.parse_primary_or_ident(depth + 1u64)
+            if base.is_arrow { return base }
+            p.parse_postfix(base, depth + 1u64)
+        }
+    }
+}
+
+priv fn Parser.parse_postfix(mut p: Parser, initial: ExprInfo, depth: u64) -> ExprInfo {
+    let cur: ExprInfo = initial
+    // End of `Promise.all` or one of its variants, and whether it is `all`
+    let combinator_end: u32 = std.u32.MAX
+    let is_all: bool = false
+    if p.too_deep(depth) { return cur }
+    loop {
+        let k: TokenKind = p.lex.cur.kind
+        if k is .Dot || (k is .QuestionDot) {
+            p.bump()
+            if p.lex.cur.kind is .LParen {
+                // Optional call `fn?.(args)`
+                p.parse_call_args(depth + 1u64)
+                cur = expr_none()
+                continue
+            }
+            if p.lex.cur.kind is .LBracket {
+                // Optional computed `obj?.[expr]`
+                p.parse_computed_member(cur, depth)
+                cur = expr_none()
+                continue
+            }
+            if p.lex.cur.kind is .Lt {
+                // Optional generic call `fn?.<T>(args)`
+                p.parse_ts_type_args(depth + 1u64)
+                if p.lex.cur.kind is .LParen { p.parse_call_args(depth + 1u64) }
+                cur = expr_none()
+                continue
+            }
+            if p.lex.is_ident_like() || (p.lex.cur.kind is .PrivateIdent) {
+                let prop_tok: Token = p.lex.cur
+                if cur.is_ident && !(prop_tok.kind is .PrivateIdent) {
+                    p.record_member(cur.ident_start, cur.ident_len, prop_tok)
+                }
+                p.bump()
+                let is_then: bool = cur.is_promise && (p.lex.cur.kind is .LParen)
+                    && slice_eq_str(p.lex.src, prop_tok.start, prop_tok.end - prop_tok.start, "then")
+                if is_then { p.bind_then_callback(cur) }
+                if cur.is_ident && slice_eq_str(p.lex.src, cur.ident_start, cur.ident_len, "Promise") {
+                    let prop: str = p.lex.src[prop_tok.start.to_u64()..prop_tok.end.to_u64()].clone()
+                    is_all = prop == "all"
+                    if is_all || prop == "allSettled" || prop == "race" || prop == "any" { combinator_end = prop_tok.end }
+                }
+                cur = expr_none()
+                continue
+            }
+            cur = expr_none()
+            continue
+        }
+        if k is .LBracket {
+            p.parse_computed_member(cur, depth)
+            cur = expr_none()
+            continue
+        }
+        if k is .LParen {
+            if p.last_end == combinator_end {
+                cur = p.parse_promise_args(is_all, depth)
+                continue
+            }
+            p.parse_call_args(depth + 1u64)
+            cur = expr_none()
+            continue
+        }
+        if k is .NoSubTemplate || (k is .TemplateHead) {
+            p.parse_template_literal(depth + 1u64)
+            cur = expr_none()
+            continue
+        }
+        if (k is .PlusPlus || (k is .MinusMinus)) && !p.lex.cur.had_newline_before {
+            p.bump()
+            cur = expr_none()
+            continue
+        }
+        if p.is_ts && (k is .Bang) && !p.lex.cur.had_newline_before {
+            // Non-null assertion `expr!`
+            p.bump()
+            continue
+        }
+        // Speculative TS generic call `foo<A, B>(args)`, tagged template ``foo<A>`...` ``, or
+        // instantiation `foo<A>` / `new Foo<A>`
+        if p.is_ts && (k is .Lt || (k is .LtLt)) && !p.lex.cur.had_newline_before {
+            let lt_start: u32 = p.lex.cur.start
+            if p.is_known_failure(SPEC_TYPE_ARGS, lt_start, depth) { break }
+            let hits: u64 = p.depth_hits
+            let is_combinator: bool = p.last_end == combinator_end
+            let cp = p.checkpoint()
+            p.lex.relex_lt()
+            let ok: bool = p.try_parse_ts_type_args_strict(depth + 1u64)
+            if ok && p.can_follow_type_args() {
+                if is_combinator && (p.lex.cur.kind is .LParen) {
+                    cur = p.parse_promise_args(is_all, depth)
+                    continue
+                }
+                if p.lex.cur.kind is .LParen {
+                    p.parse_call_args(depth + 1u64)
+                } else if p.lex.cur.kind is .NoSubTemplate || (p.lex.cur.kind is .TemplateHead) {
+                    p.parse_template_literal(depth + 1u64)
+                }
+                cur = expr_none()
+                continue
+            }
+            p.rollback(cp)
+            p.record_failure(SPEC_TYPE_ARGS, lt_start, depth, hits)
+        }
+        break
+    }
+    cur
+}
+
+/// Parse `[expr]` after `obj`. `obj['name']` uses the member `name`.
+priv fn Parser.parse_computed_member(mut p: Parser, obj: ExprInfo, depth: u64) {
+    p.bump()
+    let key: Token = p.lex.cur
+    let _ = p.parse_expr(0u64, depth + 1u64)
+    if !(p.lex.cur.kind is .RBracket) { return }
+    if obj.is_ident && (key.kind is .StrLit) && p.last_end == key.end {
+        p.record_member_at(obj.ident_start, obj.ident_len, key.start + 1u32, key.end - 1u32, obj.ident_start)
+    }
+    p.bump()
+}
+
+/// Parse the arguments of `Promise.all` (`is_all`) or one of its variants. Each `import('x')` that is an
+/// element of the array literal is a use of its module.
+priv fn Parser.parse_promise_args(mut p: Parser, is_all: bool, depth: u64) -> ExprInfo {
+    let st = p.lex.save()
+    p.lex.advance() // `(`
+    let is_direct: bool = p.lex.cur.kind is .LBracket
+    while p.lex.cur.kind is .LParen { p.lex.advance() }
+    let array_start: u32 = p.lex.cur.start
+    if p.lex.cur.kind is .LBracket { p.promise_array = array_start }
+    p.lex.restore(st)
+    p.parse_call_args(depth + 1u64)
+    if is_all && is_direct { return expr_promise_all(array_start) }
+    expr_none()
+}
+
+priv fn Parser.parse_call_args(mut p: Parser, depth: u64) {
+    if !(p.lex.cur.kind is .LParen) { return }
+    p.bump()
+    while !(p.lex.cur.kind is .RParen) && !(p.lex.cur.kind is .Eof) {
+        let before: u32 = p.lex.cur.start
+        if p.lex.cur.kind is .DotDotDot { p.bump() }
+        let _ = p.parse_expr(2u64, depth + 1u64)
+        if p.lex.cur.kind is .Comma {
+            p.bump()
+        } else if p.lex.cur.start == before {
+            p.bump()
+        }
+    }
+    if p.lex.cur.kind is .RParen { p.bump() }
+}
+
+/// Record the import of a module by its string `literal`: `import('x')`, `require('x')` or the type
+/// `import('x')`. The literal is also its local name.
+priv fn Parser.record_dynamic_import(mut p: Parser, literal: Token, is_type_only: bool) {
+    p.imports.push(domino.Import {
+        imported_name: "*",
+        local_name: p.lex.src[literal.start.to_u64()..literal.end.to_u64()].clone(),
+        from_module: unquote_string(p.lex.src, literal.start, literal.end),
+        is_type_only: is_type_only,
+        is_dynamic: true,
+    })
+}
+
+/// `record_dynamic_import`, and a use of the whole module until a member of it is seen.
+priv fn Parser.record_loaded_module(mut p: Parser, literal: Token, is_type_only: bool) {
+    p.record_dynamic_import(literal, is_type_only)
+    p.record_module_use(literal.start, literal.end - literal.start, literal.start)
+}
+
+priv fn Parser.parse_primary_or_ident(mut p: Parser, depth: u64) -> ExprInfo {
+    if p.too_deep(depth + EXPR_HEADROOM) { p.skip_deep(SKIP_ITEM); return expr_none() }
+    let k: TokenKind = p.lex.cur.kind
+
+    // Regex literal when `/` or `/=` starts an expression!
+    if k is .Slash || ((k is .AssignOp) && p.lex.src.byte(p.lex.cur.start.to_u64()) == 47u8) {
+        p.lex.relex_regex()
+        p.bump()
+        return expr_none()
+    }
+
+    // Dynamic `import('literal')` or `import.meta`
+    if k is .KwImport {
+        p.bump()
+        let result: ExprInfo = expr_none()
+        if p.lex.cur.kind is .LParen {
+            p.bump()
+            let literal: Token = p.lex.cur
+            let is_literal: bool = false
+            if is_module_text(literal.kind) {
+                // Not `import('./' + name)`
+                let st = p.lex.save()
+                p.lex.advance()
+                is_literal = (p.lex.cur.kind is .Comma) || (p.lex.cur.kind is .RParen)
+                p.lex.restore(st)
+            }
+            if is_literal {
+                p.record_dynamic_import(literal, false)
+                result = expr_promise(literal)
+                p.bump()
+                // Optional second argument `import(spec, options)`, and trailing commas
+                if p.lex.cur.kind is .Comma { p.bump() }
+                if !(p.lex.cur.kind is .RParen) {
+                    let _ = p.parse_expr(2u64, depth + 1u64)
+                    if p.lex.cur.kind is .Comma { p.bump() }
+                }
+            } else if !(p.lex.cur.kind is .RParen) {
+                let _ = p.parse_expr(0u64, depth + 1u64)
+            }
+            if p.lex.cur.kind is .RParen { p.bump() }
+        } else if p.lex.cur.kind is .Dot {
+            p.bump()
+            if p.lex.is_ident_like() { p.bump() }
+        }
+        return result
+    }
+
+    // Async arrow or async function expression
+    if p.is_contextual("async") {
+        let decl_start: u32 = p.lex.cur.start
+        let st = p.lex.save()
+        p.bump()
+        if decl_start == p.true_branch_start { p.true_branch_start = p.lex.cur.start }
+        if decl_start == p.expr_start { p.expr_start = p.lex.cur.start }
+        if !p.lex.cur.had_newline_before {
+            if p.lex.cur.kind is .KwFunction {
+                let _ = p.parse_function_decl(false, depth + 1u64)
+                return expr_none()
+            }
+            if p.lex.cur.kind is .LParen {
+                if p.try_parse_arrow_fn(depth + 1u64) { return expr_arrow() }
+            }
+            if p.is_ts && (p.lex.cur.kind is .Lt) {
+                if p.try_parse_generic_arrow_fn(depth + 1u64) { return expr_arrow() }
+            }
+            if p.lex.cur.kind is .Ident {
+                let param_tok: Token = p.lex.cur
+                p.bump()
+                if (p.lex.cur.kind is .Arrow) && !p.lex.cur.had_newline_before {
+                    p.parse_single_param_arrow(param_tok, depth + 1u64)
+                    return expr_arrow()
+                }
+            }
+        }
+        p.lex.restore(st)
+    }
+
+    // Identifier or single-param arrow `x => ...`
+    if k is .Ident {
+        let id_tok: Token = p.lex.cur
+        p.bump()
+        if (p.lex.cur.kind is .Arrow) && !p.lex.cur.had_newline_before {
+            p.parse_single_param_arrow(id_tok, depth + 1u64)
+            return expr_arrow()
+        }
+        p.record_ref(id_tok)
+        if (p.lex.cur.kind is .LParen) && slice_eq_str(p.lex.src, id_tok.start, id_tok.end - id_tok.start, "require") {
+            // `require('x')`
+            let st = p.lex.save()
+            if p.require_literal() is .Some(literal) {
+                p.record_loaded_module(literal, false)
+                p.bump()
+                return expr_ident(literal)
+            }
+            p.lex.restore(st)
+        }
+        return expr_ident(id_tok)
+    }
+
+    if k is .StrLit || (k is .NumLit) || (k is .KwTrue) || (k is .KwFalse)
+        || (k is .KwNull) || (k is .KwThis) || (k is .KwSuper) || (k is .RegexLit)
+    {
+        p.bump()
+        return expr_none()
+    }
+
+    if k is .NoSubTemplate || (k is .TemplateHead) {
+        p.parse_template_literal(depth + 1u64)
+        return expr_none()
+    }
+
+    if k is .LParen {
+        // Speculatively check for arrow function `(params)[: Ret] => body`
+        if p.try_parse_arrow_fn(depth + 1u64) {
+            return expr_arrow()
+        }
+        p.bump()
+        let inner: ExprInfo = expr_none()
+        if !(p.lex.cur.kind is .RParen) {
+            inner = p.parse_expr(0u64, depth + 1u64)
+        }
+        if p.lex.cur.kind is .RParen { p.bump() }
+        // `(ns as any).x` still names `ns`, but `(x => y)` does not end the expression
+        if inner.is_arrow { return expr_none() }
+        return inner
+    }
+
+    if k is .LBracket {
+        let array_start: u32 = p.lex.cur.start
+        let is_promise_array: bool = array_start == p.promise_array
+        let elements_from: u64 = p.promise_elements.len()
+        let position: u64 = 0u64
+        let has_spread: bool = false
+        p.bump()
+        while !(p.lex.cur.kind is .RBracket) && !(p.lex.cur.kind is .Eof) {
+            let before: u32 = p.lex.cur.start
+            if p.lex.cur.kind is .Comma {
+                p.bump()
+                position += 1u64
+                continue
+            }
+            if p.lex.cur.kind is .DotDotDot {
+                p.bump()
+                has_spread = true
+            }
+            let element: ExprInfo = p.parse_expr(2u64, depth + 1u64)
+            if is_promise_array && element.is_promise {
+                p.record_module_use(element.ident_start, element.ident_len, element.ident_start)
+                // After a spread the position is unknown
+                if !has_spread {
+                    p.promise_elements.push(PromiseElement {
+                        array_start: array_start,
+                        position: position,
+                        literal_start: element.ident_start,
+                        literal_len: element.ident_len,
+                    })
+                }
+            }
+            position += 1u64
+            if p.lex.cur.kind is .Comma {
+                p.bump()
+            } else if p.lex.cur.start == before {
+                p.bump()
+            }
+        }
+        if p.lex.cur.kind is .RBracket { p.bump() }
+        // `Promise.all([...].reverse())` changes the positions
+        if is_promise_array && !(p.lex.cur.kind is .RParen) && !(p.lex.cur.kind is .Comma) {
+            p.truncate_promise_elements(elements_from)
+        }
+        return expr_none()
+    }
+
+    if k is .LBrace {
+        p.parse_object_literal(depth + 1u64)
+        return expr_none()
+    }
+
+    if k is .KwFunction {
+        let _ = p.parse_function_decl(false, depth + 1u64)
+        return expr_none()
+    }
+
+    if k is .KwClass {
+        let _ = p.parse_class_decl(false, depth + 1u64)
+        return expr_none()
+    }
+
+    // `<` in primary expression position:
+    // - In TS: generic arrow `<T>(x: T) => ...` or angle-bracket cast `<Type>expr` (non-JSX)
+    // - In JSX/TSX: `<Tag ...>` or `<>...</>`
+    if k is .Lt {
+        if p.is_ts && (!p.is_jsx || p.at_jsx_generic_arrow()) {
+            if p.try_parse_generic_arrow_fn(depth + 1u64) {
+                return expr_arrow()
+            }
+        }
+        if p.is_jsx {
+            p.parse_jsx_element(depth + 1u64)
+            return expr_none()
+        }
+        if p.is_ts {
+            // Legacy TS type assertion `<Type>expr`
+            p.bump()
+            p.parse_type(depth + 1u64)
+            let _ = p.split_gt()
+            let _ = p.parse_unary(depth + 1u64)
+            return expr_none()
+        }
+    }
+
+    // Fallback: advance if stuck on unexpected token inside expression
+    if !(k is .Eof) && !(k is .Semi) && !(k is .RParen) && !(k is .RBrace) && !(k is .RBracket) && !(k is .Comma) {
+        p.bump()
+    }
+    expr_none()
+}
+
+priv fn Parser.parse_single_param_arrow(mut p: Parser, param_tok: Token, depth: u64) {
+    let in_true_branch: bool = param_tok.start == p.true_branch_start
+    let prev_sc: u32 = p.push_scope(true)
+    p.record_decl(param_tok, false)
+    p.bump() // consume `=>`
+    p.parse_arrow_body(in_true_branch, depth)
+    p.pop_scope(prev_sc)
+}
+
+priv fn Parser.parse_arrow_body(mut p: Parser, in_true_branch: bool, depth: u64) {
+    if p.lex.cur.kind is .LBrace {
+        p.parse_block_body(depth + 1u64)
+    } else {
+        if in_true_branch { p.true_branch_start = p.lex.cur.start }
+        let _ = p.parse_expr(2u64, depth + 1u64)
+    }
+}
+
+/// Parse `[: Ret] => body` after an arrow function's parameters. Returns `false` when it is not one.
+/// As in TypeScript, `c ? (x) : y => z` has a return type only if another `:` follows the body.
+priv fn Parser.try_parse_arrow_tail(mut p: Parser, in_true_branch: bool, depth: u64) -> bool {
+    let has_ret: bool = p.is_ts && (p.lex.cur.kind is .Colon)
+    if has_ret {
+        p.bump()
+        p.parse_ts_return_type(depth + 1u64)
+    }
+    if !(p.lex.cur.kind is .Arrow) || p.lex.cur.had_newline_before { return false }
+    p.bump()
+    p.parse_arrow_body(in_true_branch, depth)
+    !(has_ret && in_true_branch) || (p.lex.cur.kind is .Colon)
+}
+
+priv fn Parser.try_parse_arrow_fn(mut p: Parser, depth: u64) -> bool {
+    let start_off: u32 = p.lex.cur.start
+    if start_off != p.expr_start { return false }
+    if p.is_known_failure(SPEC_ARROW, start_off, depth) { return false }
+    let in_true_branch: bool = start_off == p.true_branch_start
+    let hits: u64 = p.depth_hits
+    let cp = p.checkpoint()
+    let prev_sc: u32 = p.push_scope(true)
+    if p.try_parse_params_strict(depth + 1u64) && p.try_parse_arrow_tail(in_true_branch, depth) {
+        p.pop_scope(prev_sc)
+        return true
+    }
+    p.rollback(cp)
+    if in_true_branch && p.depth_hits != hits {
+        // The limit cut the parse short, so whether a `:` follows the body is unknown
+        p.skip_deep(SKIP_ITEM)
+        return true
+    }
+    p.record_failure(SPEC_ARROW, start_off, depth, hits)
+    false
+}
+
+priv fn Parser.try_parse_generic_arrow_fn(mut p: Parser, depth: u64) -> bool {
+    let start_off: u32 = p.lex.cur.start
+    if start_off != p.expr_start { return false }
+    if p.is_known_failure(SPEC_GENERIC_ARROW, start_off, depth) { return false }
+    let in_true_branch: bool = start_off == p.true_branch_start
+    let hits: u64 = p.depth_hits
+    let cp = p.checkpoint()
+    let prev_sc: u32 = p.push_scope(true)
+    p.parse_ts_type_params(depth + 1u64)
+    if p.try_parse_params_strict(depth + 1u64) && p.try_parse_arrow_tail(in_true_branch, depth) {
+        p.pop_scope(prev_sc)
+        return true
+    }
+    p.rollback(cp)
+    if in_true_branch && p.depth_hits != hits {
+        // The limit cut the parse short, so whether a `:` follows the body is unknown
+        p.skip_deep(SKIP_ITEM)
+        return true
+    }
+    p.record_failure(SPEC_GENERIC_ARROW, start_off, depth, hits)
+    false
+}
+
+priv fn Parser.parse_template_literal(mut p: Parser, depth: u64) {
+    if p.lex.cur.kind is .NoSubTemplate {
+        p.bump()
+        return
+    }
+    // `TemplateHead`
+    p.bump()
+    while !(p.lex.cur.kind is .Eof) {
+        let _ = p.parse_expr(0u64, depth + 1u64)
+        if p.lex.cur.kind is .RBrace {
+            p.lex.relex_template_continuation()
+            if p.lex.cur.kind is .TemplateTail {
+                p.bump()
+                return
+            }
+            // `TemplateMiddle`: consume and continue next interpolation
+            p.bump()
+        } else {
+            return
+        }
+    }
+}
+
+priv fn Parser.parse_object_literal(mut p: Parser, depth: u64) {
+    if p.too_deep(depth) { p.skip_deep(SKIP_GROUP); return }
+    let is_exports: bool = p.lex.cur.start == p.commonjs_object
+    p.bump() // consume `{`
+    while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
+        let before: u32 = p.lex.cur.start
+        let key_name: Span = p.commonjs_root
+        if p.lex.cur.kind is .DotDotDot {
+            p.bump()
+            let _ = p.parse_expr(2u64, depth + 1u64)
+        } else {
+            let is_method_mod: bool = false
+            if p.is_contextual("async") || p.is_contextual("get") || p.is_contextual("set") {
+                let st = p.lex.save()
+                p.bump()
+                if !(p.lex.cur.kind is .Colon) && !(p.lex.cur.kind is .Comma)
+                    && !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .LParen)
+                    && !(p.lex.cur.kind is .Eq)
+                {
+                    is_method_mod = true
+                } else {
+                    p.lex.restore(st)
+                }
+            }
+            if p.lex.cur.kind is .Star {
+                is_method_mod = true
+                p.bump()
+            }
+
+            let key_ident_tok: Option<Token> = .None
+            if p.lex.cur.kind is .LBracket {
+                p.bump()
+                let _ = p.parse_expr(0u64, depth + 1u64)
+                if p.lex.cur.kind is .RBracket { p.bump() }
+            } else if p.lex.cur.kind is .StrLit || (p.lex.cur.kind is .NumLit) {
+                if p.lex.cur.kind is .StrLit {
+                    key_name = Span { start: p.lex.cur.start + 1u32, end: p.lex.cur.end - 1u32 }
+                }
+                p.bump()
+            } else if p.lex.is_ident_like() {
+                if !is_method_mod && (p.lex.cur.kind is .Ident) {
+                    key_ident_tok = .Some(p.lex.cur)
+                }
+                key_name = Span { start: p.lex.cur.start, end: p.lex.cur.end }
+                p.bump()
+            }
+
+            if p.lex.cur.kind is .Colon {
+                // `key: value` -> key is property name, NOT a variable reference
+                p.bump()
+                let _ = p.parse_expr(2u64, depth + 1u64)
+            } else if p.lex.cur.kind is .LParen || (p.is_ts && (p.lex.cur.kind is .Lt)) {
+                // Object method shorthand `foo<T>(a) { ... }`
+                let prev_sc: u32 = p.push_scope(true)
+                if p.is_ts && (p.lex.cur.kind is .Lt) {
+                    p.parse_ts_type_params(depth + 1u64)
+                }
+                p.parse_params(depth + 1u64)
+                if p.is_ts && (p.lex.cur.kind is .Colon) {
+                    p.bump()
+                    p.parse_ts_return_type(depth + 1u64)
+                }
+                if p.lex.cur.kind is .LBrace {
+                    p.parse_block_body(depth + 1u64)
+                }
+                p.pop_scope(prev_sc)
+            } else {
+                // Shorthand property `{ foo }` or `{ foo = default }` -> `foo` IS a reference!
+                if key_ident_tok is .Some(kt) {
+                    p.record_ref(kt)
+                }
+                if p.lex.cur.kind is .Eq {
+                    p.bump()
+                    let _ = p.parse_expr(2u64, depth + 1u64)
+                }
+            }
+        }
+        if is_exports && p.last_end > before { p.push_named_item(TopItemKind.Decl, before, key_name) }
+        if p.lex.cur.kind is .Comma {
+            p.bump()
+        } else if p.lex.cur.start == before && !(p.lex.cur.kind is .RBrace) {
+            p.bump()
+        }
+    }
+    if p.lex.cur.kind is .RBrace { p.bump() }
+    if is_exports && !(p.lex.cur.kind is .Semi) && !(p.lex.cur.kind is .Eof) && !p.lex.cur.had_newline_before {
+        // `module.exports = { ... }.x`: the properties are not the exports
+        p.assigned.push(p.commonjs_root)
+    }
+}
+
+// =========================================================================
+// JSX / TSX Parsing
+// =========================================================================
+
+priv fn Parser.parse_jsx_element(mut p: Parser, depth: u64) {
+    if p.too_deep(depth) { p.skip_deep(SKIP_JSX); return }
+    p.bump() // consume `<`
+
+    // Fragment `<> ... </>`
+    if p.at_jsx_gt() {
+        p.parse_jsx_children(depth + 1u64)
+        return
+    }
+
+    // Opening tag name: `<Comp>`, `<div>`, `<ui.Button>`, `<svg:path>`
+    if p.lex.is_ident_like() {
+        let first_tok: Token = p.lex.cur
+        let first_byte: u8 = p.lex.src.byte(first_tok.start.to_u64())
+        p.bump()
+        // Allow hyphenated HTML tags like `my-element`
+        let is_hyphenated: bool = false
+        while p.lex.cur.kind is .Minus {
+            is_hyphenated = true
+            p.bump()
+            if p.lex.is_ident_like() { p.bump() }
+        }
+        if p.lex.cur.kind is .Dot {
+            // Member tag `<ui.Button>` -> `ui` is ALWAYS a reference, `ui.Button` is MemberAccess!
+            p.record_ref(first_tok)
+            p.bump()
+            if p.lex.is_ident_like() {
+                p.record_member(first_tok.start, first_tok.end - first_tok.start, p.lex.cur)
+                p.bump()
+            }
+            while p.lex.cur.kind is .Dot {
+                p.bump()
+                if p.lex.is_ident_like() { p.bump() }
+            }
+        } else if p.lex.cur.kind is .Colon {
+            // XML namespace `<ns:tag>`
+            p.bump()
+            if p.lex.is_ident_like() { p.bump() }
+        } else if !is_hyphenated {
+            // Component tag if starts with uppercase, `_`, `$`, or a non-ASCII letter (or `this`)
+            if (first_byte >= 65u8 && first_byte <= 90u8) || first_byte == 95u8 || first_byte == 36u8 || first_byte >= 128u8 {
+                p.record_ref(first_tok)
+            }
+        }
+    }
+
+    // Optional TSX generic type args `<Comp<Props> ... />`
+    if p.is_ts && (p.lex.cur.kind is .Lt) {
+        p.parse_ts_type_args(depth + 1u64)
+    }
+
+    // Attributes
+    while !p.at_jsx_gt() && !(p.lex.cur.kind is .Slash) && !(p.lex.cur.kind is .Eof) {
+        let before: u32 = p.lex.cur.start
+        if p.lex.cur.kind is .LBrace {
+            // Spread `{...props}`
+            p.bump()
+            if p.lex.cur.kind is .DotDotDot { p.bump() }
+            if !(p.lex.cur.kind is .RBrace) {
+                let _ = p.parse_expr(0u64, depth + 1u64)
+            }
+            if p.lex.cur.kind is .RBrace { p.bump() }
+        } else if p.lex.is_ident_like() {
+            p.lex.relex_jsx_name()
+            p.bump()
+            while p.lex.cur.kind is .Minus || (p.lex.cur.kind is .Colon) {
+                p.bump()
+                if p.lex.is_ident_like() {
+                    p.lex.relex_jsx_name()
+                    p.bump()
+                }
+            }
+            if p.lex.cur.kind is .Eq {
+                p.bump()
+                if p.lex.cur.kind is .StrLit {
+                    p.lex.relex_jsx_string()
+                    p.bump()
+                } else if p.lex.cur.kind is .LBrace {
+                    p.bump()
+                    if !(p.lex.cur.kind is .RBrace) {
+                        let _ = p.parse_expr(0u64, depth + 1u64)
+                    }
+                    if p.lex.cur.kind is .RBrace { p.bump() }
+                } else if p.lex.cur.kind is .Lt {
+                    p.parse_jsx_element(depth + 1u64)
+                }
+            }
+        }
+        if p.lex.cur.start == before { p.bump() }
+    }
+
+    // Self-closing `/>`
+    if p.lex.cur.kind is .Slash {
+        p.bump()
+        if p.at_jsx_gt() { p.bump() }
+        return
+    }
+
+    // Opening tag ends with `>`, parse children until matching `</...>`
+    if p.at_jsx_gt() {
+        p.parse_jsx_children(depth + 1u64)
+    }
+}
+
+priv fn Parser.parse_jsx_children(mut p: Parser, depth: u64) {
+    // Current token is `>`; scan raw text starting right after `>`
+    p.last_end = p.lex.cur.end
+    p.lex.scan_jsx_text()
+
+    while !(p.lex.cur.kind is .Eof) {
+        if p.lex.cur.kind is .LBrace {
+            p.bump()
+            if p.lex.cur.kind is .DotDotDot { p.bump() }
+            if !(p.lex.cur.kind is .RBrace) {
+                let _ = p.parse_expr(0u64, depth + 1u64)
+            }
+            if p.lex.cur.kind is .RBrace {
+                p.last_end = p.lex.cur.end
+                p.lex.scan_jsx_text()
+                continue
+            }
+        } else if p.lex.cur.kind is .Lt {
+            let st = p.lex.save()
+            p.bump()
+            if p.lex.cur.kind is .Slash {
+                // Closing tag `</Tag>` or `</>`
+                p.bump()
+                while !p.at_jsx_gt() && !(p.lex.cur.kind is .Eof) {
+                    p.bump()
+                }
+                if p.at_jsx_gt() { p.bump() }
+                return
+            }
+            p.lex.restore(st)
+            p.parse_jsx_element(depth + 1u64)
+            // After nested element's closing `>` (which was bumped), raw JSX text may follow
+            // Rewind lex.pos to last_end so scan_jsx_text reads text between `>` and next `<`/`{`!
+            p.lex.pos = p.last_end.to_u64()
+            p.lex.scan_jsx_text()
+            continue
+        } else {
+            return
+        }
+    }
+}
+
+// =========================================================================
+// TypeScript Type Parsing
+// =========================================================================
+
+priv fn Parser.parse_ts_type_params(mut p: Parser, depth: u64) {
+    if !(p.lex.cur.kind is .Lt) { return }
+    p.bump()
+    while !(p.lex.cur.kind is .Gt) && !(p.lex.cur.kind is .GtGt) && !(p.lex.cur.kind is .GtGtGt)
+        && !(p.lex.cur.kind is .GtEq) && !(p.lex.cur.kind is .Eof)
+    {
+        let before: u32 = p.lex.cur.start
+        // Optional `const` / `in` / `out` variance modifiers
+        while (p.lex.cur.kind is .KwConst) || (p.lex.cur.kind is .KwIn) || p.is_contextual("out") {
+            let st = p.lex.save()
+            p.bump()
+            if !p.lex.is_ident_like() {
+                p.lex.restore(st)
+                break
+            }
+        }
+        if p.lex.is_ident_like() {
+            p.record_decl(p.lex.cur, false)
+            p.bump()
+        }
+        if p.lex.cur.kind is .KwExtends {
+            p.bump()
+            p.parse_type(depth + 1u64)
+        }
+        if p.lex.cur.kind is .Eq {
+            p.bump()
+            p.parse_type(depth + 1u64)
+        }
+        if p.lex.cur.kind is .Comma {
+            p.bump()
+        } else if p.lex.cur.start == before {
+            break
+        }
+    }
+    let _ = p.split_gt()
+}
+
+priv fn Parser.parse_ts_type_args(mut p: Parser, depth: u64) {
+    if !(p.lex.cur.kind is .Lt) { return }
+    p.bump()
+    while !(p.lex.cur.kind is .Gt) && !(p.lex.cur.kind is .GtGt) && !(p.lex.cur.kind is .GtGtGt)
+        && !(p.lex.cur.kind is .GtEq) && !(p.lex.cur.kind is .Eof)
+    {
+        let before: u32 = p.lex.cur.start
+        p.parse_type(depth + 1u64)
+        if p.lex.cur.kind is .Comma {
+            p.bump()
+        } else if p.lex.cur.start == before {
+            break
+        }
+    }
+    let _ = p.split_gt()
+}
+
+priv fn Parser.try_parse_ts_type_args_strict(mut p: Parser, depth: u64) -> bool {
+    if !(p.lex.cur.kind is .Lt) { return false }
+    p.bump()
+    if p.lex.cur.kind is .Gt { return false }
+    while !(p.lex.cur.kind is .Gt) && !(p.lex.cur.kind is .GtGt) && !(p.lex.cur.kind is .GtGtGt)
+        && !(p.lex.cur.kind is .GtEq) && !(p.lex.cur.kind is .Eof)
+    {
+        let before: u32 = p.lex.cur.start
+        if p.lex.cur.kind is .Lt {
+            // Without an arrow, `a << b, c >> (d)` is two shifts
+            if !p.parse_generic_fn_type(depth + 1u64) { return false }
+        } else {
+            p.parse_type(depth + 1u64)
+        }
+        if p.lex.cur.start == before { return false }
+        if p.lex.cur.kind is .Comma {
+            p.bump()
+        } else {
+            break
+        }
+    }
+    // `>=` or `>>` here is an operator, not the end of the type arguments
+    if !(p.lex.cur.kind is .Gt) { return false }
+    p.split_gt()
+}
+
+priv fn Parser.parse_ts_return_type(mut p: Parser, depth: u64) {
+    if p.is_contextual("asserts") {
+        let st = p.lex.save()
+        p.bump()
+        if (p.lex.cur.kind is .KwThis || p.lex.is_ident_like()) && !p.lex.cur.had_newline_before {
+            p.bump()
+            if p.is_contextual("is") {
+                p.bump()
+                p.parse_type(depth + 1u64)
+            }
+            return
+        }
+        p.lex.restore(st)
+    }
+    // Check type predicate `param is Type` or `this is Type`
+    if p.lex.cur.kind is .KwThis || (p.lex.cur.kind is .Ident) {
+        let st = p.lex.save()
+        p.bump()
+        if p.is_contextual("is") && !p.lex.cur.had_newline_before {
+            p.bump()
+            p.parse_type(depth + 1u64)
+            return
+        }
+        p.lex.restore(st)
+    }
+    p.parse_type(depth + 1u64)
+}
+
+/// Parse a generic function type `<T>(...) => R`. Returns `false` when it has no `=>`.
+priv fn Parser.parse_generic_fn_type(mut p: Parser, depth: u64) -> bool {
+    let has_arrow: bool = false
+    let prev_sc: u32 = p.push_scope(false)
+    p.parse_ts_type_params(depth + 1u64)
+    if p.lex.cur.kind is .LParen {
+        p.parse_params(depth + 1u64)
+        if p.lex.cur.kind is .Arrow {
+            has_arrow = true
+            p.bump()
+            p.parse_ts_return_type(depth + 1u64)
+        }
+    }
+    p.pop_scope(prev_sc)
+    has_arrow
+}
+
+priv fn Parser.parse_type(mut p: Parser, depth: u64) {
+    if p.too_deep(depth) { p.skip_deep(SKIP_TYPE); return }
+    // Leading `|` or `&`
+    if p.lex.cur.kind is .Pipe || (p.lex.cur.kind is .Amp) { p.bump() }
+
+    // Function type `<T>(...) => R` or `abstract new (...) => R` or `new (...) => R`
+    if p.lex.cur.kind is .Lt {
+        let _ = p.parse_generic_fn_type(depth)
+        return
+    }
+    if p.is_contextual("abstract") {
+        let st = p.lex.save()
+        p.lex.advance()
+        if !(p.lex.cur.kind is .KwNew) { p.lex.restore(st) }
+    }
+    if p.lex.cur.kind is .KwNew {
+        p.bump()
+        let prev_sc: u32 = p.push_scope(false)
+        if p.lex.cur.kind is .Lt { p.parse_ts_type_params(depth + 1u64) }
+        p.parse_params(depth + 1u64)
+        if p.lex.cur.kind is .Arrow {
+            p.bump()
+            p.parse_ts_return_type(depth + 1u64)
+        }
+        p.pop_scope(prev_sc)
+        return
+    }
+
+    p.parse_type_primary(depth + 1u64)
+
+    // Postfix array `T[]` and indexed access `T[K]`
+    while p.lex.cur.kind is .LBracket {
+        p.bump()
+        if !(p.lex.cur.kind is .RBracket) {
+            p.parse_type(depth + 1u64)
+        }
+        if p.lex.cur.kind is .RBracket { p.bump() }
+    }
+
+    // Union `|` / Intersection `&`
+    while p.lex.cur.kind is .Pipe || (p.lex.cur.kind is .Amp) {
+        p.bump()
+        p.parse_type_primary(depth + 1u64)
+        while p.lex.cur.kind is .LBracket {
+            p.bump()
+            if !(p.lex.cur.kind is .RBracket) {
+                p.parse_type(depth + 1u64)
+            }
+            if p.lex.cur.kind is .RBracket { p.bump() }
+        }
+    }
+
+    // Conditional type `A extends B ? C : D`
+    if p.lex.cur.kind is .KwExtends && !p.lex.cur.had_newline_before {
+        p.bump()
+        p.parse_type(depth + 1u64)
+        if p.lex.cur.kind is .Question {
+            p.bump()
+            p.parse_type(depth + 1u64)
+            if p.lex.cur.kind is .Colon {
+                p.bump()
+                p.parse_type(depth + 1u64)
+            }
+        }
+    }
+}
+
+priv fn Parser.parse_type_primary(mut p: Parser, depth: u64) {
+    if p.too_deep(depth + TYPE_HEADROOM) { p.skip_deep(SKIP_TYPE); return }
+    let k: TokenKind = p.lex.cur.kind
+
+    // `typeof x` / `typeof ns.prop` / `typeof import('mod')`
+    if k is .KwTypeof {
+        p.bump()
+        if p.lex.cur.kind is .KwImport {
+            p.parse_ts_import_type(depth + 1u64)
+            return
+        }
+        p.parse_ts_type_name(depth + 1u64)
+        if p.lex.cur.kind is .Lt { p.parse_ts_type_args(depth + 1u64) }
+        return
+    }
+
+    // `import('mod').Foo<Bar>`
+    if k is .KwImport {
+        p.parse_ts_import_type(depth + 1u64)
+        return
+    }
+
+    // `keyof T`, `readonly T`, `unique symbol`, `infer U [extends C]`
+    if p.is_contextual("keyof") || p.is_contextual("readonly") || p.is_contextual("unique") {
+        let st = p.lex.save()
+        p.bump()
+        if !(p.lex.cur.kind is .Semi) && !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .RParen)
+            && !(p.lex.cur.kind is .Comma) && !(p.lex.cur.kind is .Gt) && !(p.lex.cur.kind is .Pipe)
+            && !(p.lex.cur.kind is .Amp)
+        {
+            p.parse_type_primary(depth + 1u64)
+            return
+        }
+        p.lex.restore(st)
+    }
+    if p.is_contextual("infer") {
+        let infer_tok: Token = p.lex.cur
+        p.bump()
+        if p.lex.is_ident_like() {
+            p.record_decl(p.lex.cur, false)
+            p.bump()
+        } else {
+            // A type named `infer`
+            p.record_ref(infer_tok)
+        }
+        if p.lex.cur.kind is .KwExtends {
+            let ext_start: u32 = p.lex.cur.start
+            if p.is_known_failure(SPEC_INFER_CONSTRAINT, ext_start, depth) { return }
+            let hits: u64 = p.depth_hits
+            let cp = p.checkpoint()
+            p.bump()
+            p.parse_type_primary(depth + 1u64)
+            if p.lex.cur.kind is .Question {
+                // Actually outer conditional type, keep outer handling
+                p.rollback(cp)
+                p.record_failure(SPEC_INFER_CONSTRAINT, ext_start, depth, hits)
+            }
+        }
+        return
+    }
+
+    // Parenthesized type `(T)` OR function type `(a: A) => B`
+    if k is .LParen {
+        let paren_start: u32 = p.lex.cur.start
+        if !p.is_known_failure(SPEC_FN_TYPE, paren_start, depth) {
+            let hits: u64 = p.depth_hits
+            let cp = p.checkpoint()
+            let prev_sc: u32 = p.push_scope(false)
+            if p.try_parse_params_strict(depth + 1u64) && (p.lex.cur.kind is .Arrow) {
+                p.bump()
+                p.parse_ts_return_type(depth + 1u64)
+                p.pop_scope(prev_sc)
+                return
+            }
+            p.rollback(cp)
+            p.record_failure(SPEC_FN_TYPE, paren_start, depth, hits)
+        }
+        p.bump()
+        if !(p.lex.cur.kind is .RParen) {
+            p.parse_type(depth + 1u64)
+        }
+        if p.lex.cur.kind is .RParen { p.bump() }
+        return
+    }
+
+    // Object / Mapped type `{ ... }`
+    if k is .LBrace {
+        p.parse_ts_type_literal(depth + 1u64)
+        return
+    }
+
+    // Tuple type `[A, b?: B, ...C[]]`
+    if k is .LBracket {
+        p.bump()
+        while !(p.lex.cur.kind is .RBracket) && !(p.lex.cur.kind is .Eof) {
+            let before: u32 = p.lex.cur.start
+            if p.lex.cur.kind is .DotDotDot { p.bump() }
+            // Labeled tuple element `name?: Type`
+            if p.lex.is_ident_like() {
+                let st = p.lex.save()
+                p.bump()
+                if p.lex.cur.kind is .Question { p.bump() }
+                if p.lex.cur.kind is .Colon {
+                    p.bump()
+                    p.parse_type(depth + 1u64)
+                } else {
+                    p.lex.restore(st)
+                    p.parse_type(depth + 1u64)
+                    if p.lex.cur.kind is .Question { p.bump() }
+                }
+            } else {
+                p.parse_type(depth + 1u64)
+                if p.lex.cur.kind is .Question { p.bump() }
+            }
+            if p.lex.cur.kind is .Comma {
+                p.bump()
+            } else if p.lex.cur.start == before {
+                p.bump()
+            }
+        }
+        if p.lex.cur.kind is .RBracket { p.bump() }
+        return
+    }
+
+    // Template literal type `` `prefix-${T}` ``
+    if k is .NoSubTemplate {
+        p.bump()
+        return
+    }
+    if k is .TemplateHead {
+        p.bump()
+        while !(p.lex.cur.kind is .Eof) {
+            p.parse_type(depth + 1u64)
+            if p.lex.cur.kind is .RBrace {
+                p.lex.relex_template_continuation()
+                if p.lex.cur.kind is .TemplateTail {
+                    p.bump()
+                    return
+                }
+                p.bump()
+            } else {
+                return
+            }
+        }
+        return
+    }
+
+    // Literal types (`'a'`, `42`, `-1`, `true`, `false`, `null`, `void`, `this`)
+    if k is .StrLit || (k is .NumLit) || (k is .KwTrue) || (k is .KwFalse)
+        || (k is .KwNull) || (k is .KwVoid) || (k is .KwThis)
+    {
+        p.bump()
+        return
+    }
+    if k is .Minus || (k is .Plus) {
+        p.bump()
+        if p.lex.cur.kind is .NumLit { p.bump() }
+        return
+    }
+
+    // Named type reference `Foo` or qualified `NS.Foo<Bar>`
+    if p.lex.is_ident_like() {
+        // These take no type arguments: `x as number << 2` is a shift
+        let is_primitive: bool = p.is_contextual("number") || p.is_contextual("bigint") || p.is_contextual("any")
+            || p.is_contextual("never") || p.is_contextual("unknown") || p.is_contextual("string")
+            || p.is_contextual("boolean") || p.is_contextual("symbol") || p.is_contextual("object")
+            || p.is_contextual("undefined")
+        p.parse_ts_type_name(depth + 1u64)
+        if !is_primitive && p.at_type_args() {
+            p.parse_ts_type_args(depth + 1u64)
+        }
+    }
+}
+
+priv fn Parser.parse_ts_type_name(mut p: Parser, _depth: u64) {
+    if !p.lex.is_ident_like() { return }
+    let first_tok: Token = p.lex.cur
+    if first_tok.kind is .Ident {
+        p.record_ref(first_tok)
+    }
+    p.bump()
+    let is_first_dot: bool = true
+    while p.lex.cur.kind is .Dot {
+        p.bump()
+        if p.lex.is_ident_like() {
+            if is_first_dot && (first_tok.kind is .Ident) {
+                p.record_member(first_tok.start, first_tok.end - first_tok.start, p.lex.cur)
+            }
+            p.bump()
+        }
+        is_first_dot = false
+    }
+}
+
+priv fn Parser.parse_ts_import_type(mut p: Parser, depth: u64) {
+    p.bump() // consume `import`
+    if p.lex.cur.kind is .LParen {
+        p.bump()
+        let literal: Token = p.lex.cur
+        if literal.kind is .StrLit { p.bump() }
+        if p.lex.cur.kind is .Comma {
+            p.bump()
+            let _ = p.parse_expr(0u64, depth + 1u64)
+        }
+        if p.lex.cur.kind is .RParen { p.bump() }
+        if literal.kind is .StrLit {
+            p.record_loaded_module(literal, true)
+            if p.lex.cur.kind is .Dot {
+                p.bump()
+                if p.lex.is_ident_like() {
+                    p.record_member(literal.start, literal.end - literal.start, p.lex.cur)
+                    p.bump()
+                }
+            }
+        }
+    }
+    while p.lex.cur.kind is .Dot {
+        p.bump()
+        if p.lex.is_ident_like() { p.bump() }
+    }
+    if p.at_type_args() { p.parse_ts_type_args(depth + 1u64) }
+}
+
+priv fn Parser.parse_ts_type_literal(mut p: Parser, depth: u64) {
+    if p.too_deep(depth) { p.skip_deep(SKIP_GROUP); return }
+    p.bump() // consume `{`
+    while !(p.lex.cur.kind is .RBrace) && !(p.lex.cur.kind is .Eof) {
+        let before: u32 = p.lex.cur.start
+        if p.lex.cur.kind is .Semi || (p.lex.cur.kind is .Comma) {
+            p.bump()
+            continue
+        }
+        // Optional `readonly` / `+readonly` / `-readonly`
+        if p.lex.cur.kind is .Plus || (p.lex.cur.kind is .Minus) { p.bump() }
+        if p.is_contextual("readonly") {
+            let st = p.lex.save()
+            p.bump()
+            if p.lex.cur.kind is .Colon || (p.lex.cur.kind is .Question) || (p.lex.cur.kind is .LParen) {
+                p.lex.restore(st)
+            }
+        }
+        if p.lex.cur.kind is .KwNew { p.bump() }
+
+        // Index signature or mapped type `[K in keyof T as U]?: V` or `[k: string]: V`
+        if p.lex.cur.kind is .LBracket {
+            let prev_sc: u32 = p.push_scope(false)
+            p.bump()
+            if p.at_type_key_binding() {
+                p.record_decl(p.lex.cur, false)
+                p.bump()
+                if p.lex.cur.kind is .KwIn {
+                    p.bump()
+                    p.parse_type(depth + 1u64)
+                    if p.is_contextual("as") {
+                        p.bump()
+                        p.parse_type(depth + 1u64)
+                    }
+                } else if p.lex.cur.kind is .Colon {
+                    p.bump()
+                    p.parse_type(depth + 1u64)
+                }
+            } else {
+                let _ = p.parse_expr(0u64, depth + 1u64)
+            }
+            if p.lex.cur.kind is .RBracket { p.bump() }
+            if p.lex.cur.kind is .Plus || (p.lex.cur.kind is .Minus) { p.bump() }
+            if p.lex.cur.kind is .Question { p.bump() }
+            if p.lex.cur.kind is .Colon {
+                p.bump()
+                p.parse_type(depth + 1u64)
+            }
+            p.pop_scope(prev_sc)
+        } else if p.lex.cur.kind is .LParen || (p.lex.cur.kind is .Lt) {
+            // Call signature `<T>(a: A): B`
+            let prev_sc: u32 = p.push_scope(false)
+            if p.lex.cur.kind is .Lt { p.parse_ts_type_params(depth + 1u64) }
+            p.parse_params(depth + 1u64)
+            if p.lex.cur.kind is .Colon {
+                p.bump()
+                p.parse_ts_return_type(depth + 1u64)
+            }
+            p.pop_scope(prev_sc)
+        } else {
+            // Property or method signature
+            if p.is_contextual("get") || p.is_contextual("set") {
+                let st = p.lex.save()
+                p.bump()
+                if !(p.lex.is_ident_like() || (p.lex.cur.kind is .StrLit) || (p.lex.cur.kind is .LBracket)) {
+                    p.lex.restore(st)
+                }
+            }
+            if p.lex.is_ident_like() || (p.lex.cur.kind is .StrLit) || (p.lex.cur.kind is .NumLit) {
+                p.bump()
+            }
+            if p.lex.cur.kind is .Question { p.bump() }
+            if p.lex.cur.kind is .Lt || (p.lex.cur.kind is .LParen) {
+                let prev_sc: u32 = p.push_scope(false)
+                if p.lex.cur.kind is .Lt { p.parse_ts_type_params(depth + 1u64) }
+                p.parse_params(depth + 1u64)
+                if p.lex.cur.kind is .Colon {
+                    p.bump()
+                    p.parse_ts_return_type(depth + 1u64)
+                }
+                p.pop_scope(prev_sc)
+            } else if p.lex.cur.kind is .Colon {
+                p.bump()
+                p.parse_type(depth + 1u64)
+            }
+        }
+        if p.lex.cur.kind is .Semi || (p.lex.cur.kind is .Comma) {
+            p.bump()
+        } else if p.lex.cur.start == before && !(p.lex.cur.kind is .RBrace) {
+            p.bump()
+        }
+    }
+    if p.lex.cur.kind is .RBrace { p.bump() }
+}

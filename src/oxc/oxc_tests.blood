@@ -1,0 +1,982 @@
+namespace domino.oxc
+
+test "parses static and dynamic imports" {
+    let src: str = """
+import Default, { a, b as c, type T } from './foo';
+import * as ns from '@scope/pkg';
+import './side-effect';
+const lazy = () => import('./lazy-mod');
+const dyn = import(variable);
+"""
+    let parsed = parse_file("test.ts", src)
+    assert parsed.imports.len() == 6u64
+    assert parsed.imports[0u64].imported_name == "default"
+    assert parsed.imports[0u64].local_name == "Default"
+    assert parsed.imports[1u64].imported_name == "a"
+    assert parsed.imports[2u64].imported_name == "b"
+    assert parsed.imports[2u64].local_name == "c"
+    assert parsed.imports[3u64].is_type_only
+    assert parsed.imports[4u64].imported_name == "*"
+    assert parsed.imports[4u64].local_name == "ns"
+    assert parsed.imports[5u64].is_dynamic
+    assert parsed.imports[5u64].from_module == "./lazy-mod"
+    // Only the 2 binding static imports are structured (side-effect and dynamic excluded)
+    assert parsed.structured_specifier_offsets.len() == 2u64
+}
+
+test "finds top-level symbols with BOM, CRLF, decorators, and re-exports" {
+    let src: str = "\u{feff}@Decorator()\r\nexport class MyClass {\r\n  x = 1;\r\n}\r\nconst a = 1, b = 2;\r\nexport { Alpha, Beta as Gamma } from './m';\r\nexport default function mainFn() {}\r\n"
+    let parsed = parse_file("test.ts", src)
+    let lines = domino.LineIndex.new(parsed.source)
+
+    assert parsed.find_top_level_symbols(lines, 1u64, 0u64) == ["MyClass"]
+    assert parsed.find_top_level_symbols(lines, 3u64, 2u64) == ["MyClass"]
+    assert parsed.find_top_level_symbols(lines, 5u64, 0u64) == ["a"]
+    assert parsed.find_top_level_symbols(lines, 5u64, 14u64) == ["b"]
+    assert parsed.find_top_level_symbols(lines, 6u64, 10u64) == ["Alpha"]
+    assert parsed.find_symbols_on_line(6u64, true) == ["Alpha", "Gamma"]
+    assert parsed.find_symbols_on_line(6u64, false).is_empty()
+    assert parsed.find_top_level_symbols(lines, 7u64, 0u64) == ["default", "mainFn"]
+}
+
+test "local references respect scoping, shadowing, shorthand, JSX, and types" {
+    let src: str = """
+import { Widget, helper } from './lib';
+import * as ui from '@acme/ui';
+
+function f(value: number) { return value; }
+const value = 1;
+export const g = () => ({ value, x: helper(1) });
+export const Comp = () => <Widget title={ui.Title} />;
+export type MyProps = ui.ButtonProps;
+"""
+    let parsed = parse_file("test.tsx", src)
+    let lines = domino.LineIndex.new(parsed.source)
+
+    // `value` referenced on line 4 (param) and line 6 (top-level shorthand)
+    let val_offs = parsed.find_local_ref_offsets("value")
+    assert val_offs.len() == 2u64
+    let (l1, _) = lines.offset_to_line_col(parsed.source, val_offs[0u64].to_u64())
+    let (l2, _) = lines.offset_to_line_col(parsed.source, val_offs[1u64].to_u64())
+    assert l1 == 4u64 && l2 == 6u64
+
+    // `Widget` referenced in JSX `<Widget />`
+    assert parsed.find_local_ref_offsets("Widget").len() == 1u64
+
+    // Namespace member accesses in both value and type positions
+    assert parsed.find_namespace_use_offsets("ui", "Title").len() == 1u64
+    assert parsed.find_namespace_use_offsets("ui", "ButtonProps").len() == 1u64
+    assert parsed.find_namespace_use_offsets("ui", "Missing").len() == 0u64
+}
+
+test "handles regex literals, template strings, and TS generics cleanly" {
+    let src: str = """
+import { fmt } from './fmt';
+const re = /[a-z/]\\/foo/gi;
+const tpl = `hello $${fmt(1 / 2)} world`;
+export const mapFn = <T extends Record<string, number>>(items: Array<T>): T[] => items;
+"""
+    let parsed = parse_file("test.ts", src)
+    assert parsed.find_local_ref_offsets("fmt").len() == 1u64
+    let lines = domino.LineIndex.new(parsed.source)
+    assert parsed.find_top_level_symbols(lines, 4u64, 0u64) == ["mapFn"]
+}
+
+test "union of parenthesized function type keeps class body intact" {
+    let src: str = """
+import { tracedHelper } from './tracing';
+export class IsolatedPlugin {
+  callTraced<T>(
+    store:
+      | ((result: T, extra: string) => Promise<boolean>)
+      | null
+  ): Promise<T> {
+    return Promise.resolve({} as T);
+  }
+  run() {
+    return tracedHelper();
+  }
+}
+"""
+    let parsed = parse_file("isolated.ts", src)
+    let offs = parsed.find_local_ref_offsets("tracedHelper")
+    assert offs.len() == 1u64
+    let lines = domino.LineIndex.new(parsed.source)
+    let (ln, col) = lines.offset_to_line_col(parsed.source, offs[0u64].to_u64())
+    assert parsed.find_top_level_symbols(lines, ln, col) == ["IsolatedPlugin"]
+}
+
+test "code belongs to its top-level declaration, header included" {
+    let src: str = """
+type Opts<T> = {
+  metric: T;
+};
+function helper() {
+  const inner = {
+    a: 1,
+  };
+  return inner;
+}
+describe('suite', () => {
+  const result = compute({
+    value: 42,
+  });
+});
+"""
+    let parsed = parse_file("parity.ts", src)
+    let lines = domino.LineIndex.new(parsed.source)
+
+    assert parsed.find_top_level_symbols(lines, 1u64, 0u64) == ["Opts"]
+    assert parsed.find_top_level_symbols(lines, 2u64, 0u64) == ["Opts"]
+    assert parsed.find_top_level_symbols(lines, 4u64, 0u64) == ["helper"]
+    assert parsed.find_top_level_symbols(lines, 6u64, 0u64) == ["helper"]
+    // `result` is local to the callback: the statement declares nothing
+    assert parsed.find_top_level_symbols(lines, 11u64, 0u64) == []
+    assert parsed.find_top_level_symbols(lines, 12u64, 0u64) == []
+}
+
+test "parenthesized object literal with nested destructured arrow does not desync" {
+    let src: str = """
+import { targetFn } from './dep';
+export const Comp = (groups: any[]) => {
+  const mapped = groups.map(g => ({
+    ...g,
+    items: g.items.filter(({ id }) => id > 0),
+    cols: g.cols.map(({ name, type }) => ({ name, type })),
+  }));
+  return targetFn(mapped);
+};
+"""
+    let parsed = parse_file("comp.tsx", src)
+    let offs = parsed.find_local_ref_offsets("targetFn")
+    assert offs.len() == 1u64
+    let lines = domino.LineIndex.new(parsed.source)
+    let (ln, col) = lines.offset_to_line_col(parsed.source, offs[0u64].to_u64())
+    assert parsed.find_top_level_symbols(lines, ln, col) == ["Comp"]
+}
+
+test "windows path normalization and prefix stripping" {
+    assert domino.to_slash("\\\\?\\C:\\Users\\runner\\repo\\apps\\web") == "C:/Users/runner/repo/apps/web"
+    assert domino.path_parent("C:\\Users\\runner\\repo\\apps\\web\\project.json") == .Some("C:/Users/runner/repo/apps/web")
+    assert domino.path_parent("C:/") == .None
+    assert domino.path_parent("C:/foo") == .Some("C:/")
+    assert domino.path_join("C:\\Users\\runner\\repo", "apps\\web") == "C:/Users/runner/repo/apps/web"
+    assert domino.strip_prefix_path("C:\\Users\\runner\\repo\\apps\\web\\src\\index.ts", "C:/Users/runner/repo") == .Some("apps/web/src/index.ts")
+    assert domino.path_starts_with("C:\\Users\\runner\\repo\\apps\\web", "C:/Users/runner/repo")
+}
+
+test "multiline generic function and interface closing '>' attribute enclosing symbol" {
+    let src: str = """
+function transformEntry<
+  T extends { readonly url?: string; readonly body?: unknown; readonly headers?: unknown },
+>(entry: T): T {
+  return { ...entry };
+}
+
+interface PageProperties<
+  TParams,
+  TData,
+  TProviders extends ProviderDef | undefined = ProviderDef | undefined,
+  TSchema extends Schema | undefined = undefined,
+  TInferred extends NoInfer<ExtractPath<TData>> = NoInfer<
+    ExtractPath<TData>
+  >,
+> extends Omit<
+      BasePage<TParams, TData, TProviders, TSchema>,
+      'auth' | 'fetch' | 'render' | 'update'
+    >,
+    Partial<
+      Pick<BasePage<TParams, TData, TProviders, TSchema>, 'providers'>
+    > {
+  readonly auth?: AuthFn<TParams, TData>;
+}
+"""
+    let parsed = parse_file("generics.ts", src)
+    let lines = domino.LineIndex.new(parsed.source)
+
+    // Line 3: `>(entry: T): T {`
+    assert parsed.find_top_level_symbols(lines, 3u64, 0u64) == ["transformEntry"]
+    // Line 15: `> extends Omit<`
+    assert parsed.find_top_level_symbols(lines, 15u64, 0u64) == ["PageProperties"]
+    // Line 18: `    >,`
+    assert parsed.find_top_level_symbols(lines, 18u64, 0u64) == ["PageProperties"]
+    // Line 21: `    > {`
+    assert parsed.find_top_level_symbols(lines, 21u64, 0u64) == ["PageProperties"]
+}
+
+test "deeply nested adversarial input is bounded by MAX_PARSE_DEPTH" {
+    let opens: str = ""
+    let closes: str = ""
+    let i: u64 = 0u64
+    while i < 400u64 {
+        opens = "${opens}("
+        closes = "${closes})"
+        i += 1u64
+    }
+    let src: str = "export const deep = ${opens}1${closes};\nexport const after = 2;\n"
+    let parsed = parse_file("deep.ts", src)
+    assert parsed.exports.len() >= 1u64
+}
+
+priv fn nest(head: str, core: str, tail: str, levels: u64) -> str {
+    let out: str = core.clone()
+    let i: u64 = 0u64
+    while i < levels {
+        out = "${head}${out}${tail}"
+        i += 1u64
+    }
+    out
+}
+
+test "JSX attribute strings span lines and take backslashes literally" {
+    let src: str = "import { helper, Widget } from './lib';\nexport const A = () => <Widget title=\"first\nsecond\" path='C:\\' on={helper} />;\nexport const B = () => helper();\n"
+    let parsed = parse_file("attrs.tsx", src)
+    assert parsed.exports.len() == 2u64
+    assert parsed.find_local_ref_offsets("Widget").len() == 1u64
+    assert parsed.find_local_ref_offsets("helper").len() == 2u64
+}
+
+test "JSX tags closed by '>' directly before '=' or '>' keep their children" {
+    let src: str = """
+import { Widget } from './lib';
+export const A = () => <p>= <Widget /></p>;
+export const B = () => <p><b>a</b>= <Widget /></p>;
+export const C = () => <>= <i />>= <Widget /></>;
+"""
+    let parsed = parse_file("gt.tsx", src)
+    assert parsed.exports.len() == 3u64
+    assert parsed.find_local_ref_offsets("Widget").len() == 3u64
+}
+
+test "computed type members reference their key, mapped and index keys declare it" {
+    let src: str = """
+import { Events, BRAND } from './keys';
+export interface Handlers {
+  [Events.Login]: string;
+  [BRAND]?: true;
+}
+export type Mapped<T> = { [BRAND in keyof T]: T[BRAND] };
+export type Index = { [BRAND: string]: number };
+export type Copy<T> = { [Key in keyof T]: T[Key] };
+"""
+    let parsed = parse_file("keys.ts", src)
+    assert parsed.exports.len() == 4u64
+    assert parsed.find_local_ref_offsets("Events").len() == 1u64
+    assert parsed.find_namespace_use_offsets("Events", "Login").len() == 1u64
+    // `[BRAND]?` and `T[BRAND]`: uses under a shadowing declaration count, the declaring keys do not.
+    assert parsed.find_local_ref_offsets("BRAND").len() == 2u64
+    assert parsed.find_local_ref_offsets("Key").len() == 1u64
+}
+
+test "abstract constructor types keep the enclosing declaration intact" {
+    let src: str = """
+import { Base } from './base';
+export function mixin<T extends abstract new (...args: any[]) => Base>(ctor: T) {
+  return Base;
+}
+export type Ctor = abstract new () => Base;
+"""
+    let parsed = parse_file("mixin.ts", src)
+    let offs = parsed.find_local_ref_offsets("Base")
+    assert offs.len() == 3u64
+    let (ln, col) = parsed.lines.offset_to_line_col(parsed.source, offs[1u64].to_u64())
+    assert ln == 3u64
+    assert parsed.find_top_level_symbols(parsed.lines, ln, col) == ["mixin"]
+    assert parsed.exports.len() == 2u64
+}
+
+test "Unicode whitespace separates tokens and U+2028 or U+2029 ends a line" {
+    let src: str = "import {\u{a0}helper\u{a0}} from './lib';\u{2028}export const a =\u{3000}helper();\u{2029}// note\u{2028}export const b =\u{feff}helper();\n"
+    let parsed = parse_file("spaces.ts", src)
+    assert parsed.imports.len() == 1u64
+    assert parsed.imports[0u64].imported_name == "helper"
+    assert parsed.exports.len() == 2u64
+    assert parsed.find_local_ref_offsets("helper").len() == 2u64
+}
+
+test "conditional branches tell a parenthesized value from an arrow return type" {
+    let src: str = """
+import { helper } from './lib';
+export const a = (c: boolean) => c ? ({ helper }) : x => x;
+export const b = (c: boolean) => c ? (x): number => helper(x) : null;
+export const d = (c: boolean) => c ? async (x): Promise<number> => helper(x) : null;
+export const e = helper;
+"""
+    let parsed = parse_file("cond.ts", src)
+    assert parsed.exports.len() == 4u64
+    assert parsed.find_local_ref_offsets("helper").len() == 4u64
+}
+
+test "using declarations bind their name in blocks, for heads, and at top level" {
+    let src: str = """
+import { open } from './lib';
+export async function run() {
+  using a = open('a');
+  await using b = open('b');
+  for (using c of open('c')) { a.use(c); }
+  return b;
+}
+using top = open('top');
+const using = 1;
+export const plain = using;
+"""
+    let parsed = parse_file("using.ts", src)
+    assert parsed.find_local_ref_offsets("open").len() == 4u64
+    assert parsed.find_local_ref_offsets("using").len() == 1u64
+    assert parsed.find_top_level_symbols(parsed.lines, 3u64, 2u64) == ["run"]
+    assert parsed.find_top_level_symbols(parsed.lines, 8u64, 0u64) == ["top"]
+    assert parsed.exports.len() == 2u64
+}
+
+test "module specifier escapes are decoded" {
+    let src: str = "import { a } from './\\u{6c}ib';\nimport { b } from './\\x6c\\u0069b';\nimport { c } from './li\\\nb';\nimport { d } from './\\uD83D\\uDE00';\n"
+    let parsed = parse_file("escapes.ts", src)
+    assert parsed.imports.len() == 4u64
+    assert parsed.imports[0u64].from_module == "./lib"
+    assert parsed.imports[1u64].from_module == "./lib"
+    assert parsed.imports[2u64].from_module == "./lib"
+    assert parsed.imports[3u64].from_module == "./\u{1f600}"
+}
+
+test "malformed escapes in a specifier are kept without their backslash" {
+    let src: str = "import { a } from './\\u{6c\\u{li';\nimport { b } from './\\u{0000000006c}';\nimport { c } from './\\u{zz}';\n"
+    let parsed = parse_file("malformed.ts", src)
+    assert parsed.imports.len() == 3u64
+    assert parsed.imports[0u64].from_module == "./u{6cu{li"
+    assert parsed.imports[1u64].from_module == "./u{0000000006c}"
+    assert parsed.imports[2u64].from_module == "./u{zz}"
+}
+
+test "a newline after a block comment does not count as inside it" {
+    let src: str = "export type /* c */ Options = X;\nexport const after = 1;\nconst padding = 'long enough for SIMD';\n"
+    let parsed = parse_file("comment.ts", src)
+    assert parsed.exports.len() == 2u64
+    assert parsed.exports[0u64].exported_name == "Options"
+}
+
+test "nested speculation stays linear in JSX attributes, type arguments, and infer constraints" {
+    let jsx: str = nest("<A x={[", "<B />", "]} />", 28u64)
+    let jsx_parsed = parse_file("nested.tsx", "import { A, B, helper } from './lib';\nexport const tree = () => ${jsx};\nexport const after = helper;\n")
+    assert jsx_parsed.find_local_ref_offsets("A").len() == 28u64
+    assert jsx_parsed.find_local_ref_offsets("B").len() == 1u64
+    assert jsx_parsed.find_local_ref_offsets("helper").len() == 1u64
+
+    let less: str = nest("a < {[", "1", "]: 1} > 0", 20u64)
+    let less_parsed = parse_file("nested.ts", "import { a, helper } from './lib';\nexport const n = ${less};\nexport const after = helper;\n")
+    assert less_parsed.find_local_ref_offsets("a").len() == 20u64
+    assert less_parsed.find_local_ref_offsets("helper").len() == 1u64
+
+    let infer: str = nest("X extends infer U extends (", "X", ") ? 1 : 2", 20u64)
+    let infer_parsed = parse_file("infer.ts", "import { X, helper } from './lib';\nexport type N = ${infer};\nexport const after = helper;\n")
+    assert infer_parsed.find_local_ref_offsets("X").len() == 21u64
+    assert infer_parsed.find_local_ref_offsets("helper").len() == 1u64
+}
+
+test "long else-if and conditional chains do not count as nesting" {
+    let ifs: str = nest("if (a) {} else ", "{ return helper(a); }", "", 300u64)
+    let conds: str = nest("a ? 1 : ", "helper", "", 300u64)
+    let parsed = parse_file("chains.ts", "import { helper } from './lib';\nexport function f(a: number) { ${ifs} }\nexport const t = (a: number) => ${conds};\n")
+    assert parsed.exports.len() == 2u64
+    assert parsed.find_local_ref_offsets("helper").len() == 2u64
+}
+
+test "failed arrows below the depth limit terminate quickly" {
+    let deep: str = nest("(a = ", "1", ")", 100u64)
+    let parsed = parse_file("deep-arrow.ts", "export const deep = ${deep};\n")
+    assert parsed.exports.len() == 1u64
+}
+
+test "<< after a primitive type assertion is a shift" {
+    let kinds: [str; 4] = ["never", "unknown", "string", "bigint"]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let kind: str = kinds[i]
+        let parsed = parse_file("assert.ts", "import { b } from './lib';\nexport const v = 3 as ${kind} << b;\n")
+        assert parsed.exports.len() == 1u64
+        assert parsed.find_local_ref_offsets("b").len() == 1u64
+        i += 1u64
+    }
+}
+
+test "arrow functions are recognised in every expression position" {
+    let src: str = """
+import { helper, Item } from './lib';
+export const v1 = async (helper) => helper;
+export const v2 = c ? 1 : (helper) => helper;
+export function* g() { yield (helper) => helper; }
+export class A {
+  a = c ? 1 : () => {}
+  *m() { yield Item; }
+  b = x = () => {}
+  *n() { yield Item; }
+}
+"""
+    let parsed = parse_file("arrows.ts", src)
+    assert parsed.exports.len() == 4u64
+    // Only the bodies count: a parameter read as a call argument would add one each
+    assert parsed.find_local_ref_offsets("helper").len() == 3u64
+    assert parsed.find_local_ref_offsets("Item").len() == 2u64
+}
+
+test "new.target and new new continue as ordinary expressions" {
+    let src: str = """
+import { helper } from './lib';
+export class A {
+  constructor() { this.n = `$${new.target.name} is $${helper()}`; }
+}
+export const b = `$${new new helper()()} end`;
+export const c = helper;
+"""
+    let parsed = parse_file("target.ts", src)
+    assert parsed.exports.len() == 3u64
+    assert parsed.find_local_ref_offsets("helper").len() == 3u64
+}
+
+test "type arguments without a call end at a newline or an operator" {
+    let src: str = """
+import { helper, Item } from './lib';
+const a = new Set<Item>
+export const b = helper<Item>
+export class C {
+  seen = new Map<string, Set<Item>>
+  static { helper(); }
+  more = new Set<Item>
+  @helper() field = 1;
+}
+export const d = [helper<Item>, helper<Item> as any];
+export default helper
+"""
+    let parsed = parse_file("instantiation.ts", src)
+    assert parsed.exports.len() == 4u64
+    assert parsed.find_local_ref_offsets("Item").len() == 6u64
+    assert parsed.find_local_ref_offsets("helper").len() == 6u64
+}
+
+test "comparisons are not taken for type arguments, calls with them are" {
+    let src: str = """
+import { a, b, c, d } from './lib';
+export const v1 = a < b > c;
+export const v2 = a<b>(c);
+export const v3 = f(a < b, c > (d));
+export const v4 = a < b > -c;
+export const v5 = [a < b >> c, a < b >= c];
+export const v6 = a<b>`x`;
+export const v7 = (d);
+"""
+    let parsed = parse_file("compare.ts", src)
+    assert parsed.exports.len() == 7u64
+    assert parsed.find_local_ref_offsets("a").len() == 7u64
+    assert parsed.find_local_ref_offsets("b").len() == 7u64
+    assert parsed.find_local_ref_offsets("c").len() == 6u64
+    assert parsed.find_local_ref_offsets("d").len() == 2u64
+}
+
+test "values in parentheses anywhere in a true branch are not arrow parameters" {
+    let src: str = """
+import { H, T } from './lib';
+export const v1 = c ? a && (H) : x => x;
+export const v2 = c ? !(H) : x => x;
+export const v3 = c ? a.b = (H) : x => x;
+export const v4 = c ? c ? (c) : (H) : x => x;
+export const v5 = c ? y => (H) : x => x;
+export const v6 = c ? (H) : y => z;
+export const v7 = c ? (x): T => x : z;
+export const v8 = c ? [(x): T => x, H] : z;
+export const v9 = c ? async (x): Promise<T> => x : z;
+"""
+    let parsed = parse_file("branches.ts", src)
+    assert parsed.exports.len() == 9u64
+    assert parsed.find_local_ref_offsets("H").len() == 7u64
+    assert parsed.find_local_ref_offsets("T").len() == 3u64
+}
+
+test "an arrow function with a block body ends its expression" {
+    let src: str = """
+import { helper, key } from './lib';
+export class A {
+  a = () => {}
+  *g() { yield helper(); }
+  b = c ? 1 : async (x) => {}
+  [key]() { return helper(); }
+  d = () => {};
+  [key] = helper;
+}
+export const f = () => {}, g = helper;
+export const h = (() => {}) as any;
+"""
+    let parsed = parse_file("fields.ts", src)
+    assert parsed.exports.len() == 4u64
+    assert parsed.find_local_ref_offsets("key").len() == 2u64
+    assert parsed.find_local_ref_offsets("helper").len() == 4u64
+}
+
+test "declare is a modifier only before a declaration" {
+    let src: str = """
+import { declare, foo } from './lib';
+declare('x');
+declare`x`;
+declare.x = 1;
+declare
+foo
+declare const x: foo;
+declare module 'm' { const y: foo; }
+export declare function g(): foo;
+"""
+    let parsed = parse_file("declare.ts", src)
+    assert parsed.find_local_ref_offsets("declare").len() == 4u64
+    assert parsed.find_local_ref_offsets("foo").len() == 4u64
+    assert parsed.exports.len() == 1u64
+}
+
+test "decorators after export default belong to the default export" {
+    let src: str = """
+import { dec, helper } from './lib';
+export default @dec({
+  a: helper,
+})
+class A {}
+export const b = 1;
+"""
+    let parsed = parse_file("default.ts", src)
+    assert parsed.exports.len() == 2u64
+    assert parsed.exports[0u64].exported_name == "default"
+    assert parsed.find_local_ref_offsets("helper").len() == 1u64
+    assert parsed.find_top_level_symbols(parsed.lines, 3u64, 2u64) == ["default", "A"]
+}
+
+test "<< opens type arguments only before a generic function type" {
+    let src: str = """
+import { T, s, a, b } from './lib';
+export type A = Array<<X>(x: X) => T>;
+export const v1 = s<<X>(x: X) => T>(a);
+export class C extends s<<X>(x: X) => T> {}
+export const v2 = f(a << b, s >> (b));
+export const v3 = a as number << b;
+export const v4 = 1 << (b - 1);
+"""
+    let parsed = parse_file("shift.ts", src)
+    assert parsed.exports.len() == 6u64
+    let offs = parsed.find_local_ref_offsets("T")
+    assert offs.len() == 3u64
+    let (ln, col) = parsed.lines.offset_to_line_col(parsed.source, offs[0u64].to_u64())
+    assert parsed.find_top_level_symbols(parsed.lines, ln, col) == ["A"]
+    assert parsed.find_local_ref_offsets("s").len() == 3u64
+    assert parsed.find_local_ref_offsets("a").len() == 3u64
+    assert parsed.find_local_ref_offsets("b").len() == 4u64
+}
+
+test "JSX names take digits after a dash and non-ASCII first letters" {
+    let src: str = "import { \u{dc}ber, helper } from './lib';\nexport const A = () => <a data-1=\"C:\\\" x-2xl='it\"s\n' b={helper}><\u{dc}ber /></a>;\nexport const B = helper;\n"
+    let parsed = parse_file("names.tsx", src)
+    assert parsed.exports.len() == 2u64
+    assert parsed.find_local_ref_offsets("\u{dc}ber").len() == 1u64
+    assert parsed.find_local_ref_offsets("helper").len() == 2u64
+}
+
+test "unicode escapes are part of an identifier" {
+    let src: str = "import { \\u0068elper as h, \\u{68}elper as g } from './lib';\nexport const a = `$${b\\u0062c} it`;\nexport const c = h(g);\n"
+    let parsed = parse_file("ident.ts", src)
+    assert parsed.imports.len() == 2u64
+    assert parsed.imports[0u64].imported_name == "helper"
+    assert parsed.imports[1u64].imported_name == "helper"
+    assert parsed.exports.len() == 2u64
+    assert parsed.find_local_ref_offsets("h").len() == 1u64
+}
+
+test "references below the depth limit are recorded and the parse stays in sync" {
+    let body: str = "const m = new Map<Item, Set<Item>>(); if (m) /[)'}]/.test(`it's $${helper(ui.x)}`); import('./lazy');"
+    let calls: str = nest("f((a: Item) => { ", body, " });", 60u64)
+    let parsed = parse_file("deep.ts", "import { helper, Item } from './lib';\nimport * as ui from './ui';\n${calls}\nexport const after = helper;\n")
+    assert parsed.exports.len() == 1u64
+    assert parsed.find_local_ref_offsets("helper").len() == 2u64
+    assert parsed.find_local_ref_offsets("Item").len() == 62u64
+    assert parsed.find_namespace_use_offsets("ui", "x").len() == 1u64
+    assert parsed.imports.len() == 4u64
+
+    let jsx: str = nest("<a b=\"it's\">don't {f.map((x) => (", "<Widget<Item> c={helper} />", "))} / it's</a>", 40u64)
+    let jsx_parsed = parse_file("deep.tsx", "import { helper, Item, Widget } from './lib';\nexport const A = () => ${jsx};\nexport const after = helper;\n")
+    assert jsx_parsed.exports.len() == 2u64
+    assert jsx_parsed.find_local_ref_offsets("Widget").len() == 1u64
+    assert jsx_parsed.find_local_ref_offsets("Item").len() == 1u64
+    assert jsx_parsed.find_local_ref_offsets("helper").len() == 2u64
+
+    let label: str = nest("<ul>{f.map((x) => (", "<label>(optional): {helper}</label>", "))}</ul>", 40u64)
+    let label_parsed = parse_file("deep-label.tsx", "import { helper } from './lib';\nexport const A = () => ${label};\nexport const after = helper;\n")
+    assert label_parsed.exports.len() == 2u64
+    assert label_parsed.find_local_ref_offsets("helper").len() == 2u64
+
+    let types: str = nest("{ a: ", "Map<Item, Item>", " }", 100u64)
+    let type_parsed = parse_file("deep-type.ts", "import { helper, Item } from './lib';\nexport type A = ${types};\nexport const after = helper;\n")
+    assert type_parsed.exports.len() == 2u64
+    assert type_parsed.find_local_ref_offsets("Item").len() == 2u64
+}
+
+// ---------------------------------------------------------------------------
+// Resolver
+// ---------------------------------------------------------------------------
+
+/// A resolver for `/repo` holding `files`, with one root `paths` entry and the root `baseUrl` when
+/// `base_url` is not empty.
+priv fn resolver_with(key: str, target: str, base_url: str, files: Vec<str>) -> WorkspaceResolver {
+    let known_files: Set<str> = Set.new()
+    let f: u64 = 0u64
+    while f < files.len() {
+        let _ = known_files.insert(files[f].clone())
+        f += 1u64
+    }
+    let merged: Map<str, (Vec<str>, str)> = Map.new()
+    let targets: Vec<str> = [target.clone()]
+    merged.insert(key.clone(), (move targets, "/repo"))
+    let ts_paths: Vec<PathMapping> = path_mappings(merged, .None)
+    let ts_base_url: Option<str> = if base_url.is_empty() { .None } else { .Some(base_url.clone()) }
+    let ts_base_prefix: Option<str> = workspace_prefix("/repo", ts_base_url)
+    let known_entries: Set<str> = known_source_entries(known_files)
+    WorkspaceResolver {
+        cwd: "/repo",
+        aliases: [],
+        aliases_map: Map.new(),
+        ts_paths: move ts_paths,
+        ts_paths_exact: Map.new(),
+        ts_paths_wildcards: [0u64],
+        ts_base_url: move ts_base_url,
+        ts_base_prefix: move ts_base_prefix,
+        ts_paths_open: [0u64],
+        local_configs: [],
+        local_config_dirs: Map.new(),
+        manifests: [],
+        alias_manifests: [],
+        known_prefixes: Set.new(),
+        known_files: move known_files,
+        known_entries: move known_entries,
+        pkg_json_dirs: Set.new(),
+    }
+}
+
+test "wildcard aliases other than <prefix>/* pass the filter and resolve" {
+    let files: Vec<str> = ["libs/ui/src/index.ts"]
+    let dashed = resolver_with("@acme-*", "libs/*/src", "", files)
+    assert(dashed.is_internal_specifier("@acme-ui"))
+    assert(!dashed.is_internal_specifier("@acme/ui"))
+    assert((dashed.resolve_in_dir_fast("/repo/apps/app", "@acme-ui") ?? "none") == "libs/ui/src/index.ts")
+
+    let middle = resolver_with("@acme/*/testing", "libs/*/src", "", files)
+    assert(middle.is_internal_specifier("@acme/ui/testing"))
+    assert(!middle.is_internal_specifier("@acme/ui"))
+    assert((middle.resolve_in_dir_fast("/repo/apps/app", "@acme/ui/testing") ?? "none") == "libs/ui/src/index.ts")
+}
+
+test "catch-all aliases and baseUrl keep external packages out" {
+    let files: Vec<str> = ["libs/ui/src/index.ts", "libs/ui/src/button.tsx"]
+    let star = resolver_with("*", "libs/*/src", "", files)
+    assert(star.is_internal_specifier("ui"))
+    assert(!star.is_internal_specifier("react"))
+    assert(!star.is_internal_specifier("@scope/pkg/sub"))
+
+    let base = resolver_with("@none-*", "none/*", "/repo", files)
+    assert(base.is_internal_specifier("libs/ui/src/button"))
+    assert(base.is_internal_specifier("libs/ui/src/button.js"))
+    assert(base.is_internal_specifier("libs/ui/src/"))
+    assert(base.is_internal_specifier("libs/ui/src/button?raw"))
+    assert(!base.is_internal_specifier("libs/other/src/button"))
+    assert(!base.is_internal_specifier("react"))
+    assert((base.resolve_in_dir_fast("/repo/apps/app", "libs/ui/src/button") ?? "none") == "libs/ui/src/button.tsx")
+}
+
+test "relative specifiers find declaration files and directories" {
+    let files: Vec<str> = ["libs/ui/src/types.d.ts", "libs/ui/src/utils.ts", "libs/ui/src/utils/index.ts"]
+    let r = resolver_with("@none-*", "none/*", "", files)
+    assert((r.resolve_in_dir_fast("/repo/libs/ui/src", "./types.js") ?? "none") == "libs/ui/src/types.d.ts")
+    assert((r.resolve_in_dir_fast("/repo/libs/ui/src/utils/deep", "..") ?? "none") == "libs/ui/src/utils/index.ts")
+    assert((r.resolve_in_dir_fast("/repo/libs/ui/src/utils/deep", "../.") ?? "none") == "libs/ui/src/utils/index.ts")
+    assert((r.resolve_in_dir_fast("/repo/libs/ui/src", "./utils") ?? "none") == "libs/ui/src/utils.ts")
+}
+
+test "entry_key is the same for a file and the specifiers that name it" {
+    assert(entry_key("src/a.ts") == "src/a")
+    assert(entry_key("src/a.d.ts") == "src/a")
+    assert(entry_key("src/a") == "src/a")
+    assert(entry_key("my.lib/a.css.ts") == "my.lib/a")
+    assert(entry_key(".hidden.ts") == ".hidden")
+}
+
+/// The targets that the `package.json` field `json` gives for `subpath`, joined with `|`.
+priv fn subpath_targets(json: str, subpath: str) -> str {
+    let .Some(field) = domino.parse_json(json) else { return "invalid JSON" }
+    let table: SubpathTable = SubpathTable.from_field(field)
+    let targets: Vec<str> = table.matching(subpath)
+    std.text.join(targets, "|")
+}
+
+test "subpath patterns prefer the exact key, then the longest prefix" {
+    let exports: str = "{\"./*\":\"./src/*.ts\",\"./ui/*\":\"./src/ui/*/*.tsx\",\"./ui/index\":\"./src/i.ts\",\"./ui/internal/*\":null,\"./*.js\":\"./js/*.ts\"}"
+    assert(subpath_targets(exports, "./a") == "./src/a.ts")
+    assert(subpath_targets(exports, "./a.js") == "./js/a.ts")
+    assert(subpath_targets(exports, "./ui/b") == "./src/ui/b/b.tsx")
+    assert(subpath_targets(exports, "./ui/index") == "./src/i.ts")
+    assert(subpath_targets(exports, "./ui/internal/x") == "")
+    assert(subpath_targets(exports, ".") == "")
+    assert(subpath_targets("{\"#x\":{\"types\":\"./x.d.ts\",\"default\":\"./x.js\"},\"#lib/*\":\"./lib/*.ts\"}", "#x") == "./x.d.ts|./x.js")
+    assert(subpath_targets("{\"#lib/*\":\"./lib/*.ts\"}", "#lib/a/b") == "./lib/a/b.ts")
+}
+
+/// `output_source_names` joined with `|`.
+priv fn source_names(target: str, below_format: bool) -> str {
+    let names: Vec<str> = output_source_names(target, below_format)
+    std.text.join(names, "|")
+}
+
+test "output_source_names maps build output to source paths" {
+    assert(source_names("./dist/internal/util.js", false) == "internal/util.js|internal/util/index")
+    assert(source_names("dist/util", false) == "util")
+    assert(source_names("./dist/util.mjs", false) == "util.mjs|util.js|util/index")
+    assert(source_names("./dist/util.d.ts", false) == "util.js|util/index")
+    assert(source_names("./dist/util.d.cts", false) == "util.cjs|util.js|util/index")
+    assert(source_names("./esm/util.js", false) == "util.js|util/index")
+    assert(source_names("./dist/util.js", true) == "")
+    assert(source_names("./dist/esm/util.js", true) == "util.js|util/index")
+    assert(source_names("./dist/types/util.d.ts", true) == "util.js|util/index")
+    assert(source_names("./dist/types/util.js", true) == "")
+    assert(source_names("./src/util.ts", false) == "")
+    assert(source_names("../dist/util.js", false) == "")
+    assert(source_names("./dist", false) == "")
+}
+
+/// What `specifier` resolves to for a package `@x/lib` in `/repo/lib` with the `exports` given as JSON.
+priv fn resolve_through_exports(exports: str, specifier: str, target_dir: str, files: Vec<str>) -> str {
+    let .Some(field) = domino.parse_json(exports) else { return "invalid JSON" }
+    let r = resolver_with("@none-*", "none/*", "", files)
+    r.aliases.push(WorkspaceAlias { name: "@x/lib", target_dir: target_dir.clone(), package_dir: "/repo/lib" })
+    r.aliases_map.insert("@x/lib", 0u64)
+    r.alias_manifests.push(0u64)
+    r.manifests.push(PackageManifest { exports: SubpathTable.from_field(field), mains: [] })
+    r.resolve_in_dir_fast("/repo/app/src", specifier) ?? "none"
+}
+
+test "exports of build output resolve to the source at the same path" {
+    let files: Vec<str> = [
+        "lib/src/index.ts", "lib/src/internal/util.ts", "lib/src/types/index.ts", "lib/src/a.tsx",
+    ]
+    let src: str = "/repo/lib/src"
+    let pattern: str = "{\"./_internal/*\":\"./dist/internal/*\"}"
+    assert(resolve_through_exports(pattern, "@x/lib/_internal/util.js", src, files) == "lib/src/internal/util.ts")
+    assert(resolve_through_exports(pattern, "@x/lib/_internal/none.js", src, files) == "none")
+    let formats: str = "{\"./b\":{\"types\":\"./dist/types/a.d.ts\",\"import\":\"./dist/esm/a.mjs\"}}"
+    assert(resolve_through_exports(formats, "@x/lib/b", src, files) == "lib/src/a.tsx")
+    // `src/types/index.ts` and `src/index.ts` could both be the source, so neither is taken
+    let unclear: str = "{\"./b\":\"./dist/types/index.d.ts\"}"
+    assert(resolve_through_exports(unclear, "@x/lib/b", src, files) == "none")
+}
+
+test "a build in an indexed directory does not hide its source" {
+    let files: Vec<str> = [
+        "lib/util.ts", "lib/out/util.js", "lib/out/util.d.ts", "lib/out/only.js",
+        "lib/test.ts", "lib/out/test.js",
+    ]
+    let exports: str = "{\"./*\":\"./out/*.js\"}"
+    assert(resolve_through_exports(exports, "@x/lib/util", "/repo/lib", files) == "lib/util.ts")
+    assert(resolve_through_exports(exports, "@x/lib/only", "/repo/lib", files) == "lib/out/only.js")
+    // Without a declaration file beside it, the output is taken for hand-written
+    assert(resolve_through_exports(exports, "@x/lib/test", "/repo/lib", files) == "lib/out/test.js")
+}
+
+test "a target that is a source itself is not mapped through another target or the index" {
+    let mixed: str = "{\".\":{\"types\":\"./dist/main.d.ts\",\"default\":\"./src/main.js\"}}"
+    let in_src: Vec<str> = ["lib/src/main.js", "lib/src/index.ts"]
+    assert(resolve_through_exports(mixed, "@x/lib", "/repo/lib/src", in_src) == "lib/src/main.js")
+    let in_lib: Vec<str> = ["lib/lib/main.js", "lib/lib/main.d.ts", "lib/lib/index.ts"]
+    assert(resolve_through_exports("\"./lib/main.js\"", "@x/lib", "/repo/lib/lib", in_lib) == "lib/lib/main.js")
+}
+
+test "build output of a directory entry leads to its index before a file in the package root" {
+    let files: Vec<str> = ["lib/config.ts", "lib/src/config/index.ts"]
+    let exports: str = "{\"./cfg\":\"./dist/config.js\"}"
+    assert(resolve_through_exports(exports, "@x/lib/cfg", "/repo/lib/src", files) == "lib/src/config/index.ts")
+}
+
+// ---------------------------------------------------------------------------
+// Top-level items and module uses
+// ---------------------------------------------------------------------------
+
+/// The symbols on each line of `src`, as `a,b|c`.
+priv fn symbols_by_line(src: str) -> str {
+    let parsed = parse_file("items.ts", src)
+    let out: Vec<str> = []
+    let ln: u64 = 1u64
+    let i: u64 = 0u64
+    while i < src.len() {
+        if src.byte(i) == 10u8 {
+            let names: Vec<str> = parsed.find_symbols_on_line(ln, true)
+            out.push(std.text.join(names, ","))
+            ln += 1u64
+        }
+        i += 1u64
+    }
+    std.text.join(out, "|")
+}
+
+test "each declarator and pattern element is an item of its own" {
+    assert symbols_by_line("export const w = 1,\n  x = 2;\n") == "w|x"
+    assert symbols_by_line("export const a = 1; export const b = 2;\n") == "a,b"
+    assert symbols_by_line("export const {\n  a,\n  b: c = 1,\n  ...rest\n} = f(\n  1);\n") == "a,c,rest|a|c|rest|a,c,rest|a,c,rest"
+    assert symbols_by_line("const [a, , [b]] = f();\n") == "a,b"
+    assert symbols_by_line("export const { a = () => { const q = 1; }, b } = f();\n") == "a,b"
+}
+
+test "statements belong to the variables they assign outside functions" {
+    assert symbols_by_line("let a;\na = f();\na.b.c = 1;\nif (x) { a = 2; }\nrun(() => { a = 3; });\n") == "a|a|a|a|"
+    assert symbols_by_line("describe('x', () => {\n  const r = 1;\n});\n") == "||"
+}
+
+test "namespaces, aliases and named default exports are items" {
+    let src: str = "export namespace n {\n  export const a = 1;\n}\nimport * as m from './m';\nexport import p = m.q;\nexport default function make() {}\n"
+    assert symbols_by_line(src) == "n|n|n||p|default,make"
+    let parsed = parse_file("items.ts", src)
+    assert parsed.exports.len() == 3u64
+    assert parsed.exports[0u64].exported_name == "n"
+    assert parsed.exports[1u64].exported_name == "p"
+}
+
+test "export * as exports one name for the module" {
+    let parsed = parse_file("ns.ts", "export * as ns from './a';\nexport * from './b';\n")
+    assert parsed.exports.len() == 2u64
+    assert parsed.exports[0u64].exported_name == "ns"
+    assert (parsed.exports[0u64].local_name.clone() ?? "none") == "*"
+    assert parsed.exports[1u64].exported_name == "*"
+    assert parsed.exports[1u64].local_name.is_none()
+}
+
+test "namespace uses are told apart by member where the code names one" {
+    let src: str = "import * as L from './l';\nconst { x, y: z } = L;\nexport const u = L['w'];\nexport const v = (L as any).v;\n"
+    let parsed = parse_file("uses.ts", src)
+    assert parsed.find_namespace_use_offsets("L", "x").len() == 1u64
+    assert parsed.find_namespace_use_offsets("L", "y").len() == 1u64
+    assert parsed.find_namespace_use_offsets("L", "w").len() == 1u64
+    assert parsed.find_namespace_use_offsets("L", "v").len() == 1u64
+    assert parsed.find_namespace_use_offsets("L", "other").len() == 0u64
+
+    let whole = parse_file("whole.ts", "import * as L from './l';\nexport const u = { ...L };\nconst { x, ...rest } = L;\n")
+    assert whole.find_namespace_use_offsets("L", "other").len() == 2u64
+}
+
+/// How many uses of the member `x`, and of any other member, `src` has of the module `'./l'`.
+priv fn module_uses(src: str) -> str {
+    let parsed = parse_file("dynamic.ts", src)
+    let used: u64 = parsed.find_namespace_use_offsets("'./l'", "x").len()
+    let other: u64 = parsed.find_namespace_use_offsets("'./l'", "other").len()
+    "${used}/${other}"
+}
+
+test "modules loaded at run time are used through members" {
+    assert module_uses("const f = async () => { const { x } = await import('./l'); return x; };\n") == "1/0"
+    assert module_uses("const f = async () => { const m = await import('./l'); return m.x; };\n") == "1/0"
+    assert module_uses("const f = async () => (await import('./l')).x;\n") == "1/0"
+    assert module_uses("const f = () => import('./l').then((m) => m.x);\n") == "1/0"
+    assert module_uses("const f = () => import('./l').then(({ x }) => x);\n") == "1/0"
+    assert module_uses("const { x } = require('./l');\n") == "1/0"
+    assert module_uses("const m = require('./l');\nexport const u = m.x;\n") == "1/0"
+    assert module_uses("export type U = import('./l').x;\n") == "1/0"
+    // `m` of the second callback is another variable
+    assert module_uses("a(() => import('./l').then((m) => m.x));\nb.map((m) => f(m, m.other));\n") == "1/0"
+}
+
+test "modules loaded at run time and used as a whole reach every member" {
+    assert module_uses("export const m = require('./l');\n") == "1/1"
+    assert module_uses("export type U = typeof import('./l');\n") == "1/1"
+    assert module_uses("const f = () => import('./l').then(done);\n") == "1/1"
+    assert module_uses("const f = async () => { const m = await import('./l'); return g(m); };\n") == "1/1"
+    // A lazy boundary: nothing says what is used
+    assert module_uses("const Lazy = lazy(() => import('./l'));\n") == "0/0"
+}
+
+test "modules loaded in Promise.all are matched with an array pattern by position" {
+    assert module_uses("const f = async () => { const [{ x }] = await Promise.all([import('./l')]); return x; };\n") == "1/0"
+    assert module_uses("const f = async () => { const [, m] = await Promise.all([g(), import('./l')]); return m.x; };\n") == "1/0"
+    assert module_uses("const f = async () => { const [a, , { x: b }] = await Promise.all([import('./a'), , import('./l'),]); return b; };\n") == "1/0"
+    assert module_uses("const f = async () => { const [{ y }, { x }] = await Promise.all([import('./l'), import('./k')]); return x; };\n") == "0/0"
+    assert module_uses("const f = async () => { const [m] = await Promise.all<[L]>([import('./l')]); return m.x; };\n") == "1/0"
+    assert module_uses("const f = async () => { const [{ a }, [m]] = await Promise.all([import('./a'), await Promise.all([import('./l')])]); return m; };\n") == "1/1"
+    // Used as a whole where the positions or the names are not known
+    assert module_uses("const f = async () => { const [first, ...rest] = await Promise.all([import('./a'), import('./l')]); return rest; };\n") == "1/1"
+    assert module_uses("const f = async () => { const [{ y = 1 }] = await Promise.all([import('./l')]); return y; };\n") == "1/1"
+    assert module_uses("const f = async () => { const [a, { y }] = await Promise.all([...others, import('./l')]); return y; };\n") == "1/1"
+    assert module_uses("const f = async () => { const [{ y }] = await Promise.all([import('./l'), import('./k')].reverse()); return y; };\n") == "1/1"
+    assert module_uses("const f = async () => { const [{ y }] = await Promise.all([import('./l')]).then(g); return y; };\n") == "1/1"
+    assert module_uses("const f = async () => { const [{ value }] = await Promise.allSettled([import('./l')]); return value; };\n") == "1/1"
+    assert module_uses("const f = async () => { const all = await Promise.all(([import('./l')])); return all; };\n") == "1/1"
+    assert module_uses("const f = () => Promise.all([import('./l')]).then(([m]) => m.x);\n") == "1/1"
+    assert module_uses("const f = () => Promise.race([import('./l'), g()]);\n") == "1/1"
+    assert module_uses("const f = () => Promise.any([import('./l') as Promise<L>]);\n") == "1/1"
+    assert module_uses("export const [m] = await Promise.all([import('./l')]);\n") == "1/1"
+    // Not elements of the array, or not an array of promises
+    assert module_uses("const f = async () => { await Promise.all([() => import('./l'), { load: () => import('./l') }]); };\n") == "0/0"
+    assert module_uses("const routes = [import('./l')];\n") == "0/0"
+
+    let after = parse_file("after.ts", "const [{ x }, m] = await Promise.all<[A, B]>([import('./a'), import('./b')]);\nexport const u = m.y;\n")
+    assert after.imports.len() == 2u64
+    assert after.exports.len() == 1u64
+    assert after.find_namespace_use_offsets("'./b'", "other").len() == 0u64
+}
+
+test "a variable that holds the promise of a module uses it as a whole" {
+    assert module_uses("const f = async () => { const p = import('./l'); return (await p).x; };\n") == "1/1"
+    assert module_uses("const f = async () => { let p = import('./l'); const { x } = await p; return x; };\n") == "1/1"
+    assert module_uses("const f = async () => { var p = import('./l'); return p.then((m) => m.x); };\n") == "1/1"
+    assert module_uses("const f = async () => { const p = import('./l'); const [m] = await Promise.all([p]); return m; };\n") == "1/1"
+    assert module_uses("const p = import('./l');\nexport const f = async () => (await p).x;\n") == "1/1"
+    assert module_uses("export const p = import('./l');\n") == "1/1"
+    assert module_uses("const p = import('./l');\nexport { p };\n") == "1/1"
+    // `p` of `g` is another variable, and a function does not hold a promise
+    assert module_uses("const p = import('./l');\nexport const g = (p) => p.x;\n") == "0/0"
+    assert module_uses("const load = () => import('./l');\nexport const u = load();\n") == "0/0"
+}
+
+test "CommonJS exports are items named after the property" {
+    assert symbols_by_line("exports.a = 1;\nmodule.exports.b = f();\nexports['c'] = 1;\n") == "a|b|exports"
+    assert symbols_by_line("module.exports = {\n  a,\n  'b': 1,\n  c() {},\n  ...rest,\n};\nf();\n") == "module|a|b|c|module||"
+    assert symbols_by_line("module.exports = f;\nmodule.exports = { a }.a;\n") == "module|module,a"
+    assert parse_file("a.js", "exports.a = 1;\n").is_commonjs
+    assert !parse_file("a.js", "exportsOf.a = 1;\nexport const module = 1;\n").is_commonjs
+}
+
+test "destructuring assignments count for their targets" {
+    assert symbols_by_line("let a, b;\n[a] = f();\n({ a, x: b } = f());\n") == "a,b|a|a,b"
+}
+
+test "a module loaded many times is one import" {
+    let parsed = parse_file("many.js", "f(require('./a'));\nf(require('./a').x);\nf(import('./b'), require('./b'));\n")
+    assert parsed.imports.len() == 2u64
+    assert parsed.find_local_ref_offsets("'./a'").len() == 2u64
+}
+
+test "require() below the depth limit is recorded" {
+    let body: str = nest("f(() => { ", "const m = require('./l');", " });", 120u64)
+    let parsed = parse_file("deep.js", "${body}\nexport const after = 1;\n")
+    assert parsed.imports.len() == 1u64
+    assert parsed.exports.len() == 1u64
+    assert parsed.find_namespace_use_offsets("'./l'", "x").len() == 1u64
+}
+
+test "mentions of a name that is no longer declared belong to their symbols" {
+    let parsed = parse_file("gone.ts", "export const a = helper(1);\nconst b = 2;\n")
+    assert parsed.symbols_using_undeclared("helper") == ["a"]
+    assert parsed.symbols_using_undeclared("b").is_empty()
+}
+
+test "module names in templates and before a trailing comma are recorded" {
+    let src: str = "const a = require(\n  './a',\n);\nconst b = require(`./b`);\nf(import('./c',));\nf(import(`./d`, { with: {} },));\nf(import(`./$${x}`), import('./' + x), require('./' + x));\nexport const after = 1;\n"
+    let parsed = parse_file("wrapped.js", src)
+    assert parsed.imports.len() == 4u64
+    assert parsed.imports[0u64].from_module == "./a"
+    assert parsed.imports[1u64].from_module == "./b"
+    assert parsed.imports[2u64].from_module == "./c"
+    assert parsed.imports[3u64].from_module == "./d"
+    assert parsed.exports.len() == 1u64
+
+    let used = parse_file("used.js", "const { x } = require(`./l`);\nconst m = require(`./m`);\nm.x;\n")
+    assert used.find_namespace_use_offsets("`./l`", "x").len() == 1u64
+    assert used.find_namespace_use_offsets("`./l`", "other").len() == 0u64
+    assert used.find_namespace_use_offsets("`./m`", "other").len() == 0u64
+
+    let body: str = nest("f(() => { ", "g(require(`./l`,), import(`./m`));", " });", 120u64)
+    assert parse_file("deep.js", body).imports.len() == 2u64
+}

@@ -1,0 +1,166 @@
+namespace domino
+
+/// Performance profiler with zero overhead when disabled.
+pub struct Profiler {
+    pub enabled: bool
+    pub resolution_calls: u64
+    pub resolution_cache_hits: u64
+    pub resolution_time_ns: u64
+    pub reference_lookups: u64
+    pub local_reference_calls: u64
+    pub local_reference_time_ns: u64
+    pub reexport_checks: u64
+    pub reexport_time_ns: u64
+    pub symbol_extractions: u64
+    pub symbol_extraction_time_ns: u64
+}
+
+pub fn Profiler.new(enabled: bool) -> Profiler {
+    Profiler {
+        enabled: enabled,
+        resolution_calls: 0u64,
+        resolution_cache_hits: 0u64,
+        resolution_time_ns: 0u64,
+        reference_lookups: 0u64,
+        local_reference_calls: 0u64,
+        local_reference_time_ns: 0u64,
+        reexport_checks: 0u64,
+        reexport_time_ns: 0u64,
+        symbol_extractions: 0u64,
+        symbol_extraction_time_ns: 0u64,
+    }
+}
+
+pub fn Profiler.now_ns(p: Profiler) -> u64 needs { std.sys.Clock } {
+    if !p.enabled { return 0u64 }
+    std.sys.Clock.now()
+}
+
+pub fn Profiler.record_resolution(mut p: Profiler, cache_hit: bool, duration_ns: u64) {
+    if !p.enabled { return }
+    p.resolution_calls += 1u64
+    if cache_hit { p.resolution_cache_hits += 1u64 }
+    p.resolution_time_ns += duration_ns
+}
+
+pub fn Profiler.record_reference_lookup(mut p: Profiler) {
+    if !p.enabled { return }
+    p.reference_lookups += 1u64
+}
+
+pub fn Profiler.record_local_reference(mut p: Profiler, duration_ns: u64) {
+    if !p.enabled { return }
+    p.local_reference_calls += 1u64
+    p.local_reference_time_ns += duration_ns
+}
+
+pub fn Profiler.record_reexport_check(mut p: Profiler, duration_ns: u64) {
+    if !p.enabled { return }
+    p.reexport_checks += 1u64
+    p.reexport_time_ns += duration_ns
+}
+
+pub fn Profiler.record_symbol_extraction(mut p: Profiler, duration_ns: u64) {
+    if !p.enabled { return }
+    p.symbol_extractions += 1u64
+    p.symbol_extraction_time_ns += duration_ns
+}
+
+pub fn format_commas(n: u64) -> str {
+    let s: str = std.text.show(n)
+    let len: u64 = s.len()
+    if len <= 3u64 { return s }
+    let out = std.bytes.Bytes.with_capacity(len + len / 3u64)
+    let i: u64 = 0u64
+    while i < len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s }
+}
+
+/// Right-align `s` in a column of `width` characters (ASCII).
+priv fn pad_left(s: str, width: u64) -> str {
+    let out: str = ""
+    let i: u64 = s.len()
+    while i < width {
+        out.push(" ")
+        i += 1u64
+    }
+    out.push(s)
+    out
+}
+
+/// `part` of `total` as a percentage with one decimal (`0.0` when `total` is zero).
+pub fn format_percent(part: u64, total: u64) -> str {
+    if total == 0u64 { return "0.0" }
+    let tenths: u64 = (part * 1000u64 + total / 2u64) / total
+    "${tenths / 10u64}.${tenths % 10u64}"
+}
+
+/// Average in microseconds of `calls` calls that took `time_ns` in total.
+priv fn avg_micros(time_ns: u64, calls: u64) -> str {
+    if calls == 0u64 { return "0" }
+    format_commas(time_ns / 1000u64 / calls)
+}
+
+priv fn print_count_row(label: str, value: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("║   ${label}${pad_left(value, 10u64)}                         ║")
+}
+
+/// `unit` is two characters wide (`ms`, `μs`), so the right border stays aligned.
+priv fn print_time_row(label: str, value: str, unit: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("║   ${label}${pad_left(value, 10u64)} ${unit}                      ║")
+}
+
+priv fn print_breakdown_row(label: str, ms: u64, total_ms: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${label}${pad_left(std.text.show(ms), 6u64)} ms (${pad_left(format_percent(ms, total_ms), 5u64)}%)")
+}
+
+pub fn Profiler.print_report(p: Profiler) needs { std.sys.Stdio } {
+    if !p.enabled { return }
+    let res_ms: u64 = p.resolution_time_ns / 1000000u64
+    let loc_ms: u64 = p.local_reference_time_ns / 1000000u64
+    let ree_ms: u64 = p.reexport_time_ns / 1000000u64
+    let sym_ms: u64 = p.symbol_extraction_time_ns / 1000000u64
+    let divider: str = "╠═══════════════════════════════════════════════════════════╣"
+
+    std.sys.Stdio.eprintln("\n╔═══════════════════════════════════════════════════════════╗")
+    std.sys.Stdio.eprintln("║           PERFORMANCE PROFILING REPORT                    ║")
+    std.sys.Stdio.eprintln(divider)
+    std.sys.Stdio.eprintln("║ Module Resolution:                                        ║")
+    print_count_row("Total calls:        ", format_commas(p.resolution_calls))
+    let hits: str = pad_left(format_commas(p.resolution_cache_hits), 10u64)
+    let hit_rate: str = pad_left(format_percent(p.resolution_cache_hits, p.resolution_calls), 5u64)
+    std.sys.Stdio.eprintln("║   Cache hits:         ${hits} (${hit_rate}%)                ║")
+    print_time_row("Time spent:         ", format_commas(res_ms), "ms")
+    print_time_row("Avg per call:       ", avg_micros(p.resolution_time_ns, p.resolution_calls), "μs")
+    std.sys.Stdio.eprintln(divider)
+    std.sys.Stdio.eprintln("║ Reference Finding:                                        ║")
+    print_count_row("Symbol lookups:     ", format_commas(p.reference_lookups))
+    print_count_row("Local ref calls:    ", format_commas(p.local_reference_calls))
+    print_time_row("Time spent:         ", format_commas(loc_ms), "ms")
+    print_time_row("Avg per call:       ", avg_micros(p.local_reference_time_ns, p.local_reference_calls), "μs")
+    std.sys.Stdio.eprintln(divider)
+    std.sys.Stdio.eprintln("║ Re-export Checking:                                       ║")
+    print_count_row("Total checks:       ", format_commas(p.reexport_checks))
+    print_time_row("Time spent:         ", format_commas(ree_ms), "ms")
+    print_time_row("Avg per check:      ", avg_micros(p.reexport_time_ns, p.reexport_checks), "μs")
+    std.sys.Stdio.eprintln(divider)
+    std.sys.Stdio.eprintln("║ Symbol Extraction:                                        ║")
+    print_count_row("Total extractions:  ", format_commas(p.symbol_extractions))
+    print_time_row("Time spent:         ", format_commas(sym_ms), "ms")
+    print_time_row("Avg per extract:    ", avg_micros(p.symbol_extraction_time_ns, p.symbol_extractions), "μs")
+    std.sys.Stdio.eprintln("╚═══════════════════════════════════════════════════════════╝")
+
+    let total_ms: u64 = res_ms + loc_ms + ree_ms + sym_ms
+    std.sys.Stdio.eprintln("\n═══════════════════ TIME BREAKDOWN ═══════════════════")
+    print_breakdown_row("Resolution:     ", res_ms, total_ms)
+    print_breakdown_row("Local refs:     ", loc_ms, total_ms)
+    print_breakdown_row("Re-exports:     ", ree_ms, total_ms)
+    print_breakdown_row("Symbol extract: ", sym_ms, total_ms)
+    std.sys.Stdio.eprintln("═══════════════════════════════════════════════════════\n")
+}

@@ -25,6 +25,22 @@ function execCommandCapture(command, options = {}) {
   }).trim()
 }
 
+function extractPackFilename(packInfo) {
+  if (Array.isArray(packInfo)) {
+    return packInfo[0]?.filename
+  }
+  if (packInfo && typeof packInfo === 'object') {
+    if (typeof packInfo.filename === 'string') {
+      return packInfo.filename
+    }
+    const first = Object.values(packInfo)[0]
+    if (first && typeof first.filename === 'string') {
+      return first.filename
+    }
+  }
+  throw new Error(`Unexpected npm pack --json output: ${JSON.stringify(packInfo)}`)
+}
+
 async function main() {
   // Get environment variables with fallbacks for local development
   const prNumber = process.env.PR_NUMBER || 'local'
@@ -95,7 +111,7 @@ async function main() {
     // Pack the package
     const packOutput = execCommandCapture('npm pack --json', { cwd: platformDir })
     const packInfo = JSON.parse(packOutput)
-    const tarball = packInfo[0].filename
+    const tarball = extractPackFilename(packInfo)
 
     // Store tarball info
     const tarballPath = path.join(platformDir, tarball)
@@ -140,7 +156,7 @@ async function main() {
   console.log('\n📦 Packing main package...')
   const mainPackOutput = execCommandCapture('npm pack --json')
   const mainPackInfo = JSON.parse(mainPackOutput)
-  const mainTarball = mainPackInfo[0].filename
+  const mainTarball = extractPackFilename(mainPackInfo)
   const mainTarballPath = path.join(REPO_ROOT, mainTarball)
 
   console.log(`✓ Packed ${mainTarball}`)

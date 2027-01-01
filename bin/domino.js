@@ -56,11 +56,35 @@ const isMusl = () => {
   }
 }
 
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
+
 let binPath = PLATFORMS[platform]?.[arch]?.[isMusl() ? 'musl' : 'gnu']
 
-if (binPath) {
+let resolutionError = null
+
+function resolveBinaryPath() {
+  if (binPath) {
+    try {
+      return require.resolve(binPath)
+    } catch (error) {
+      // Fall through to local binary lookup in dev checkouts
+      resolutionError = error
+    }
+  }
+  const localBin = path.resolve(__dirname, '..', platform === 'win32' ? `${BIN_NAME}.exe` : BIN_NAME)
+  if (fs.existsSync(localBin)) {
+    return localBin
+  }
+  return null
+}
+
+const resolvedBin = resolveBinaryPath()
+
+if (resolvedBin) {
   try {
-    const result = spawnSync(require.resolve(binPath), process.argv.slice(2), {
+    const result = spawnSync(resolvedBin, process.argv.slice(2), {
       shell: false,
       stdio: 'inherit',
       env: process.env,
@@ -70,11 +94,22 @@ if (binPath) {
       throw result.error
     }
 
-    process.exitCode = result.status ?? 0
+    if (result.signal) {
+      // A crashed binary has no exit status. Reporting success would let CI skip every project.
+      console.error(`domino was terminated by ${result.signal}`)
+      process.exitCode = 128 + (os.constants.signals[result.signal] ?? 0)
+    } else {
+      process.exitCode = result.status ?? 1
+    }
   } catch (error) {
     console.error(`Error running domino: ${error.message}`)
     process.exitCode = 1
   }
+} else if (resolutionError) {
+  // The platform is supported, so its package is missing: an install without optional
+  // dependencies, or a node_modules copied from another platform.
+  console.error(`Error running domino: ${resolutionError.message}`)
+  process.exitCode = 1
 } else {
   let target = `${platform}-${arch}`
   if (isMusl()) {

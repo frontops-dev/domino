@@ -124,10 +124,9 @@ For each thread classified as **actionable** or fixable **nitpick**:
 1. Read the file at the referenced location using the Read tool
 2. Understand what the reviewer is requesting from the comment body
 3. Apply the fix using the Edit tool
-4. If the file is a Rust file (`.rs`):
-   - Run `cargo fmt --all` to auto-format
-   - Run `cargo clippy --all-targets --all-features -- -D warnings` to verify no new warnings. If clippy fails, fix the issue before proceeding
-5. For non-Rust files (`.toml`, `.md`, `.yml`, `.yaml`, `.json`): apply fixes directly
+4. If the file is a Blood file (`.blood`):
+   - Run `blood check` and `blood lint` to verify no new errors or warnings. If either fails, fix the issue before proceeding
+5. For other files (`.c`, `.js`, `.md`, `.yml`, `.json`): apply fixes directly
 6. Track every change made (file, line, description) for the commit message
 
 ## Step 6: Draft Replies
@@ -152,18 +151,18 @@ Present ALL drafted replies to the user:
 ```text
 Draft replies:
 
-#1 [actionable] src/core.rs:42 -- @reviewer_name
-   Comment: "Should use ? instead of unwrap() here"
-   Fix applied: Replaced unwrap() with proper error propagation
-   Reply: "Fixed. Now uses `?` with a descriptive error context."
+#1 [actionable] src/core.blood:42 -- @reviewer_name
+   Comment: "Should propagate this error instead of ignoring it"
+   Fix applied: Propagated the error
+   Reply: "Fixed. The error now reaches the caller with context."
 
-#2 [question] src/git.rs:88 -- @reviewer_name
+#2 [question] src/git.blood:88 -- @reviewer_name
    Comment: "Why is this parsing done manually instead of using a library?"
    Reply: "The git diff format is straightforward enough that..."
 
-#3 [already-addressed] src/semantic/analyzer.rs:155 -- @reviewer_name
-   Comment: "Add a safety comment for this transmute"
-   Reply: "This was addressed. Line 155 now has a safety comment explaining the lifetime guarantee."
+#3 [already-addressed] src/semantic/analyzer.blood:155 -- @reviewer_name
+   Comment: "Add a comment explaining this limit"
+   Reply: "This was addressed. Line 155 now has a comment explaining it."
 ```
 
 Ask the user: "Post these replies to GitHub? (y/n)"
@@ -210,8 +209,8 @@ If any code fixes were applied in Step 5:
 Present a summary:
 ```text
 Changes applied:
-  - src/core.rs: Replaced unwrap() with error propagation
-  - src/git.rs: Added input validation
+  - src/core.blood: Propagated a dropped error
+  - src/git.blood: Added input validation
 
 Commit these changes? (y/n)
 Suggested message: "fix: address PR review comments (#N)"

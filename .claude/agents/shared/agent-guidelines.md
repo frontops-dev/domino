@@ -15,13 +15,13 @@ Always use `baseSha` (the PR's base commit SHA), NOT branch names. Using branch 
 git diff --name-status ${baseSha}...HEAD
 
 # Get diff for a specific file
-git diff ${baseSha}...HEAD -- path/to/file.rs
+git diff ${baseSha}...HEAD -- path/to/file.blood
 
 # View file at base commit (pre-change version)
-git show ${baseSha}:path/to/file.rs
+git show ${baseSha}:path/to/file.blood
 
 # View file at HEAD (current version)
-git show HEAD:path/to/file.rs
+git show HEAD:path/to/file.blood
 ```
 
 **Incorrect:**
@@ -50,7 +50,7 @@ Only report issues on code that is relevant to the current change.
 
 - **Changed/added lines** — Lines directly in the diff. Full review applies.
 - **Unchanged code directly impacted by changes** — For example, a function whose caller changed, or code that depends on a modified type. Mark with `"i": true` in output.
-- **Critical issues in adjacent unchanged code** — Only for critical severity (memory safety, soundness). Mark with `"i": true`.
+- **Critical issues in adjacent unchanged code** — Only for critical severity (memory safety, missed affected projects). Mark with `"i": true`.
 
 ### What NOT to Report
 
@@ -75,23 +75,23 @@ These rules are mandatory. Violations produce unreliable reviews.
 
 1. **NEVER report issues without reading files with the Read tool first.** Do not rely solely on diff output.
 2. **Quote exact code snippets** from the file. Verify line numbers match the current HEAD version, not the diff hunk headers.
-3. **Check if the issue is pre-existing** by running `git show ${baseSha}:path/to/file.rs` and comparing. If the same issue existed before this PR, do not report it.
+3. **Check if the issue is pre-existing** by running `git show ${baseSha}:path/to/file.blood` and comparing. If the same issue existed before this PR, do not report it.
 4. **If you discover during writing that something is NOT an issue, DELETE it entirely.** Do not include self-contradicting findings like "This looks like a problem, but actually it's fine." Remove the finding completely.
 
 ---
 
-## Rust-Specific File Context
+## File Context
 
 | File Pattern | Context | How to Handle |
 |---|---|---|
-| `src/**/*.rs` | Production source code | Full review |
-| `tests/*.rs` | Integration tests | Allow `unwrap()`, test-specific patterns |
+| `src/**/*.blood` | Production source code | Full review |
+| `src/**/*_tests.blood` | Blood unit tests | Test-specific patterns allowed |
+| `napi/` | C Node-API shim | Full review |
+| `__test__/*.test.mjs`, `tests/*.test.js` | JS tests | Test rules |
 | `tests/fixtures/` | Test fixture data | Do not flag for code quality |
-| `__test__/*.spec.ts` | JS/N-API binding tests | Different rules than Rust code |
-| `target/` | Build output | Skip entirely |
-| `node_modules/` | JS dependencies | Skip entirely |
-| `*.lock` | Lock files (Cargo.lock, yarn.lock) | Skip unless security concern |
-| `benches/` | Benchmarks | Allow performance-specific patterns |
+| `bench/` | Benchmarks and parity scenarios | Allow performance-specific patterns |
+| `node_modules/`, `.blood/`, `npm/` | Dependencies and build output | Skip entirely |
+| `package.lock` | Blood lockfile | Skip unless security concern |
 
 ---
 
@@ -99,12 +99,8 @@ These rules are mandatory. Violations produce unreliable reviews.
 
 The following patterns are intentional in this codebase. Do not report them as issues:
 
-- **`unsafe` blocks with documented `// SAFETY:` comments** — These have been reviewed and justified.
-- **`unwrap()` / `expect()` in test code** (`#[cfg(test)]` or `tests/` directory) — Standard test practice.
-- **`#[allow(clippy::...)]` annotations** — Assume intentional suppression with good reason.
-- **`transmute` in the semantic analyzer** — Documented lifetime management pattern for Oxc integration. See `src/semantic/analyzer.rs`.
-- **Generated code or macro output** — Do not review generated artifacts for style.
-- **`cfg(test)` modules** — Test-only code follows relaxed rules.
+- **Documented performance choices** — such as parallel parsing and the memoised speculative parses.
+- **Generated code** (`index.js`, `index.d.ts`) — Do not review for style.
 
 ---
 

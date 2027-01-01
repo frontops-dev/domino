@@ -1,0 +1,489 @@
+namespace domino
+
+/// Largest git output we keep (512 MB). Above `MAX_LOCKFILE_BYTES`, so any lockfile we accept
+/// can also be read from the base revision.
+priv const MAX_GIT_OUTPUT_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+
+/// Most bytes of paths per `git diff --text` call, well under the shortest command line limit.
+priv const MAX_DIFF_PATH_BYTES: u64 = 16384u64
+
+/// Run a git command in `repo_path` and return its Output (does not fail on non-zero exit).
+/// `core.quotePath=false` keeps non-ASCII paths readable whatever the user configured.
+pub fn run_git(repo_path: str, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { DominoError } {
+    let cmd = std.sys.command("git")
+    let full_args: Vec<str> = ["-c", "core.quotePath=false"]
+    full_args.append_move(move args)
+    cmd.args = move full_args
+    cmd.cwd = repo_path.clone()
+    let out: std.sys.BytesOutput = try { std.sys.run_bytes(cmd, MAX_GIT_OUTPUT_BYTES)? } catch {
+        std.sys.IoError { kind, .. } => fail DominoError { message: "Failed to execute git command: ${kind.message()}" }
+    }
+    if out.truncated {
+        let mb: u64 = MAX_GIT_OUTPUT_BYTES / (1024u64 * 1024u64)
+        fail DominoError { message: "Git output exceeds the ${mb} MB limit; compare against a closer base commit" }
+    }
+    std.sys.Output {
+        status: out.status,
+        stdout: std.text.from_utf8_lossy(out.stdout.view_of()),
+        stderr: std.text.from_utf8_lossy(out.stderr.view_of()),
+        elapsed_ms: out.elapsed_ms,
+    }
+}
+
+pub fn git_succeeded(out: std.sys.Output) -> bool {
+    match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+/// Detect the default branch (tries origin/main, then origin/master, fallback origin/main).
+pub fn detect_default_branch(repo_path: str) -> str needs { std.sys.Process } {
+    let ok_main: bool = try {
+        let out = run_git(repo_path, ["rev-parse", "--verify", "origin/main"])?
+        git_succeeded(out)
+    } catch { DominoError { .. } => false }
+    if ok_main { return "origin/main" }
+
+    let ok_master: bool = try {
+        let out = run_git(repo_path, ["rev-parse", "--verify", "origin/master"])?
+        git_succeeded(out)
+    } catch { DominoError { .. } => false }
+    if ok_master { return "origin/master" }
+
+    "origin/main"
+}
+
+/// Reject git ref strings that could be interpreted as git CLI flags (leading `-`)
+/// or contain NUL / newline control characters.
+pub fn validate_git_ref(reference: str) fails { DominoError } {
+    if reference.is_empty() {
+        fail DominoError { message: "Invalid git ref: ref cannot be empty" }
+    }
+    if reference.byte(0u64) == 45u8 {
+        fail DominoError { message: "Invalid git ref '${reference}': refs starting with '-' are not allowed" }
+    }
+    let n: u64 = reference.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = reference.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            fail DominoError { message: "Invalid git ref: control characters are not allowed" }
+        }
+        i += 1u64
+    }
+}
+
+priv fn resolve_ref(repo_path: str, reference: str) -> str needs { std.sys.Process } fails { DominoError } {
+    validate_git_ref(reference)?
+    let out = run_git(repo_path, ["rev-parse", "--verify", reference.clone()])?
+    if !git_succeeded(out) {
+        fail DominoError { message: "Git rev-parse failed for '${reference}': ${out.stderr}" }
+    }
+    out.stdout.trim()
+}
+
+pub fn get_merge_base(repo_path: str, base: str, head: str) -> str needs { std.sys.Process } fails { DominoError } {
+    validate_git_ref(base)?
+    validate_git_ref(head)?
+    let out = run_git(repo_path, ["merge-base", "--", base.clone(), head.clone()])?
+    if git_succeeded(out) {
+        let oid: str = out.stdout.trim()
+        if !oid.is_empty() { return oid }
+    }
+    resolve_ref(repo_path, base)?
+}
+
+/// Diff `base` against `head` or the working tree. With `text_paths`, only those files are diffed,
+/// line by line even where git considers them binary.
+pub fn get_diff(repo_path: str, base: str, head: Option<str>, move text_paths: Vec<str>) -> str needs { std.sys.Process } fails { DominoError } {
+    validate_git_ref(base)?
+    // Pin the output format: user config may drop the prefixes, add colors, join hunks or run
+    // another differ
+    let args: Vec<str> = [
+        "--literal-pathspecs", "diff", "--unified=0", "--inter-hunk-context=0", "--relative",
+        "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
+    ]
+    if !text_paths.is_empty() { args.push("--text") }
+    match head {
+        .Some(h) => {
+            validate_git_ref(h)?
+            args.push("${base}..${h}")
+        }
+        .None => args.push(base.clone())
+    }
+    args.push("--")
+    args.append_move(move text_paths)
+    let out = run_git(repo_path, move args)?
+    if !git_succeeded(out) {
+        fail DominoError { message: "Git diff failed for base '${base}': ${out.stderr}" }
+    }
+    out.stdout
+}
+
+/// Read file contents at a given git revision (relative to `repo_path`).
+/// Returns `.None` when the file did not exist at that revision.
+pub fn get_file_at_revision(repo_path: str, revision: str, path: str) -> Option<str> needs { std.sys.Process } fails { DominoError } {
+    validate_git_ref(revision)?
+    let spec: str = "${revision}:./${path}"
+    let out = run_git(repo_path, ["show", spec])?
+    if !git_succeeded(out) {
+        return .None
+    }
+    .Some(out.stdout)
+}
+
+/// Get changed files and merge-base SHA.
+pub fn get_changed_files(repo_path: str, base: str, head: Option<str>) -> (Vec<ChangedFile>, str) needs { std.sys.Process } fails { DominoError } {
+    let diff_base: str = match head {
+        .Some(_) => resolve_ref(repo_path, base)?
+        .None => get_merge_base(repo_path, base, "HEAD")?
+    }
+    let diff: str = get_diff(repo_path, diff_base, head, [])?
+    let files: Vec<ChangedFile> = []
+    let binary_sources: Vec<ChangedFile> = []
+    parse_diff_into(diff, mut files, mut binary_sources)
+    if !binary_sources.is_empty() {
+        let as_text: Vec<ChangedFile> = diff_as_text(repo_path, diff_base, head, binary_sources)?
+        let found: Set<str> = Set.with_capacity(as_text.len())
+        let i: u64 = 0u64
+        while i < as_text.len() {
+            let _ = found.insert(as_text[i].file_path.clone())
+            i += 1u64
+        }
+        files.append_move(move as_text)
+        // Never lose a changed file, whatever the second diff says
+        while !binary_sources.is_empty() {
+            let cf: ChangedFile = try { binary_sources.pop()? } catch { NotFound { .. } => break }
+            if !found.contains(cf.file_path) { files.push(move cf) }
+        }
+    }
+    (move files, diff_base)
+}
+
+/// The changed lines of source files git reports as binary: a NUL byte, or `-diff` in
+/// `.gitattributes`. Everything else stays binary, so a large image never becomes a huge diff.
+priv fn diff_as_text(
+    repo_path: str,
+    base: str,
+    head: Option<str>,
+    files: Vec<ChangedFile>,
+) -> Vec<ChangedFile> needs { std.sys.Process } fails { DominoError } {
+    let out: Vec<ChangedFile> = []
+    let i: u64 = 0u64
+    while i < files.len() {
+        let paths: Vec<str> = []
+        let size: u64 = 0u64
+        while i < files.len() && (paths.is_empty() || size + files[i].file_path.len() < MAX_DIFF_PATH_BYTES) {
+            size += files[i].file_path.len() + 1u64
+            paths.push(files[i].file_path.clone())
+            i += 1u64
+        }
+        let diff: str = get_diff(repo_path, base, head, move paths)?
+        out.append_move(parse_diff(diff))
+    }
+    out
+}
+
+/// Fast byte-level parser for unified=0 git diffs.
+pub fn parse_diff(diff: str) -> Vec<ChangedFile> {
+    let files: Vec<ChangedFile> = []
+    let binary_sources: Vec<ChangedFile> = []
+    parse_diff_into(diff, mut files, mut binary_sources)
+    files.append_move(move binary_sources)
+    files
+}
+
+/// Like `parse_diff`, but source files without hunks because git calls them binary go to
+/// `binary_sources`.
+priv fn parse_diff_into(diff: str, mut files: Vec<ChangedFile>, mut binary_sources: Vec<ChangedFile>) {
+    let n: u64 = diff.len()
+    let needle: str = "diff --git "
+    let pos: u64 = 0u64
+    let starts: Vec<u64> = []
+
+    while pos < n {
+        let found: Option<u64> = try { .Some(diff.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(idx) = found else { break }
+        if idx == 0u64 || diff.byte(idx - 1u64) == 10u8 {
+            starts.push(idx)
+        }
+        pos = idx + needle.len()
+    }
+
+    let k: u64 = 0u64
+    let count: u64 = starts.len()
+    while k < count {
+        let seg_start: u64 = starts[k]
+        let seg_end: u64 = if k + 1u64 < count { starts[k + 1u64] } else { n }
+        let chunk: str = diff[seg_start..seg_end]
+        parse_single_file_diff(chunk, mut files, mut binary_sources)
+        k += 1u64
+    }
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c != 34u8 { out.push_byte(c) }
+        i += 1u64
+    }
+    let res: str = try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+    res.trim()
+}
+
+/// A path as git prints it: in double quotes with C escapes when it contains a quote, a backslash
+/// or a control character, otherwise verbatim.
+priv fn unquote_git_path(s: str) -> str {
+    if s.len() < 2u64 || !s.starts_with("\"") || !s.ends_with("\"") { return s.clone() }
+    let inner: str = s[1u64..s.len() - 1u64].clone()
+    unescape_git_path(inner)
+}
+
+priv fn unescape_git_path(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        i += 1u64
+        if c != 92u8 || i >= n {
+            out.push_byte(c)
+            continue
+        }
+        let e: u8 = s.byte(i)
+        if e >= 48u8 && e <= 51u8 && i + 2u64 < n {
+            // Three octal digits, at most \377
+            let d1: u8 = s.byte(i + 1u64)
+            let d2: u8 = s.byte(i + 2u64)
+            if d1 >= 48u8 && d1 <= 55u8 && d2 >= 48u8 && d2 <= 55u8 {
+                out.push_byte((e - 48u8) * 64u8 + (d1 - 48u8) * 8u8 + (d2 - 48u8))
+                i += 3u64
+                continue
+            }
+        }
+        // \a \b \t \n \v \f \r; anything else, such as \" and \\, stands for itself
+        let decoded: u8 = if e == 97u8 {
+            7u8
+        } else if e == 98u8 {
+            8u8
+        } else if e == 116u8 {
+            9u8
+        } else if e == 110u8 {
+            10u8
+        } else if e == 118u8 {
+            11u8
+        } else if e == 102u8 {
+            12u8
+        } else if e == 114u8 {
+            13u8
+        } else {
+            e
+        }
+        out.push_byte(decoded)
+        i += 1u64
+    }
+    bytes_to_str_or(out, s)
+}
+
+/// The path of a header whose two halves name the same file, which only renames and copies do not.
+/// Splitting in the middle is exact even when the path itself contains ` b/`.
+priv fn extract_same_path(first_line: str) -> Option<str> {
+    let prefix: str = "diff --git "
+    if !first_line.starts_with(prefix) { return .None }
+    let rest: str = first_line[prefix.len()..first_line.len()].clone()
+    if rest.len() % 2u64 == 0u64 { return .None }
+    let mid: u64 = rest.len() / 2u64
+    // Skip `a/` or `"a/`
+    let quoted: bool = rest.starts_with("\"")
+    let skip: u64 = if quoted { 3u64 } else { 2u64 }
+    if mid <= skip || rest.byte(mid) != 32u8 { return .None }
+    // Not the middle of a rename, where the slice below could split a character
+    if rest.byte(mid + skip - 1u64) != 98u8 || rest.byte(mid + skip) != 47u8 { return .None }
+    let old_half: str = rest[skip..mid].clone()
+    let new_half: str = rest[mid + 1u64 + skip..rest.len()].clone()
+    if old_half != new_half { return .None }
+    if !quoted { return .Some(move old_half) }
+    if !old_half.ends_with("\"") { return .None }
+    let escaped: str = old_half[0u64..old_half.len() - 1u64].clone()
+    .Some(unescape_git_path(escaped))
+}
+
+priv fn extract_diff_header_path(first_line: str) -> Option<str> {
+    if extract_same_path(first_line) is .Some(path) { return .Some(move path) }
+    // Format: `diff --git a/path b/path` or `diff --git "a/path" "b/path"`
+    let a_pos_opt: Option<u64> = try { .Some(first_line.find(" a/")?) } catch { NotFound { .. } => .None }
+    let start: u64 = match a_pos_opt {
+        .Some(p) => p + 3u64
+        .None => {
+            let qa_opt: Option<u64> = try { .Some(first_line.find("\"a/")?) } catch { NotFound { .. } => .None }
+            let .Some(qp) = qa_opt else { return .None }
+            qp + 3u64
+        }
+    }
+    // Find last `" b/` or ` b/`
+    let b_pos: Option<u64> = find_last_b_marker(first_line, start)
+    let .Some(end_idx) = b_pos else { return .None }
+    if end_idx < start { return .None }
+    .Some(strip_quotes(first_line[start..end_idx]))
+}
+
+priv fn find_last_b_marker(line: str, from: u64) -> Option<u64> {
+    let n: u64 = line.len()
+    let found: Option<u64> = .None
+    let i: u64 = from
+    while i + 2u64 < n {
+        let c: u8 = line.byte(i)
+        if (c == 32u8 || c == 34u8) && line.byte(i + 1u64) == 98u8 && line.byte(i + 2u64) == 47u8 {
+            found = .Some(i)
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn parse_u64_at(line: str, mut at: u64) -> (Option<u64>, u64) {
+    let n: u64 = line.len()
+    let start: u64 = at
+    let val: u64 = 0u64
+    while at < n {
+        let c: u8 = line.byte(at)
+        if c >= 48u8 && c <= 57u8 {
+            val = val * 10u64 + (c - 48u8).to_u64()
+            at += 1u64
+        } else {
+            break
+        }
+    }
+    if at == start { return (.None, at) }
+    (.Some(val), at)
+}
+
+/// Push the changed lines of a hunk. Returns whether the hunk only deletes lines.
+priv fn parse_hunk_header(line: str, mut changed_lines: Vec<u64>) -> bool {
+    // Format: `@@ -X[,Y] +Z[,W] @@...`
+    if !line.starts_with("@@ -") { return false }
+    let at: u64 = 4u64
+    let (old_start_opt, at1) = parse_u64_at(line, mut at)
+    let .Some(old_start) = old_start_opt else { return false }
+    let at2: u64 = at1
+    let old_count: u64 = 1u64
+    if at2 < line.len() && line.byte(at2) == 44u8 {
+        let next_pos: u64 = at2 + 1u64
+        let (oc_opt, at3) = parse_u64_at(line, mut next_pos)
+        let .Some(oc) = oc_opt else { return false }
+        old_count = oc
+        at2 = at3
+    }
+    if at2 + 1u64 >= line.len() || line.byte(at2) != 32u8 || line.byte(at2 + 1u64) != 43u8 {
+        return false
+    }
+    let plus_pos: u64 = at2 + 2u64
+    let (new_start_opt, at4) = parse_u64_at(line, mut plus_pos)
+    let .Some(new_start) = new_start_opt else { return false }
+    let at5: u64 = at4
+    let new_count: u64 = 1u64
+    if at5 < line.len() && line.byte(at5) == 44u8 {
+        let next_pos2: u64 = at5 + 1u64
+        let (nc_opt, at6) = parse_u64_at(line, mut next_pos2)
+        let .Some(nc) = nc_opt else { return false }
+        new_count = nc
+        at5 = at6
+    }
+    if at5 + 2u64 >= line.len() || line.byte(at5) != 32u8 || line.byte(at5 + 1u64) != 64u8 || line.byte(at5 + 2u64) != 64u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < new_count {
+        changed_lines.push(new_start + i)
+        i += 1u64
+    }
+    new_count == 0u64 && old_count > 0u64
+}
+
+priv fn parse_single_file_diff(file_diff: str, mut out: Vec<ChangedFile>, mut binary_sources: Vec<ChangedFile>) {
+    let lines: Vec<str> = file_diff.lines()
+    if lines.is_empty() { return }
+    let .Some(header_path) = extract_diff_header_path(lines[0u64]) else { return }
+
+    let new_path: Option<str> = .None
+    let renamed_from: Option<str> = .None
+    let is_binary: bool = false
+    let is_added_or_deleted: bool = false
+    let changed_lines: Vec<u64> = []
+    let has_deletions: bool = false
+
+    let i: u64 = 1u64
+    let n: u64 = lines.len()
+    while i < n {
+        let line: str = lines[i]
+        if line.starts_with("@@ -") {
+            if parse_hunk_header(line, mut changed_lines) { has_deletions = true }
+        } else if line.starts_with("rename to ") {
+            if new_path.is_none() {
+                let printed: str = line[10u64..line.len()].clone()
+                new_path = .Some(unquote_git_path(printed))
+            }
+        } else if line.starts_with("copy to ") {
+            if new_path.is_none() {
+                let printed: str = line[8u64..line.len()].clone()
+                new_path = .Some(unquote_git_path(printed))
+            }
+        } else if line.starts_with("rename from ") {
+            if renamed_from.is_none() {
+                let printed: str = line[12u64..line.len()].clone()
+                renamed_from = .Some(unquote_git_path(printed))
+            }
+        } else if line.starts_with("Binary files") {
+            is_binary = true
+        } else if line.starts_with("new file mode ") || line.starts_with("deleted file mode ") {
+            is_added_or_deleted = true
+        }
+        i += 1u64
+    }
+
+    let is_rename_or_copy: bool = new_path.is_some()
+    let final_path: str = match new_path {
+        .Some(np) => np
+        .None => header_path
+    }
+
+    if changed_lines.is_empty() {
+        if renamed_from.is_some() {
+            // Keep a file that only moved. The comparison with its old path finds what it lost.
+        } else if is_rename_or_copy {
+            changed_lines.push(1u64)
+        } else if has_deletions {
+            // Keep deletion-only file
+        } else if is_binary || is_added_or_deleted {
+            // Keep binary file, and an empty file that came or went
+        } else {
+            return
+        }
+    }
+
+    let is_binary_source: bool = is_binary && is_source_file(final_path)
+    let entries: Vec<ChangedFile> = []
+    entries.push(ChangedFile {
+        file_path: move final_path,
+        changed_lines: move changed_lines,
+        old_path: renamed_from.clone(),
+    })
+
+    if renamed_from is .Some(old_path) {
+        entries.push(ChangedFile {
+            file_path: move old_path,
+            changed_lines: [],
+            old_path: .None,
+        })
+    }
+
+    if is_binary_source {
+        binary_sources.append_move(move entries)
+    } else {
+        out.append_move(move entries)
+    }
+}

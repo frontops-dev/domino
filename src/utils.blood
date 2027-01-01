@@ -1,0 +1,771 @@
+namespace domino
+
+/// Drop a leading UTF-8 BOM (U+FEFF) if present.
+pub fn strip_bom(source: str) -> str {
+    if source.len() >= 3u64
+        && source.byte(0u64) == 0xEFu8
+        && source.byte(1u64) == 0xBBu8
+        && source.byte(2u64) == 0xBFu8
+    {
+        return source[3u64..source.len()].clone()
+    }
+    source.clone()
+}
+
+/// Check if a file path has a TypeScript/JavaScript source extension.
+pub fn is_source_file(path: str) -> bool {
+    let ext_opt: Option<view str> = path_extension(path)
+    let .Some(ext) = ext_opt else { return false }
+    ext == "ts"
+        || ext == "tsx"
+        || ext == "mts"
+        || ext == "cts"
+        || ext == "js"
+        || ext == "jsx"
+        || ext == "mjs"
+        || ext == "cjs"
+}
+
+/// Normalize Windows backslashes (`\`) to forward slashes (`/`) and strip
+/// Windows verbatim `\\?\` (`//?/`) prefixes. Fast-paths POSIX strings with
+/// no backslashes or verbatim prefix.
+pub fn to_slash(p: str) -> str {
+    let has_bs: bool = p.contains("\\")
+    if !has_bs {
+        if p.starts_with("//?/") {
+            return p[4u64..p.len()].clone()
+        }
+        return p.clone()
+    }
+    let out: Vec<u8> = Vec.with_capacity(p.len())
+    let i: u64 = 0u64
+    let n: u64 = p.len()
+    while i < n {
+        let b: u8 = p.byte(i)
+        if b == 92u8 {
+            out.push(47u8)
+        } else {
+            out.push(b)
+        }
+        i += 1u64
+    }
+    let s: str = str.from_utf8(out) ?? p.clone()
+    if s.starts_with("//?/") {
+        return s[4u64..s.len()].clone()
+    }
+    s
+}
+
+/// True if `p` is an absolute POSIX path (`/foo`) or Windows path (`C:/foo`, `C:\foo`, `\\server\share`).
+pub fn is_abs_path(p: str) -> bool {
+    let n: u64 = p.len()
+    if n == 0u64 { return false }
+    let b0: u8 = p.byte(0u64)
+    if b0 == 47u8 || b0 == 92u8 { return true }
+    if n >= 3u64 && p.byte(1u64) == 58u8 {
+        let b2: u8 = p.byte(2u64)
+        if b2 == 47u8 || b2 == 92u8 { return true }
+    }
+    false
+}
+
+/// Normalize a path using forward slashes (`/`) on all platforms.
+pub fn path_normalize(p: str) -> str {
+    to_slash(std.path.normalize(to_slash(p)))
+}
+
+pub fn path_file_name(p: str) -> Option<view str> {
+    let n: u64 = p.len()
+    let end: u64 = n
+    while end > 0u64 && (p.byte(end - 1u64) == 47u8 || p.byte(end - 1u64) == 92u8) {
+        end -= 1u64
+    }
+    if end == 0u64 { return .None }
+    let i: u64 = end
+    while i > 0u64 {
+        let b: u8 = p.byte(i - 1u64)
+        if b == 47u8 || b == 92u8 {
+            return .Some(p[i..end])
+        }
+        i -= 1u64
+    }
+    .Some(p[0u64..end])
+}
+
+pub fn path_extension(p: str) -> Option<view str> {
+    let .Some(name) = path_file_name(p) else { return .None }
+    let n: u64 = name.len()
+    if n == 0u64 { return .None }
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == 46u8 {
+            if i == 0u64 { return .None }
+            return .Some(name[i + 1u64..n])
+        }
+    }
+    .None
+}
+
+pub fn path_parent(p: str) -> Option<str> {
+    let s: str = to_slash(p)
+    let n: u64 = s.len()
+    let end: u64 = n
+    while end > 1u64 && s.byte(end - 1u64) == 47u8 {
+        // Keep Windows drive root `C:/` intact
+        if end == 3u64 && s.byte(1u64) == 58u8 {
+            break
+        }
+        end -= 1u64
+    }
+    if end == 0u64 { return .None }
+    if end == 1u64 && s.byte(0u64) == 47u8 { return .None }
+    if end == 3u64 && s.byte(1u64) == 58u8 && s.byte(2u64) == 47u8 { return .None }
+    let i: u64 = end
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == 47u8 {
+            if i == 0u64 { return .Some("/") }
+            if i == 2u64 && s.byte(1u64) == 58u8 {
+                return .Some(s[0u64..3u64].clone())
+            }
+            return .Some(s[0u64..i].clone())
+        }
+    }
+    .Some("")
+}
+
+pub fn path_join(base: str, child: str) -> str {
+    let c: str = to_slash(child)
+    if c.len() == 0u64 { return to_slash(base) }
+    if is_abs_path(c) { return c }
+    let b: str = to_slash(base)
+    if b.len() == 0u64 || b == "." { return c }
+    if b.byte(b.len() - 1u64) == 47u8 {
+        return "${b}${c}"
+    }
+    "${b}/${c}"
+}
+
+pub fn trim_trailing_slash(p: str) -> str {
+    let s: str = to_slash(p)
+    let end: u64 = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == 47u8 {
+        if end == 3u64 && s.byte(1u64) == 58u8 {
+            break
+        }
+        end -= 1u64
+    }
+    if end == s.len() { return s }
+    s[0u64..end].clone()
+}
+
+pub fn normalize_rel_path(p: str) -> str {
+    let norm: str = path_normalize(p)
+    if norm == "." { return "" }
+    if norm.starts_with("./") {
+        return norm[2u64..norm.len()].clone()
+    }
+    norm
+}
+
+/// Normalized form of a project directory: relative to `cwd` when it lies inside, `""` for `cwd`.
+pub fn workspace_relative_dir(dir: str, cwd: str) -> str {
+    let norm: str = normalize_rel_path(dir)
+    strip_prefix_path(norm, cwd) ?? norm
+}
+
+/// Segment-aware path prefix check (matches Rust's `Path::starts_with`).
+pub fn path_starts_with(path: str, prefix: str) -> bool {
+    let p_len: u64 = prefix.len()
+    if p_len == 0u64 { return true }
+    let norm_path: str = to_slash(path)
+    let trimmed: str = trim_trailing_slash(prefix)
+    let t_len: u64 = trimmed.len()
+    if t_len == 0u64 { return true }
+    if trimmed == "/" { return norm_path.len() > 0u64 && norm_path.byte(0u64) == 47u8 }
+    if norm_path == trimmed { return true }
+    if trimmed.byte(t_len - 1u64) == 47u8 {
+        return norm_path.starts_with(trimmed)
+    }
+    norm_path.len() > t_len && norm_path.starts_with(trimmed) && norm_path.byte(t_len) == 47u8
+}
+
+/// Segment-aware path strip_prefix (matches Rust's `Path::strip_prefix`).
+pub fn strip_prefix_path(path: str, prefix: str) -> Option<str> {
+    let norm_path: str = to_slash(path)
+    if prefix.len() == 0u64 { return .Some(norm_path) }
+    let trimmed: str = trim_trailing_slash(prefix)
+    let t_len: u64 = trimmed.len()
+    if t_len == 0u64 { return .Some(norm_path) }
+    if trimmed == "/" {
+        if norm_path.len() > 0u64 && norm_path.byte(0u64) == 47u8 {
+            return .Some(norm_path[1u64..norm_path.len()].clone())
+        }
+        return .None
+    }
+    if norm_path == trimmed { return .Some("") }
+    if trimmed.byte(t_len - 1u64) == 47u8 {
+        if norm_path.starts_with(trimmed) {
+            return .Some(norm_path[t_len..norm_path.len()].clone())
+        }
+        return .None
+    }
+    if norm_path.len() > t_len && norm_path.starts_with(trimmed) && norm_path.byte(t_len) == 47u8 {
+        return .Some(norm_path[t_len + 1u64..norm_path.len()].clone())
+    }
+    .None
+}
+
+/// Resolve a workspace root to its absolute, canonical (symlink-free) form.
+pub fn canonical_workspace_root(cwd: str) -> str needs { std.sys.Fs } fails { DominoError } {
+    let target: str = if cwd.len() == 0u64 { "." } else { cwd }
+    let resolved: str = try { std.path.resolve(target)? } catch {
+        std.sys.IoError { .. } => fail DominoError { message: "cannot resolve workspace root ${cwd}" }
+    }
+    let ok: bool = try { std.sys.Fs.exists(resolved)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        fail DominoError { message: "cannot resolve workspace root ${cwd}: does not exist" }
+    }
+    trim_trailing_slash(to_slash(resolved))
+}
+
+/// Check if a path is an existing regular file (follows symlinks).
+pub fn is_existing_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    if st.kind is .File { return true }
+    if !(st.kind is .Symlink) { return false }
+    let resolved: str = try { std.path.resolve(path)? } catch { std.sys.IoError { .. } => return false }
+    let st2: std.sys.Stat = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return false }
+    st2.kind is .File
+}
+
+/// Check if a path is an existing directory (follows symlinks).
+pub fn is_existing_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    if st.kind is .Dir { return true }
+    if !(st.kind is .Symlink) { return false }
+    let resolved: str = try { std.path.resolve(path)? } catch { std.sys.IoError { .. } => return false }
+    let st2: std.sys.Stat = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return false }
+    st2.kind is .Dir
+}
+
+/// Check if anything exists at path.
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Read a text file, replacing invalid UTF-8 with U+FFFD as TypeScript and bundlers do: a stray
+/// Latin-1 byte must not make the file disappear. Newlines are kept, so line numbers hold.
+pub fn read_text_lossy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: Vec<u8> = std.sys.Fs.read(path)?
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Position of the first `**/` at or after `from` that starts a path segment.
+priv fn find_globstar_dir(pat: str, from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i + 3u64 <= pat.len() {
+        let starts_segment: bool = i == 0u64 || pat.byte(i - 1u64) == 47u8
+        if starts_segment && pat.byte(i) == 42u8 && pat.byte(i + 1u64) == 42u8 && pat.byte(i + 2u64) == 47u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Flat match that also lets every `**/` from `from` on stand for zero directories, which the
+/// flat matcher alone cannot express (`a/**/b` must match `a/b`).
+priv fn glob_match_flat_from(pat: str, from: u64, text: str) -> bool {
+    let .Some(at) = find_globstar_dir(pat, from) else {
+        let opts = walk.GlobOptions { case_insensitive: false, cross_separator: true }
+        return walk.glob_at_bytes_with(pat, text, opts)
+    }
+    if glob_match_flat_from(pat, at + 3u64, text) { return true }
+    let head: str = pat[0u64..at].clone()
+    let tail: str = pat[at + 3u64..pat.len()].clone()
+    glob_match_flat_from("${head}${tail}", at, text)
+}
+
+/// Glob match where `*`, `?`, `[...]` can cross `/` (matches Rust `glob::Pattern` with `require_literal_separator: false`).
+pub fn glob_match_cross_sep(pat: str, text: str) -> bool {
+    if has_extglob(pat) { return glob_match_extended(pat, text, true) }
+    if glob_match_flat_from(pat, 0u64, text) { return true }
+    pat.contains("**/") && glob_match_literal_sep(pat, text)
+}
+
+/// Glob match where `*` stays within `/` segments, `**` spans segments, and `{a,b}` expands.
+pub fn glob_match_literal_sep(pat: str, text: str) -> bool {
+    if has_extglob(pat) { return glob_match_extended(pat, text, false) }
+    let opts = walk.GlobOptions { case_insensitive: false, cross_separator: false }
+    walk.glob_at_bytes_with(pat, text, opts)
+}
+
+/// True for `?(`, `*(`, `+(`, `@(` and `!(`, which the walk matcher reads literally.
+pub fn has_extglob(pat: str) -> bool {
+    let i: u64 = 1u64
+    while i < pat.len() {
+        if pat.byte(i) == 40u8 && is_extglob_kind(pat.byte(i - 1u64)) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_extglob_kind(c: u8) -> bool {
+    c == 63u8 || c == 42u8 || c == 43u8 || c == 64u8 || c == 33u8
+}
+
+/// Glob match as minimatch does it: `*` stays inside a segment, `**` spans segments, and braces,
+/// `[classes]` and extglobs such as `+(a|b)` work.
+pub fn glob_match_minimatch(pat: str, text: str) -> bool {
+    glob_match_extended(pat, text, false)
+}
+
+priv fn glob_match_extended(pat: str, text: str, cross: bool) -> bool {
+    let starts: Vec<u64> = [0u64]
+    let ends: Vec<u64> = glob_run(pat, 0u64, pat.len(), text, starts, true, cross)
+    let i: u64 = 0u64
+    while i < ends.len() {
+        if ends[i] == text.len() { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Match a tsconfig `exclude` entry: only `*`, `?` and `**` are special, and a match on a
+/// directory covers everything below it.
+pub fn glob_match_tsconfig(pat: str, text: str) -> bool {
+    let starts: Vec<u64> = [0u64]
+    let ends: Vec<u64> = glob_run(pat, 0u64, pat.len(), text, starts, false, false)
+    let i: u64 = 0u64
+    while i < ends.len() {
+        if ends[i] == text.len() || text.byte(ends[i]) == 47u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Match `pat[from..to]` from each offset in `starts`; returns every offset in `text` a match can
+/// end at. Both lists are sorted and unique. Tracking offsets instead of backtracking keeps nested
+/// groups polynomial.
+priv fn glob_run(
+    pat: str,
+    from: u64,
+    to: u64,
+    text: str,
+    starts: Vec<u64>,
+    extended: bool,
+    cross: bool,
+) -> Vec<u64> {
+    let n: u64 = text.len()
+    let at: Vec<u64> = starts.clone()
+    let p: u64 = from
+    while p < to && !at.is_empty() {
+        let c: u8 = pat.byte(p)
+        if extended && p + 1u64 < to && pat.byte(p + 1u64) == 40u8 && is_extglob_kind(c) {
+            let bounds: Vec<u64> = glob_group_bounds(pat, p + 1u64, to, 41u8, 124u8)
+            if !bounds.is_empty() {
+                at = glob_group(c, pat, bounds, text, at, cross)
+                p = bounds[bounds.len() - 1u64] + 1u64
+                continue
+            }
+        }
+        if extended && c == 123u8 {
+            let bounds: Vec<u64> = glob_group_bounds(pat, p, to, 125u8, 44u8)
+            // Without a comma the braces are literal
+            if bounds.len() > 2u64 {
+                at = glob_group(64u8, pat, bounds, text, at, cross)
+                p = bounds[bounds.len() - 1u64] + 1u64
+                continue
+            }
+        }
+        if extended && c == 91u8 {
+            let close: u64 = glob_class_end(pat, p, to)
+            if close > 0u64 {
+                at = glob_step_class(pat, p, close, text, at)
+                p = close + 1u64
+                continue
+            }
+        }
+        if c == 42u8 {
+            let q: u64 = p + 1u64
+            while q < to && pat.byte(q) == 42u8 {
+                // The last star of `**(a)` opens a group
+                if extended && q + 1u64 < to && pat.byte(q + 1u64) == 40u8 { break }
+                q += 1u64
+            }
+            if q - p == 2u64 && glob_starts_segment(pat, p, extended) && (q == to || pat.byte(q) == 47u8) {
+                at = glob_step_globstar(text, at, q < to)
+                p = if q < to { q + 1u64 } else { q }
+            } else {
+                at = glob_step_star(text, at, cross)
+                p = q
+            }
+            continue
+        }
+        if c == 63u8 {
+            let next: Vec<u64> = []
+            let i: u64 = 0u64
+            while i < at.len() {
+                let s: u64 = at[i]
+                if s < n && (cross || text.byte(s) != 47u8) { next.push(glob_next_char(text, s)) }
+                i += 1u64
+            }
+            at = move next
+            p += 1u64
+            continue
+        }
+        let lit: u8 = c
+        if extended && c == 92u8 && p + 1u64 < to {
+            p += 1u64
+            lit = pat.byte(p)
+        }
+        if at.len() == 1u64 {
+            let s: u64 = at[0u64]
+            if s >= n || text.byte(s) != lit { return [] }
+            at[0u64] = s + 1u64
+        } else {
+            let next: Vec<u64> = []
+            let i: u64 = 0u64
+            while i < at.len() {
+                let s: u64 = at[i]
+                if s < n && text.byte(s) == lit { next.push(s + 1u64) }
+                i += 1u64
+            }
+            at = move next
+        }
+        p += 1u64
+    }
+    at
+}
+
+/// True when the pattern position `p` starts a path segment, or an alternative of a brace group.
+priv fn glob_starts_segment(pat: str, p: u64, extended: bool) -> bool {
+    if p == 0u64 { return true }
+    let prev: u8 = pat.byte(p - 1u64)
+    prev == 47u8 || (extended && (prev == 123u8 || prev == 44u8))
+}
+
+/// Offset after the UTF-8 character at `s`.
+priv fn glob_next_char(text: str, s: u64) -> u64 {
+    let e: u64 = s + 1u64
+    while e < text.len() && (text.byte(e) & 0xC0u8) == 0x80u8 {
+        e += 1u64
+    }
+    e
+}
+
+/// `*`: every offset up to the end of the segment.
+priv fn glob_step_star(text: str, at: Vec<u64>, cross: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let next: u64 = 0u64
+    let i: u64 = 0u64
+    while i < at.len() {
+        let e: u64 = at[i]
+        // An offset below `next` lies in a segment that is already covered
+        if e >= next {
+            while e <= text.len() {
+                out.push(e)
+                if e < text.len() && text.byte(e) == 47u8 && !cross { break }
+                e += 1u64
+            }
+            next = out[out.len() - 1u64] + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// `**/` (any number of directories, also none) or a final `**` (anything). `at` is not empty.
+priv fn glob_step_globstar(text: str, at: Vec<u64>, directories: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let first: u64 = at[0u64]
+    let k: u64 = 0u64
+    let e: u64 = first
+    while e <= text.len() {
+        let is_start: bool = k < at.len() && at[k] == e
+        if is_start { k += 1u64 }
+        if !directories || is_start || (e > first && text.byte(e - 1u64) == 47u8) { out.push(e) }
+        e += 1u64
+    }
+    out
+}
+
+/// Offset of the `]` closing the class at `open`, 0 when it is not a class.
+priv fn glob_class_end(pat: str, open: u64, to: u64) -> u64 {
+    let i: u64 = open + 1u64
+    if i < to && (pat.byte(i) == 33u8 || pat.byte(i) == 94u8) { i += 1u64 }
+    let first: u64 = i
+    while i < to {
+        let c: u8 = pat.byte(i)
+        if c == 47u8 { return 0u64 }
+        if c == 93u8 && i > first { return i }
+        i += 1u64
+    }
+    0u64
+}
+
+/// `[...]`: one character. Members are compared as bytes, so only ASCII ones can match.
+priv fn glob_step_class(pat: str, open: u64, close: u64, text: str, at: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let from: u64 = open + 1u64
+    let negated: bool = pat.byte(from) == 33u8 || pat.byte(from) == 94u8
+    if negated { from += 1u64 }
+    let k: u64 = 0u64
+    while k < at.len() {
+        let s: u64 = at[k]
+        k += 1u64
+        if s >= text.len() || text.byte(s) == 47u8 { continue }
+        let c: u8 = text.byte(s)
+        let hit: bool = false
+        let i: u64 = from
+        while i < close {
+            let lo: u8 = pat.byte(i)
+            if i + 2u64 < close && pat.byte(i + 1u64) == 45u8 {
+                if c >= lo && c <= pat.byte(i + 2u64) { hit = true }
+                i += 3u64
+            } else {
+                if c == lo { hit = true }
+                i += 1u64
+            }
+        }
+        if hit != negated { out.push(glob_next_char(text, s)) }
+    }
+    out
+}
+
+/// Offsets of the bracket at `open`, its top-level separators and its closing bracket; empty when
+/// it is never closed.
+priv fn glob_group_bounds(pat: str, open: u64, to: u64, close: u8, separator: u8) -> Vec<u64> {
+    let opener: u8 = pat.byte(open)
+    let out: Vec<u64> = [open]
+    let depth: u64 = 0u64
+    let i: u64 = open
+    while i < to {
+        let c: u8 = pat.byte(i)
+        if c == 92u8 {
+            i += 1u64
+        } else if c == opener {
+            depth += 1u64
+        } else if c == close {
+            depth -= 1u64
+            if depth == 0u64 {
+                out.push(i)
+                return out
+            }
+        } else if c == separator && depth == 1u64 {
+            out.push(i)
+        }
+        i += 1u64
+    }
+    []
+}
+
+/// Ends of any alternative of the group.
+priv fn glob_alternatives(pat: str, bounds: Vec<u64>, text: str, starts: Vec<u64>, cross: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0u64
+    while i + 1u64 < bounds.len() {
+        let ends: Vec<u64> = glob_run(pat, bounds[i] + 1u64, bounds[i + 1u64], text, starts, true, cross)
+        out = merge_offsets(out, ends)
+        i += 1u64
+    }
+    out
+}
+
+/// `kind` is the character before the parenthesis; braces use `@`.
+priv fn glob_group(kind: u8, pat: str, bounds: Vec<u64>, text: str, starts: Vec<u64>, cross: bool) -> Vec<u64> {
+    if kind == 33u8 { return glob_negated_group(pat, bounds, text, starts, cross) }
+    let once: Vec<u64> = glob_alternatives(pat, bounds, text, starts, cross)
+    if kind == 64u8 { return once }
+    if kind == 63u8 { return merge_offsets(starts, once) }
+    let all: Vec<u64> = if kind == 42u8 { merge_offsets(starts, once) } else { once.clone() }
+    loop {
+        let before: u64 = all.len()
+        let more: Vec<u64> = glob_alternatives(pat, bounds, text, all, cross)
+        all = merge_offsets(all, more)
+        if all.len() == before { break }
+    }
+    all
+}
+
+/// `!(a|b)`: every end inside the segment that no alternative reaches.
+priv fn glob_negated_group(pat: str, bounds: Vec<u64>, text: str, starts: Vec<u64>, cross: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < starts.len() {
+        let one: Vec<u64> = [starts[i]]
+        let refused: Vec<u64> = glob_alternatives(pat, bounds, text, one, cross)
+        let reached: Vec<u64> = glob_step_star(text, one, cross)
+        let allowed: Vec<u64> = []
+        let k: u64 = 0u64
+        let r: u64 = 0u64
+        while k < reached.len() {
+            while r < refused.len() && refused[r] < reached[k] { r += 1u64 }
+            if r >= refused.len() || refused[r] != reached[k] { allowed.push(reached[k]) }
+            k += 1u64
+        }
+        out = merge_offsets(out, allowed)
+        i += 1u64
+    }
+    out
+}
+
+/// Union of two sorted lists without duplicates.
+priv fn merge_offsets(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len() || j < b.len() {
+        if j >= b.len() || (i < a.len() && a[i] < b[j]) {
+            out.push(a[i])
+            i += 1u64
+        } else {
+            if i < a.len() && a[i] == b[j] { i += 1u64 }
+            out.push(b[j])
+            j += 1u64
+        }
+    }
+    out
+}
+
+/// SIMD-accelerated newline offset table for O(log lines) line <-> byte offset conversion.
+pub struct LineIndex {
+    pub newlines: Vec<u32>
+}
+
+pub fn LineIndex.new(source: str) -> LineIndex {
+    let bytes: [u8] = source
+    let n: u64 = bytes.len()
+    let newlines: Vec<u32> = Vec.with_capacity(n / 32u64 + 8u64)
+    let nl_vec: simd<u8, 32> = std.simd.u8x32.splat(10u8)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let chunk: simd<u8, 32> = std.simd.u8x32.load(bytes, i)
+        let mask: u32 = std.simd.boolx32.bitmask(chunk == nl_vec)
+        let m: u32 = mask
+        while m != 0u32 {
+            let tz: u32 = std.u32.trailing_zeros(m)
+            newlines.push((i + tz.to_u64()).to_u32())
+            m = m & (m - 1u32)
+        }
+        i += 32u64
+    }
+    while i < n {
+        if bytes[i] == 10u8 {
+            newlines.push(i.to_u32())
+        }
+        i += 1u64
+    }
+    LineIndex { newlines: move newlines }
+}
+
+pub fn LineIndex.line_to_offset(idx: LineIndex, line: u64) -> Option<u64> {
+    if line <= 1u64 { return .Some(0u64) }
+    let slot: u64 = line - 2u64
+    if slot >= idx.newlines.len() { return .None }
+    .Some(idx.newlines[slot].to_u64() + 1u64)
+}
+
+pub fn LineIndex.offset_to_line_col(idx: LineIndex, source: str, offset: u64) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = idx.newlines.len()
+    let off32: u32 = offset.to_u32()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if idx.newlines[mid] < off32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let line_start: u64 = if lo == 0u64 { 0u64 } else { idx.newlines[lo - 1u64].to_u64() + 1u64 }
+    let limit: u64 = if offset < source.len() { offset } else { source.len() }
+    let col: u64 = 1u64
+    let p: u64 = line_start
+    while p < limit {
+        if (source.byte(p) & 0xC0u8) != 0x80u8 {
+            col += 1u64
+        }
+        p += 1u64
+    }
+    (lo + 1u64, col)
+}
+
+/// Byte offset of a 1-based line and 0-based char column; past the end of the line, the end.
+pub fn LineIndex.line_col_to_offset(idx: LineIndex, source: str, line: u64, column: u64) -> Option<u64> {
+    let .Some(line_start) = idx.line_to_offset(line) else { return .None }
+    let line_end: u64 = match idx.line_to_offset(line + 1u64) {
+        .Some(e) => e
+        .None => source.len()
+    }
+    let exact: u64 = line_end
+    let char_idx: u64 = 0u64
+    let p: u64 = line_start
+    while p < line_end {
+        if (source.byte(p) & 0xC0u8) != 0x80u8 {
+            if char_idx == column {
+                exact = p
+                break
+            }
+            char_idx += 1u64
+        }
+        p += 1u64
+    }
+    .Some(exact)
+}
+
+/// Offset of the first `target` byte in `s` at or after `start`.
+pub fn find_byte_from(s: str, target: u8, start: u64) -> Option<u64> {
+    let n: u64 = s.len()
+    let i: u64 = start
+    while i < n {
+        if s.byte(i) == target { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Push the entries of `more` that `out` does not hold yet.
+pub fn push_missing(mut out: Vec<str>, more: Vec<str>) {
+    let i: u64 = 0u64
+    while i < more.len() {
+        if !out.contains(more[i]) {
+            out.push(more[i].clone())
+        }
+        i += 1u64
+    }
+}
+
+pub fn sort_strings(mut xs: Vec<str>) {
+    if xs.len() > 1u64 {
+        xs.sort()
+    }
+}
+
+pub fn bytes_to_str_or(b: std.bytes.Bytes, fallback: str) -> str {
+    try { b.to_str()? } catch { std.Malformed { .. } => fallback.clone() }
+}
+
+pub fn sort_dedup_strings(mut xs: Vec<str>) {
+    if xs.len() <= 1u64 { return }
+    xs.sort()
+    let write: u64 = 1u64
+    let read: u64 = 1u64
+    let n: u64 = xs.len()
+    while read < n {
+        if xs[read] != xs[write - 1u64] {
+            if write != read {
+                xs[write] = xs[read].clone()
+            }
+            write += 1u64
+        }
+        read += 1u64
+    }
+    while xs.len() > write {
+        let _ = try { xs.pop()?; true } catch { NotFound { .. } => break }
+    }
+}

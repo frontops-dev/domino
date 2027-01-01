@@ -55,7 +55,7 @@ Changed files: {changedFiles} (+{additions}, -{deletions})
 Evaluate the change scope before running full analysis:
 
 - If ALL changed files are `.md` files: "This PR only changes documentation. Skip detailed review? (y/n)"
-- If only `Cargo.lock` changed: "This PR only updates the lock file. Skip review? (y/n)"
+- If only `package.lock` changed: "This PR only updates the lock file. Skip review? (y/n)"
 - If user chooses to skip: provide a brief summary and stop
 
 ## Step 5: Get Changed Files
@@ -65,10 +65,10 @@ git diff --name-status {baseSha}...HEAD
 ```
 
 Categorize files by type:
-- Rust source files (`.rs`)
-- Config files (`Cargo.toml`, `.yml`, `.yaml`, `.json`)
+- Source files (`.blood`, `.c`)
+- Config files (`package.blood`, `.yml`, `.yaml`, `.json`)
 - Documentation (`.md`)
-- Test files (files in `tests/` or containing `#[cfg(test)]`)
+- Test files (`__test__/`, `tests/`, `*_tests.blood`)
 - Claude/agent files (`.claude/` directory)
 
 ## Step 6: Spawn Analysis Agent
@@ -88,8 +88,8 @@ Based on the analysis agent's recommendations, spawn the appropriate specialists
 
 | Specialist | When to Invoke |
 |---|---|
-| `rust-specialist` | Any `.rs` or `Cargo.toml` changes |
-| `security-specialist` | Files with `unsafe`, FFI boundaries, new dependencies |
+| `blood-specialist` | Any `.blood`, `napi/` or `package.blood` changes |
+| `security-specialist` | FFI boundaries, C code, new dependencies |
 | `test-specialist` | Test files changed, or source files changed without corresponding test changes |
 | `ai-specialist` | Changes in `.claude/` directory |
 
@@ -102,7 +102,7 @@ Each specialist receives:
 
 Follow the validation process from `.claude/shared/review-workflow.md`:
 
-1. **Check CLAUDE.md guidelines** -- Is the flagged pattern documented as intentional? (e.g., `unsafe` transmute in `analyzer.rs`)
+1. **Check CLAUDE.md guidelines** -- Is the flagged pattern documented as intentional? (e.g., the memoised speculative parses)
 2. **Spot-check the code** -- Read each file with the Read tool, verify claims match reality, confirm line numbers
 3. **Assess project applicability** -- Is this a real problem for this project's scale and usage?
 4. **Deduplicate** -- Multiple specialists may flag the same issue; keep the most specific version

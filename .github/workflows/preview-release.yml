@@ -24,22 +24,23 @@ jobs:
       group: preview-release-${{ github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.id }}
       cancel-in-progress: true
     steps:
+      # This job can write to the repository and handles files made by a pull request.
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Setup node
         uses: actions/setup-node@v6
         with:
-          node-version: 24
-          cache: yarn
-
-      - name: Install dependencies
-        run: yarn install --frozen-lockfile
+          node-version: 22
 
       - name: Download PR metadata
         uses: actions/download-artifact@v4
         with:
           name: pr-metadata
-          path: .
+          # Outside the checkout: a pull request controls what is in the artifact, and a file
+          # in it named like one of the scripts would replace it.
+          path: ${{ runner.temp }}/pr-metadata
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -47,8 +48,9 @@ jobs:
         id: pr
         run: |
           set -euo pipefail
-          pr_number=$(jq -r .pr_number pr-metadata.json)
-          head_sha=$(jq -r .head_sha pr-metadata.json)
+          metadata="$RUNNER_TEMP/pr-metadata/pr-metadata.json"
+          pr_number=$(jq -r .pr_number "$metadata")
+          head_sha=$(jq -r .head_sha "$metadata")
           # Defense-in-depth: validate before using in shell/scripts downstream.
           if ! [[ "$pr_number" =~ ^[0-9]+$ ]]; then
             echo "Invalid pr_number from pr-metadata.json: $pr_number" >&2

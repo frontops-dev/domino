@@ -1,0 +1,425 @@
+namespace domino
+
+priv struct AffectedArgs {
+    pub base: str
+    pub head: Option<str>
+    pub cwd: Option<str>
+    pub json: bool
+    pub all: bool
+    pub profile: bool
+    pub report: Option<str>
+    pub lockfile_strategy: LockfileStrategy
+    pub root_tsconfig_strategy: RootTsconfigStrategy
+    pub debug: bool
+    pub ci: bool
+}
+
+/// What the command line asks for.
+priv enum CliAction {
+    RootHelp,
+    AffectedHelp,
+    Version,
+    /// No subcommand: help text, but a usage error for the caller.
+    MissingCommand,
+    Affected { args: AffectedArgs },
+}
+
+priv fn log_label(level: std.log.Level) -> str {
+    match level {
+        .Trace => "TRACE"
+        .Debug => "DEBUG"
+        .Info => "INFO"
+        .Warn => "WARN"
+        .Error => "ERROR"
+    }
+}
+
+/// Writes log events at or above `min` to stderr, so stdout carries only results.
+priv layer StderrLog(min: std.log.Level): std.Log needs { std.sys.Stdio } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level.severity() >= min.severity() }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        if level.severity() >= min.severity() {
+            std.sys.Stdio.eprintln("${log_label(level)} ${msg}")
+        }
+    }
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+/// `--ci` always silences logs; `--json` keeps only errors unless `--debug` asks for more.
+priv fn log_level(args: AffectedArgs) -> std.log.Level {
+    if args.ci { return std.log.Level.Error }
+    if args.debug { return std.log.Level.Debug }
+    if args.json { return std.log.Level.Error }
+    std.log.Level.Warn
+}
+
+/// Print a result line. Lost output must not look like success, so a failed write is an error.
+priv fn println_out(s: str) needs { std.sys.Stdio } fails { DominoError } {
+    try { std.sys.Stdio.write_out("${s}\n")? } catch {
+        std.sys.IoError { kind, .. } => fail DominoError { message: "Failed to write to stdout: ${kind.message()}" }
+    }
+}
+
+priv fn print_root_help() needs { std.sys.Stdio } fails { DominoError } {
+    println_out("True Affected - Semantic change detection for monorepos")?
+    println_out("")?
+    println_out("Usage: domino [OPTIONS] <COMMAND>")?
+    println_out("")?
+    println_out("Commands:")?
+    println_out("  affected  Find affected projects")?
+    println_out("  help      Print this message or the help of the given subcommand(s)")?
+    println_out("")?
+    println_out("Options:")?
+    println_out("  -d, --debug    Enable debug logging")?
+    println_out("      --ci       CI mode: suppress all logs, only output results")?
+    println_out("  -h, --help     Print help")?
+    println_out("  -V, --version  Print version")?
+}
+
+priv fn print_affected_help() needs { std.sys.Stdio } fails { DominoError } {
+    println_out("Find affected projects")?
+    println_out("")?
+    println_out("Usage: domino affected [OPTIONS]")?
+    println_out("")?
+    println_out("Options:")?
+    println_out("  -b, --base <BASE>                                    Base branch to compare against [default: origin/main]")?
+    println_out("      --cwd <CWD>                                      Current working directory")?
+    println_out("      --json                                           Output as JSON")?
+    println_out("      --all                                            Show all projects regardless of changes")?
+    println_out("      --profile                                        Enable performance profiling (also: DOMINO_PROFILE=1)")?
+    println_out("      --report <REPORT>                                Generate HTML dependency graph report")?
+    println_out("      --head <HEAD>                                    Head commit to compare (defaults to working tree)")?
+    println_out("      --lockfile-strategy <LOCKFILE_STRATEGY>          Lockfile change detection strategy: none, direct, full [default: direct]")?
+    println_out("      --root-tsconfig-strategy <ROOT_TSCONFIG_STRATEGY> How a tsconfig.base.json change affects projects: all, aliases, none [default: aliases]")?
+    println_out("  -d, --debug                                          Enable debug logging")?
+    println_out("      --ci                                             CI mode: suppress all logs, only output results")?
+    println_out("  -h, --help                                           Print help")?
+}
+
+priv fn split_flag_eq(arg: str) -> Option<(str, str)> {
+    let n: u64 = arg.len()
+    let i: u64 = 0u64
+    while i < n {
+        if arg.byte(i) == 61u8 {
+            return .Some((arg[0u64..i].clone(), arg[i + 1u64..n].clone()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn encode_str_array_json(items: [str]) -> str {
+    let w = std.json.Writer.with_capacity(items.len() * 16u64 + 8u64)
+    w.begin_array()
+    let i: u64 = 0u64
+    while i < items.len() {
+        w.str(items[i])
+        i += 1u64
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Record an option under its display name; giving it twice is an error, never "last one wins".
+priv fn mark_seen(mut seen: Set<str>, display: str) fails { DominoError } {
+    if !seen.insert(display.clone()) {
+        fail DominoError { message: "the argument '${display}' cannot be used multiple times" }
+    }
+}
+
+/// Display name of a value-taking option, `.None` for anything else.
+priv fn value_flag_display(flag_name: str) -> Option<str> {
+    if flag_name == "-b" || flag_name == "--base" { return .Some("--base <BASE>") }
+    if flag_name == "--cwd" { return .Some("--cwd <CWD>") }
+    if flag_name == "--report" { return .Some("--report <REPORT>") }
+    if flag_name == "--head" { return .Some("--head <HEAD>") }
+    if flag_name == "--lockfile-strategy" { return .Some("--lockfile-strategy <LOCKFILE_STRATEGY>") }
+    if flag_name == "--root-tsconfig-strategy" { return .Some("--root-tsconfig-strategy <ROOT_TSCONFIG_STRATEGY>") }
+    .None
+}
+
+/// Split `--flag=value`, `-b=value` and `-bvalue` into the option name and its inline value.
+priv fn split_inline_value(raw: str) -> (str, Option<str>) {
+    if raw.starts_with("-b") && raw.len() > 2u64 {
+        let at: u64 = if raw.byte(2u64) == 61u8 { 3u64 } else { 2u64 }
+        return ("-b", .Some(raw[at..raw.len()].clone()))
+    }
+    if split_flag_eq(raw) is .Some((fname, fval)) {
+        return (fname.clone(), .Some(fval.clone()))
+    }
+    (raw.clone(), .None)
+}
+
+/// Parse the command line (without the program name). Failures are usage errors.
+priv fn parse_cli_args(argv: [str]) -> CliAction fails { DominoError } {
+    let debug_flag: bool = false
+    let ci_flag: bool = false
+    let root_seen: Set<str> = Set.new()
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a: str = argv[i]
+        if a == "-V" || a == "--version" { return CliAction.Version }
+        if a == "-h" || a == "--help" { return CliAction.RootHelp }
+        if a == "-d" || a == "--debug" {
+            mark_seen(mut root_seen, "--debug")?
+            debug_flag = true
+        } else if a == "--ci" {
+            mark_seen(mut root_seen, "--ci")?
+            ci_flag = true
+        } else if a == "help" {
+            if i + 1u64 < argv.len() && argv[i + 1u64] == "affected" { return CliAction.AffectedHelp }
+            return CliAction.RootHelp
+        } else if a.starts_with("-") {
+            fail DominoError { message: "unexpected argument '${a}' found" }
+        } else if a == "affected" {
+            return parse_affected_args(argv, i + 1u64, debug_flag, ci_flag)?
+        } else {
+            fail DominoError { message: "unrecognized subcommand '${a}'" }
+        }
+        i += 1u64
+    }
+    CliAction.MissingCommand
+}
+
+priv fn parse_affected_args(argv: [str], start: u64, debug_flag: bool, ci_flag: bool) -> CliAction fails { DominoError } {
+    let args = AffectedArgs {
+        base: "origin/main",
+        head: .None,
+        cwd: .None,
+        json: false,
+        all: false,
+        profile: false,
+        report: .None,
+        lockfile_strategy: LockfileStrategy.Direct,
+        root_tsconfig_strategy: RootTsconfigStrategy.Aliases,
+        debug: debug_flag,
+        ci: ci_flag,
+    }
+    let seen: Set<str> = Set.new()
+    let k: u64 = start
+    while k < argv.len() {
+        let raw: str = argv[k]
+        k += 1u64
+        if raw == "-h" || raw == "--help" { return CliAction.AffectedHelp }
+        if raw == "-V" || raw == "--version" { return CliAction.Version }
+        if raw == "--json" {
+            mark_seen(mut seen, "--json")?
+            args.json = true
+            continue
+        }
+        if raw == "--all" {
+            mark_seen(mut seen, "--all")?
+            args.all = true
+            continue
+        }
+        if raw == "--profile" {
+            mark_seen(mut seen, "--profile")?
+            args.profile = true
+            continue
+        }
+        if raw == "-d" || raw == "--debug" {
+            mark_seen(mut seen, "--debug")?
+            args.debug = true
+            continue
+        }
+        if raw == "--ci" {
+            mark_seen(mut seen, "--ci")?
+            args.ci = true
+            continue
+        }
+
+        // Value-taking options: `--flag value`, `--flag=value`, `-b value`, `-bvalue`
+        let (flag_name, inline_val) = split_inline_value(raw)
+        let .Some(display) = value_flag_display(flag_name) else {
+            fail DominoError { message: "unexpected argument '${raw}' found" }
+        }
+        mark_seen(mut seen, display)?
+        let val: str = match inline_val {
+            .Some(v) => v.clone()
+            .None => {
+                // An option is never a value: `--base --json` forgot the branch
+                if k >= argv.len() || (argv[k].len() > 1u64 && argv[k].starts_with("-")) {
+                    fail DominoError { message: "a value is required for '${display}' but none was supplied" }
+                }
+                k += 1u64
+                argv[k - 1u64].clone()
+            }
+        }
+        if val.is_empty() && (flag_name == "--cwd" || flag_name == "--report") {
+            fail DominoError { message: "a value is required for '${display}' but none was supplied" }
+        }
+        if flag_name == "-b" || flag_name == "--base" {
+            args.base = move val
+        } else if flag_name == "--cwd" {
+            args.cwd = .Some(move val)
+        } else if flag_name == "--report" {
+            args.report = .Some(move val)
+        } else if flag_name == "--head" {
+            args.head = .Some(move val)
+        } else if flag_name == "--lockfile-strategy" {
+            args.lockfile_strategy = LockfileStrategy.parse(val)?
+        } else {
+            args.root_tsconfig_strategy = RootTsconfigStrategy.parse(val)?
+        }
+    }
+    CliAction.Affected { args: move args }
+}
+
+pub fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let argv: Vec<str> = []
+    let ai: u64 = 0u64
+    loop {
+        let .Some(a) = std.sys.Env.arg(ai) else { break }
+        argv.push(move a)
+        ai += 1u64
+    }
+
+    let action: CliAction = try { parse_cli_args(argv.view_of())? } catch {
+        DominoError { message } => {
+            std.sys.Stdio.eprintln("error: ${message}")
+            return 2u8
+        }
+    }
+    try { run_action(action)? } catch {
+        DominoError { message } => {
+            std.sys.Stdio.eprintln("Error: ${message}")
+            1u8
+        }
+    }
+}
+
+/// Run `action` and return the exit code.
+priv fn run_action(action: CliAction) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { DominoError } {
+    match action {
+        .RootHelp => {
+            print_root_help()?
+            0u8
+        }
+        .AffectedHelp => {
+            print_affected_help()?
+            0u8
+        }
+        .Version => {
+            println_out("domino ${VERSION}")?
+            0u8
+        }
+        .MissingCommand => {
+            print_root_help()?
+            2u8
+        }
+        .Affected { args } => {
+            provide { StderrLog(log_level(args)) } {
+                execute_affected(args)?
+            }
+            0u8
+        }
+    }
+}
+
+priv fn execute_affected(
+    args: AffectedArgs,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.Log, std.tasks.Tasks } fails { DominoError } {
+    let raw_cwd: str = match args.cwd {
+        .Some(c) => c.clone()
+        .None => "."
+    }
+    let cwd: str = canonical_workspace_root(raw_cwd)?
+
+    let enable_profiling: bool = args.profile || std.sys.Env.var("DOMINO_PROFILE").is_some()
+    if enable_profiling && !args.json {
+        std.sys.Stdio.eprintln("📊 Performance profiling enabled")
+    }
+
+    let base: str = if args.base == "origin/main" {
+        detect_default_branch(cwd)
+    } else {
+        args.base.clone()
+    }
+
+    std.Log.debug("Discovering projects in ${cwd}")
+    let projects: Vec<Project> = domino.workspace.discover_projects(cwd)?
+    std.Log.debug("Found ${projects.len()} projects")
+    if projects.is_empty() {
+        std.sys.Stdio.eprintln("No projects found in workspace")
+        if args.json { println_out("[]")? }
+        return
+    }
+
+    if args.all {
+        let all_names: Vec<str> = Vec.with_capacity(projects.len())
+        let i: u64 = 0u64
+        while i < projects.len() {
+            all_names.push(projects[i].name.clone())
+            i += 1u64
+        }
+        if args.json {
+            println_out(encode_str_array_json(all_names.view_of()))?
+        } else {
+            println_out("All projects:")?
+            let j: u64 = 0u64
+            while j < all_names.len() {
+                println_out("  • ${all_names[j]}")?
+                j += 1u64
+            }
+            println_out("\nTotal: ${all_names.len()} projects")?
+        }
+        return
+    }
+
+    let prof: Profiler = Profiler.new(enable_profiling)
+    let want_report: bool = args.report.is_some()
+
+    let config: TrueAffectedConfig = TrueAffectedConfig {
+        cwd: cwd.clone(),
+        base: move base,
+        head: match args.head {
+            .Some(h) => .Some(h.clone())
+            .None => .None
+        },
+        projects: move projects,
+        lockfile_strategy: args.lockfile_strategy,
+        root_tsconfig_strategy: args.root_tsconfig_strategy,
+    }
+
+    let result: AffectedResult = if want_report {
+        find_affected_with_report(move config, mut prof)?
+    } else {
+        find_affected(move config, mut prof)?
+    }
+
+    if args.report is .Some(report_path) {
+        if result.report is .Some(report_data) {
+            generate_html_report(report_data, report_path)?
+            if !args.json {
+                std.sys.Stdio.eprintln("✓ HTML report generated: ${report_path}")
+            }
+        } else if !args.json {
+            std.sys.Stdio.eprintln("⚠ No report data available")
+        }
+    }
+
+    if args.json {
+        println_out(encode_str_array_json(result.affected_projects.view_of()))?
+    } else if result.affected_projects.is_empty() {
+        println_out("No affected projects")?
+    } else {
+        println_out("Affected projects:")?
+        let i: u64 = 0u64
+        while i < result.affected_projects.len() {
+            println_out("  • ${result.affected_projects[i]}")?
+            i += 1u64
+        }
+        let n: u64 = result.affected_projects.len()
+        let plural: str = if n == 1u64 { "" } else { "s" }
+        println_out("\nTotal: ${n} affected project${plural}")?
+    }
+}

@@ -1,0 +1,248 @@
+namespace domino
+
+priv const TSCONFIG_MAX_EXTENDS_DEPTH: u64 = 64u64
+
+/// Exclude patterns that apply to a project.
+pub struct TsconfigExcludes {
+    /// Relative to the workspace root, ready for `glob_match_tsconfig`.
+    pub patterns: Vec<str>
+}
+
+pub fn TsconfigExcludes.parse(tsconfig_path: str, cwd: str) -> Option<TsconfigExcludes> from {} needs { std.sys.Fs } {
+    let project_dir: str = path_parent(tsconfig_path) ?? ""
+    let excludes: Vec<str> = collect_excludes(tsconfig_path)
+    let patterns: Vec<str> = Vec.with_capacity(excludes.len())
+    let i: u64 = 0u64
+    while i < excludes.len() {
+        let absolute: str = domino.oxc.substitute_config_dir(excludes[i], project_dir)
+        let pattern: str = workspace_relative_dir(absolute, cwd)
+        // The workspace root itself is never meant: it would exclude every file
+        if !pattern.is_empty() { patterns.push(move pattern) }
+        i += 1u64
+    }
+    if patterns.is_empty() { return .None }
+    .Some(TsconfigExcludes { patterns: move patterns })
+}
+
+pub fn TsconfigExcludes.is_excluded(excl: TsconfigExcludes, file_rel_path: str) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = excl.patterns.len()
+    while i < n {
+        if glob_match_tsconfig(excl.patterns[i], file_rel_path) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// `patterns` joined to the directory of the config that declares them, which is what they are
+/// relative to, also when another config inherits them. `${configDir}` waits for that config.
+priv fn resolve_excludes(config_dir: str, patterns: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(patterns.len())
+    let i: u64 = 0u64
+    while i < patterns.len() {
+        let pattern: str = patterns[i]
+        if pattern.starts_with("$${configDir}") {
+            out.push(pattern.clone())
+        } else if !pattern.is_empty() {
+            out.push(path_join(config_dir, pattern))
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn collect_excludes(start_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let visited: Set<str> = Set.new()
+    collect_excludes_recursive(start_path, mut visited, 0u64)
+}
+
+priv fn collect_excludes_recursive(config_path: str, mut visited: Set<str>, depth: u64) -> Vec<str> needs { std.sys.Fs } {
+    if depth >= TSCONFIG_MAX_EXTENDS_DEPTH { return [] }
+    let canonical: str = try { to_slash(std.path.resolve(config_path)?) } catch { std.sys.IoError { .. } => to_slash(config_path) }
+    if !visited.insert(move canonical) { return [] }
+
+    let content: str = try { read_text_lossy(config_path)? } catch {
+        std.sys.IoError { .. } => return []
+    }
+    let .Some(val) = parse_jsonc(content) else { return [] }
+
+    if val.get_view("exclude") is .Some(excl_val) {
+        if json_str_list(excl_val) is .Some(list) {
+            return resolve_excludes(path_parent(config_path) ?? "", list)
+        }
+    }
+
+    if val.get_view("extends") is .Some(ext_val) {
+        let specs: Vec<str> = []
+        if ext_val.as_str() is .Some(single) {
+            specs.push(move single)
+        } else if json_str_list(ext_val) is .Some(multi) {
+            let k: u64 = 0u64
+            while k < multi.len() {
+                specs.push(multi[k].clone())
+                k += 1u64
+            }
+        }
+        let parent_dir: str = path_parent(config_path) ?? "."
+        let i: u64 = 0u64
+        while i < specs.len() {
+            if domino.oxc.resolve_ts_extends(parent_dir, specs[i]) is .Some(p_path) {
+                let inherited: Vec<str> = collect_excludes_recursive(p_path, mut visited, depth + 1u64)
+                if !inherited.is_empty() { return inherited }
+            }
+            i += 1u64
+        }
+    }
+    []
+}
+
+/// The projects sharing a sourceRoot.
+pub struct ProjectIndexEntry {
+    pub root: str
+    pub names: Vec<str>
+}
+
+pub struct RootedProject {
+    pub name: str
+    pub source_root: str
+}
+
+/// The projects sharing a project root.
+pub struct ProjectRootEntry {
+    pub root: str
+    pub projects: Vec<RootedProject>
+}
+
+/// Pre-built index from sourceRoot and project root to projects. Directories have no trailing slash,
+/// so their lengths compare as depths when both contain the same file.
+pub struct ProjectIndex {
+    pub entries: Vec<ProjectIndexEntry>
+    /// Every project root except the workspace root
+    pub root_entries: Vec<ProjectRootEntry>
+    pub excludes: Map<str, TsconfigExcludes>
+}
+
+pub fn ProjectIndex.new(projects: [Project], cwd: str) -> ProjectIndex needs { std.sys.Fs } {
+    let entries: Vec<ProjectIndexEntry> = []
+    let root_entries: Vec<ProjectRootEntry> = []
+    let excludes: Map<str, TsconfigExcludes> = Map.new()
+
+    let i: u64 = 0u64
+    let n: u64 = projects.len()
+    while i < n {
+        let proj: view Project = projects[i]
+        let source_root: str = trim_trailing_slash(proj.source_root)
+        let root: str = trim_trailing_slash(proj.root)
+
+        let found_sr: bool = false
+        let j: u64 = 0u64
+        while j < entries.len() {
+            if entries[j].root == source_root {
+                entries[j].names.push(proj.name.clone())
+                found_sr = true
+                break
+            }
+            j += 1u64
+        }
+        if !found_sr {
+            entries.push(ProjectIndexEntry {
+                root: source_root.clone(),
+                names: [proj.name.clone()],
+            })
+        }
+
+        if !root.is_empty() && root != "." {
+            let rooted: RootedProject = RootedProject { name: proj.name.clone(), source_root: move source_root }
+            let k: u64 = 0u64
+            while k < root_entries.len() && root_entries[k].root != root {
+                k += 1u64
+            }
+            if k == root_entries.len() {
+                root_entries.push(ProjectRootEntry { root: move root, projects: [] })
+            }
+            root_entries[k].projects.push(move rooted)
+        }
+
+        if proj.ts_config is .Some(ts_path) {
+            let owned_ts: str = ts_path.clone()
+            if TsconfigExcludes.parse(owned_ts, cwd) is .Some(parsed) {
+                excludes.insert(proj.name.clone(), move parsed)
+            }
+        }
+        i += 1u64
+    }
+
+    ProjectIndex {
+        entries: move entries,
+        root_entries: move root_entries,
+        excludes: move excludes,
+    }
+}
+
+/// The projects owning `file_path`, without those whose tsconfig excludes it.
+pub fn ProjectIndex.get_package_names_by_path(idx: ProjectIndex, file_path: str) -> Vec<str> {
+    resolve_packages(idx, file_path, false)
+}
+
+/// The projects owning `file_path`, whatever their tsconfig excludes.
+pub fn ProjectIndex.get_owning_packages_by_path(idx: ProjectIndex, file_path: str) -> Vec<str> {
+    resolve_packages(idx, file_path, true)
+}
+
+priv fn is_excluded_from(idx: ProjectIndex, name: str, file_path: str) -> bool {
+    match idx.excludes.get_view(name) {
+        .Some(ex) => ex.is_excluded(file_path)
+        .None => false
+    }
+}
+
+/// As in Nx, a file belongs to the deepest project root containing it, so a project around a nested
+/// one does not own the nested files. A sourceRoot at least that deep owns the file too: projects can
+/// share one, or have it outside their own root. Excludes come last, so that an excluded file does not
+/// fall through to an outer project.
+priv fn resolve_packages(idx: ProjectIndex, file_path: str, skip_excludes: bool) -> Vec<str> {
+    let result: Vec<str> = []
+    let depth: u64 = 0u64
+    let deepest: u64 = idx.root_entries.len()
+    let i: u64 = 0u64
+    while i < idx.root_entries.len() {
+        if idx.root_entries[i].root.len() > depth && path_starts_with(file_path, idx.root_entries[i].root) {
+            depth = idx.root_entries[i].root.len()
+            deepest = i
+        }
+        i += 1u64
+    }
+
+    i = 0u64
+    while i < idx.entries.len() {
+        if idx.entries[i].root.len() >= depth && path_starts_with(file_path, idx.entries[i].root) {
+            let names: [str] = idx.entries[i].names.view_of()
+            let j: u64 = 0u64
+            while j < names.len() {
+                if skip_excludes || !is_excluded_from(idx, names[j], file_path) {
+                    result.push(names[j].clone())
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if deepest == idx.root_entries.len() { return result }
+
+    // Projects at the deepest root whose sourceRoot did not match above, such as for `project.json`.
+    // Their excludes only apply to files in the sourceRoot.
+    let owners: [RootedProject] = idx.root_entries[deepest].projects.view_of()
+    let k: u64 = 0u64
+    while k < owners.len() {
+        let in_source: bool = path_starts_with(file_path, owners[k].source_root)
+        let added: bool = in_source && owners[k].source_root.len() >= depth
+        let excluded: bool = in_source && !skip_excludes && is_excluded_from(idx, owners[k].name, file_path)
+        if !added && !excluded {
+            result.push(owners[k].name.clone())
+        }
+        k += 1u64
+    }
+    result
+}

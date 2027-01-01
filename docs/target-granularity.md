@@ -27,7 +27,7 @@ Why this is safe to recommend:
 
 ## 2. Affected-files output
 
-The report already knows the files behind every decision: every file-driven `AffectCause` carries a file path (`src/types.rs`: `DirectChange`, `ImportedSymbol`, `AssetChange`, ...), and `ReportTotals::changed_files` exists but is only a count. Exposing the set is the smallest step that makes task-shaped consumers possible:
+The report already knows the files behind every decision: every file-driven `AffectCause` carries a file path (`src/types.blood`: `DirectChange`, `ImportedSymbol`, `AssetChange`, ...), and `ReportTotals::changed_files` exists but is only a count. Exposing the set is the smallest step that makes task-shaped consumers possible:
 
 - CLI: an `--affected-files` flag, so the current `--json` array output does not change shape.
 - N-API: an optional `affectedFiles` field on the result.
@@ -48,7 +48,7 @@ Nx's task-grained selection stands on three pieces Domino does not have and shou
 - **The task graph** (`createTaskGraph`), which expands `dependsOn` across projects and targets.
 - **An I/O snapshot** of the workspace that the planner hashes against.
 
-Rebuilding these in Rust would mean re-deriving Nx's semantics on every Nx release, with no way to stay in lockstep. That is the opposite of Domino's job, which is a precise, semantic project set that Nx can then filter.
+Rebuilding these in Domino would mean re-deriving Nx's semantics on every Nx release, with no way to stay in lockstep. That is the opposite of Domino's job, which is a precise, semantic project set that Nx can then filter.
 
 ## What Domino does take from the same PR
 
@@ -66,4 +66,4 @@ Reading `nrwl/nx#36841` alongside Domino surfaced places where Domino under-sele
 - [nrwl/nx#36825: the same change targeting `master`](https://github.com/nrwl/nx/pull/36825) (open at the time of writing)
 - [Nx docs: `nx show projects`](https://nx.dev/reference/nx-commands#show-projects)
 - [Nx docs: configuring inputs](https://nx.dev/recipes/running-tasks/configure-inputs)
-- Domino source: `src/types.rs` (`AffectCause`, `ReportTotals`), `src/cli.rs` (`--json` output)
+- Domino source: `src/types.blood` (`AffectCause`, `ReportTotals`), `src/cli.blood` (`--json` output)

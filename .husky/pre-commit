@@ -1,9 +1,0 @@
-#!/bin/sh
-set -e
-
-# Rust checks
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-
-# JS/TS/TOML formatting (lint-staged)
-yarn lint-staged

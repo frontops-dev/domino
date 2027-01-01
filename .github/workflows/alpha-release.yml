@@ -1,0 +1,347 @@
+name: Alpha Release
+
+# Publishes a prerelease version of @front-ops/domino and its 7 platform packages
+# to npm under `--tag alpha` (never touching `latest`), plus a GitHub Pre-Release.
+#
+# Trigger either by:
+#   1. Pushing a tag like `v3.0.0-alpha.0` from `blood-rewrite` (or any branch)
+#   2. Running manually via Actions -> Alpha Release -> Run workflow
+'on':
+  push:
+    tags:
+      - 'v*-alpha.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Prerelease semver without leading v (e.g. 3.0.0-alpha.0)'
+        required: true
+        type: string
+      dist_tag:
+        description: 'npm dist-tag (must not be latest)'
+        required: false
+        default: 'alpha'
+        type: string
+      dry_run:
+        description: 'Build, test, and run npm publish --dry-run without publishing'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  # Per version, not per ref: a tag push and a manual run can ask for the same one.
+  group: alpha-release-${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Validate & Check
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      dist_tag: ${{ steps.meta.outputs.dist_tag }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Setup Blood
+        uses: ./.github/actions/setup-blood
+      - name: Validate version and dist-tag
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DIST_TAG: ${{ inputs.dist_tag || 'alpha' }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            DIST_TAG="alpha"
+            DRY_RUN="false"
+          else
+            VERSION="${INPUT_VERSION#v}"
+            DIST_TAG="$INPUT_DIST_TAG"
+            DRY_RUN="$INPUT_DRY_RUN"
+          fi
+          TAG="v${VERSION}"
+
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9A-Za-z.-]+$ ]]; then
+            echo "::error::Alpha version must match X.Y.Z-alpha.<id>, got '${VERSION}'"
+            exit 1
+          fi
+          if [ "$DIST_TAG" = "latest" ] || ! [[ "$DIST_TAG" =~ ^[a-z][a-z0-9-]*$ ]]; then
+            echo "::error::Invalid dist_tag '${DIST_TAG}' (must not be 'latest')"
+            exit 1
+          fi
+
+          echo "Release version: ${VERSION} (tag=${TAG}, dist_tag=${DIST_TAG}, dry_run=${DRY_RUN})"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "dist_tag=${DIST_TAG}" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${DRY_RUN}" >> "$GITHUB_OUTPUT"
+      - name: Blood check, lint, and tests
+        run: |
+          blood check
+          blood lint
+          blood test
+      - name: Release script tests
+        run: node --test tests/*.test.js
+
+  build:
+    name: Build ${{ matrix.settings.target }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        settings:
+          # The glibc builds run in AlmaLinux 8, whose glibc 2.28 is the oldest that the
+          # official Node.js 18+ binaries support. Built on the runner itself, the binaries
+          # would need the runner's glibc. It is also the system Blood's own releases are
+          # built for, and it packages the Clang 16+ that Blood requires.
+          - host: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            musl: false
+            container: almalinux:8
+            ext: ''
+          - host: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            musl: false
+            container: almalinux:8
+            ext: ''
+          - host: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            musl: true
+            ext: ''
+          - host: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            musl: true
+            ext: ''
+          - host: macos-latest
+            target: aarch64-apple-darwin
+            musl: false
+            ext: ''
+          - host: macos-latest
+            target: x86_64-apple-darwin
+            musl: false
+            ext: ''
+          - host: windows-latest
+            target: x86_64-pc-windows-msvc
+            musl: false
+            ext: '.exe'
+    runs-on: ${{ matrix.settings.host }}
+    # Empty for the targets that build on the runner itself.
+    container: ${{ matrix.settings.container }}
+    steps:
+      # Before the checkout, which needs git to leave a repository behind.
+      - name: Install build tools (AlmaLinux)
+        if: matrix.settings.container != ''
+        run: |
+          dnf install -y clang lld llvm gcc glibc-devel binutils git tar gzip findutils
+          clang --version
+          ld.lld --version
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Setup Blood
+        uses: ./.github/actions/setup-blood
+      - name: Setup MSVC
+        if: matrix.settings.host == 'windows-latest'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      - name: Install musl toolchain
+        if: matrix.settings.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-dev musl-tools
+      - name: Stamp alpha version
+        shell: bash
+        run: |
+          npm version "${{ needs.prepare.outputs.version }}" --no-git-tag-version --ignore-scripts --allow-same-version
+          node scripts/sync-version.js
+      - name: Build N-API addon and CLI binary
+        run: >
+          node scripts/build-napi.js
+          --release
+          --target ${{ matrix.settings.target }}
+          --cli-name domino-${{ matrix.settings.target }}${{ matrix.settings.ext }}
+          --out-dir dist-artifacts
+      - name: Check minimum system requirements
+        run: node scripts/check-binary-floor.js dist-artifacts
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: bindings-${{ matrix.settings.target }}
+          path: dist-artifacts/*
+          if-no-files-found: error
+
+  # The same checks as the binding tests in CI.yml, on one Node.js version.
+  test-bindings:
+    name: Test ${{ matrix.settings.target }}
+    needs: [prepare, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        settings:
+          - host: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            image: node:20-bullseye
+          - host: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            image: node:20-bullseye
+          - host: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            image: node:22-alpine
+          - host: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            image: node:22-alpine
+          - host: macos-15
+            target: aarch64-apple-darwin
+          - host: macos-15-intel
+            target: x86_64-apple-darwin
+          - host: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: '.exe'
+    runs-on: ${{ matrix.settings.host }}
+    env:
+      DOMINO_BIN: ${{ github.workspace }}/domino-${{ matrix.settings.target }}${{ matrix.settings.ext }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Setup Node
+        if: '!matrix.settings.image'
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Download artifacts
+        uses: actions/download-artifact@v6
+        with:
+          name: bindings-${{ matrix.settings.target }}
+          path: .
+      # Artifacts do not keep file modes.
+      - name: Make the CLI executable
+        if: runner.os != 'Windows'
+        run: chmod +x "$DOMINO_BIN"
+      - name: Test N-API addon and CLI
+        if: '!matrix.settings.image'
+        run: npm test
+      - name: Test N-API addon and CLI in a container
+        if: matrix.settings.image
+        env:
+          IMAGE: ${{ matrix.settings.image }}
+          TARGET: ${{ matrix.settings.target }}
+        run: |
+          SETUP="true"
+          case "$IMAGE" in
+            *-alpine) SETUP="apk add --no-cache git python3" ;;
+          esac
+          docker run --rm -v "$PWD:/work" -w /work -e "DOMINO_BIN=/work/domino-${TARGET}" "$IMAGE" \
+            sh -c "$SETUP && npm test && python3 bench/parity_test.py --blood \"\$DOMINO_BIN\""
+
+  publish-alpha:
+    name: Publish Alpha to npm
+    needs: [prepare, build, test-bindings]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          registry-url: 'https://registry.npmjs.org/'
+      - name: Download all artifacts
+        uses: actions/download-artifact@v6
+        with:
+          path: artifacts
+      - name: Stamp alpha version
+        run: |
+          npm version "${{ needs.prepare.outputs.version }}" --no-git-tag-version --ignore-scripts --allow-same-version
+          node scripts/sync-version.js
+      - name: Verify compiled CLI binary version
+        run: |
+          for TARGET in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl; do
+            BINARY="artifacts/bindings-${TARGET}/domino-${TARGET}"
+            chmod +x "$BINARY"
+            node scripts/check-binary-version.js "$BINARY" "${{ needs.prepare.outputs.version }}"
+          done
+      - name: Generate platform npm packages
+        run: node scripts/generate-packages.js
+      - name: List generated packages
+        run: ls -R ./npm
+      # Before npm publish, the one step that cannot be undone, as in CI.yml. Creating the
+      # remote tag is atomic, so two runs cannot publish different commits as one version. A
+      # tag that is already there must be on this commit: a tag push that started this run,
+      # or an earlier attempt.
+      - name: Claim version
+        if: needs.prepare.outputs.dry_run != 'true'
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA=$(git rev-parse HEAD)
+          if git push origin "HEAD:refs/tags/${TAG}"; then
+            echo "Claimed ${TAG} for ${HEAD_SHA}"
+            exit 0
+          fi
+          # An annotated tag is an object of its own, so pushing the commit is refused even
+          # when the tag points at it.
+          git fetch --force origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          TAG_SHA=$(git rev-parse "refs/tags/${TAG}^{commit}")
+          if [ "$TAG_SHA" != "$HEAD_SHA" ]; then
+            echo "::error::${TAG} is on ${TAG_SHA}, not on ${HEAD_SHA}; choose another version"
+            exit 1
+          fi
+          echo "${TAG} is already on ${HEAD_SHA}"
+      - name: Publish packages to npm (--tag ${{ needs.prepare.outputs.dist_tag }})
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          ARGS="--tag ${{ needs.prepare.outputs.dist_tag }}"
+          if [ "${{ needs.prepare.outputs.dry_run }}" = "true" ]; then
+            ARGS="${ARGS} --dry-run"
+          fi
+          node scripts/publish-npm.js ${ARGS}
+      - name: Create GitHub Pre-Release
+        if: needs.prepare.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.prepare.outputs.tag }}"
+          VERSION="${{ needs.prepare.outputs.version }}"
+          DIST_TAG="${{ needs.prepare.outputs.dist_tag }}"
+          NOTES=$(printf '%s\n' \
+            "## Blood Rewrite Alpha (${TAG})" \
+            "" \
+            "Pure-Blood rewrite of \`@front-ops/domino\` with Blood Oxc Core + drop-in Node-API addon and CLI binary." \
+            "" \
+            "### Install" \
+            "\`\`\`bash" \
+            "npm install @front-ops/domino@${DIST_TAG}" \
+            "# or exact version:" \
+            "npm install @front-ops/domino@${VERSION}" \
+            "\`\`\`" \
+            "" \
+            "### CLI" \
+            "\`\`\`bash" \
+            "npx @front-ops/domino@${DIST_TAG} affected --base main" \
+            "\`\`\`")
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --prerelease --title "${TAG}" --notes "${NOTES}"
+          else
+            gh release create "${TAG}" --verify-tag --prerelease --title "${TAG}" --notes "${NOTES}"
+          fi

@@ -38,15 +38,10 @@ describe('release-rerun.js', () => {
     })
   })
 
-  it('ranks a release above its prereleases', () => {
+  it('reuses a release tag that shares HEAD with its prerelease', () => {
     assert.deepStrictEqual(decideRerun(['v2.1.0-beta.1', 'v2.1.0'], ['v2.1.0', 'v2.1.0-beta.1'], always), {
       action: 'reuse',
       version: '2.1.0',
-    })
-    assert.deepStrictEqual(decideRerun(['v2.1.0-beta.1'], ['v2.1.0-beta.1', 'v2.1.0'], always), {
-      action: 'superseded',
-      version: '2.1.0-beta.1',
-      newest: '2.1.0',
     })
   })
 
@@ -90,15 +85,11 @@ describe('release-rerun.js', () => {
     )
   })
 
-  it('counts prereleases when HEAD is on a prerelease', () => {
-    assert.deepStrictEqual(decideRerun(['v2.2.0-beta.1'], ['v2.1.0', 'v2.2.0-beta.1'], always), {
-      action: 'reuse',
-      version: '2.2.0-beta.1',
-    })
-    assert.deepStrictEqual(decideRerun(['v2.2.0-beta.1'], ['v2.1.0', 'v2.2.0-beta.1', 'v2.2.0-beta.2'], always), {
+  it('never reuses a prerelease, which would publish it as latest', () => {
+    assert.deepStrictEqual(decideRerun(['v3.0.0-alpha.0'], ['v2.1.0', 'v3.0.0-alpha.0'], always), { action: 'none' })
+    assert.deepStrictEqual(decideRerun(['v2.1.0-beta.1'], ['v2.1.0-beta.1', 'v2.1.0'], never), {
       action: 'superseded',
-      version: '2.2.0-beta.1',
-      newest: '2.2.0-beta.2',
+      newest: '2.1.0',
     })
   })
 
@@ -169,7 +160,7 @@ describe('release-rerun.js in a git repository', () => {
     assert.strictEqual(runAt('A'), 'superseded 2.0.5 3.0.0')
   })
 
-  it('reuses a prerelease tag on HEAD', () => {
-    assert.strictEqual(runAt('B'), 'reuse 3.1.0-beta.1')
+  it('bumps normally on a commit with only a prerelease tag', () => {
+    assert.strictEqual(runAt('B'), 'none')
   })
 })

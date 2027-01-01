@@ -3,18 +3,26 @@ const assert = require('node:assert')
 const fs = require('fs')
 const path = require('path')
 
-const { syncCargo, syncIndexJs } = require('../scripts/sync-version.js')
+const { syncPackageBlood, syncTypesBlood, syncIndexJs } = require('../scripts/sync-version.js')
 
 const ROOT = path.join(__dirname, '..')
 
 describe('sync-version.js', () => {
-  it('sets the package version in Cargo.toml', () => {
-    const cargo = '[package]\nname = "domino"\nversion      = "2.0.6"\n\n[dependencies]\nserde = { version = "1" }\n'
+  it('sets the package version in package.blood', () => {
+    const manifest = 'Package {\n    name: "domino"\n    version: "2.0.6"\n    toolchain: "0.0.23"\n}\n'
 
-    const updated = syncCargo(cargo, '2.1.0')
+    const updated = syncPackageBlood(manifest, '3.0.0-alpha.0')
 
-    assert.match(updated, /^version {6}= "2\.1\.0"$/m)
-    assert.match(updated, /serde = \{ version = "1" \}/)
+    assert.match(updated, /^    version: "3\.0\.0-alpha\.0"$/m)
+    assert.match(updated, /toolchain: "0\.0\.23"/)
+  })
+
+  it('sets pub const VERSION in src/types.blood', () => {
+    const src = 'namespace domino\n\npub const VERSION: str = "2.2.2"\n'
+
+    const updated = syncTypesBlood(src, '3.0.0-alpha.0')
+
+    assert.match(updated, /^pub const VERSION: str = "3\.0\.0-alpha\.0"$/m)
   })
 
   it('rewrites every binding version check in index.js', () => {
@@ -35,16 +43,20 @@ describe('sync-version.js', () => {
   it('handles prerelease versions', () => {
     const indexJs = "if (bindingPackageVersion !== '2.1.0' ) { throw new Error(`expected 2.1.0 but got x`) }"
 
-    const updated = syncIndexJs(indexJs, '2.2.0-beta.1')
+    const updated = syncIndexJs(indexJs, '3.0.0-alpha.0')
 
-    assert.match(updated, /!== '2\.2\.0-beta\.1'/)
-    assert.match(updated, /expected 2\.2\.0-beta\.1 but got/)
+    assert.match(updated, /!== '3\.0\.0-alpha\.0'/)
+    assert.match(updated, /expected 3\.0\.0-alpha\.0 but got/)
   })
 
-  it('keeps the checked-in index.js in step with package.json', () => {
+  it('keeps checked-in package.blood, src/types.blood, and index.js in step with package.json', () => {
     const { version } = require(path.join(ROOT, 'package.json'))
+    const pkgBlood = fs.readFileSync(path.join(ROOT, 'package.blood'), 'utf8')
+    const typesBlood = fs.readFileSync(path.join(ROOT, 'src', 'types.blood'), 'utf8')
     const indexJs = fs.readFileSync(path.join(ROOT, 'index.js'), 'utf8')
 
+    assert.strictEqual(syncPackageBlood(pkgBlood, version), pkgBlood)
+    assert.strictEqual(syncTypesBlood(typesBlood, version), typesBlood)
     assert.strictEqual(syncIndexJs(indexJs, version), indexJs)
   })
 })
